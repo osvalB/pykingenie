@@ -76,6 +76,10 @@ def saved_fit_residuals(fitter, state):
                     observed, time = observed[mask], time[mask]
             if observed.shape != predicted.shape or time.shape != observed.shape:
                 raise ValueError(f'Saved {phase} predictions do not match the fitted time range.')
+            if phase == 'steady_state' and state.get('steady_state_excluded'):
+                # Curves left out of the fit have no prediction
+                keep = np.isfinite(predicted)
+                observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if phase != 'steady_state':
                 trim_time = getattr(fitter, 'trim_time', 0)
                 keep = time - time[0] >= trim_time

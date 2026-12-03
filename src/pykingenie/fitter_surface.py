@@ -3,6 +3,8 @@
 
 import itertools
 import copy
+from functools import wraps
+
 import numpy as np
 import pandas as pd
 
@@ -42,6 +44,51 @@ from .utils.processing      import (
 from .utils.math import  get_desired_rss, correlation_from_covariance
 
 from .fitter import KineticsFitterGeneral, store_fit_result, update_fit_result
+
+
+def without_excluded_curves(method):
+    """
+    Make a steady-state fit leave out the curves listed in steady_state_excluded.
+
+    The other curves of the fitter are not changed. The steady-state signals of all the
+    curves are kept for the plots, and the curves that were left out have no fitted signal.
+
+    Parameters
+    ----------
+    method : callable
+        Steady-state fit method of a KineticsFitter.
+
+    Returns
+    -------
+    callable
+        The method, run on the remaining curves.
+    """
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        if not self.steady_state_excluded:
+            return method(self, *args, **kwargs)
+
+        names = ('assoc_lst', 'lig_conc_lst', 'smax_id')
+        all_curves = {name: getattr(self, name) for name in names}
+        kept = [i for i in range(len(self.assoc_lst)) if i + 1 not in self.steady_state_excluded]
+        try:
+            for name in names:
+                setattr(self, name, [all_curves[name][i] for i in kept])
+            value = method(self, *args, **kwargs)
+        finally:
+            self.__dict__.update(all_curves)
+
+        self.get_steady_state()
+        smax_id = np.asarray(self.smax_id)
+        fitted = []
+        for group, fit in zip(np.unique(smax_id), self.signal_ss_fit):
+            curves = np.flatnonzero(smax_id == group)
+            signal = np.full(len(curves), np.nan)
+            signal[np.isin(curves, kept)] = fit
+            fitted.append(signal)
+        self.signal_ss_fit = fitted
+        return value
+    return wrapped
 
 
 def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted,
@@ -143,7 +190,11 @@ class KineticsFitter(KineticsFitterGeneral):
         DataFrame with the fitted parameters for the association/dissociation kinetics.
     fit_params_ss : pd.DataFrame
         DataFrame with the values of the fitted parameters - steady state.
+    steady_state_excluded : list of int
+        Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
+
+    steady_state_excluded = ()
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
@@ -441,6 +492,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return None
 
     @store_fit_result('steady_state_one_site')
+    @without_excluded_curves
     def fit_steady_state_one_site(self):
 
         """
@@ -569,6 +621,7 @@ class KineticsFitter(KineticsFitterGeneral):
         raise ValueError("Unknown steady-state model: " + model)
 
     @store_fit_result('steady_state_two_site_heterogeneous_ligand')
+    @without_excluded_curves
     def fit_steady_state_two_site_heterogeneous_ligand(self):
         """
         Fit the steady-state signal to a 2:1 heterogeneous ligand model.
@@ -668,6 +721,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return None
 
     @store_fit_result('steady_state_two_site', fit_sigma='steady_state_two_site_cooperative')
+    @without_excluded_curves
     def fit_steady_state_two_site(self, fit_sigma=False):
 
         """

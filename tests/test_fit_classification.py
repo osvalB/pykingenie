@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
+from pykingenie.utils import plotting_xy
+from pykingenie.utils.plotting import plot_steady_state
 
 
 def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False):
@@ -39,20 +41,21 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
 
 
 @pytest.mark.parametrize("settings, flags", [
-    (SLOW, ["kinetics"]),
-    (MEDIUM, ["steady_state", "kinetics"]),
-    (FAST, ["steady_state"]),
-    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]}, ["steady_state"]),
-    ({**MEDIUM, "smax": 0.0}, ["blocked"]),
-    ({**MEDIUM, "single_cycle": True}, ["kinetics"]),
-    ({**FAST, "single_cycle": True}, ["blocked"]),
+    (SLOW, ["steady_state_blocked", "kinetics"]),
+    (MEDIUM, ["steady_state_possible", "kinetics"]),
+    (FAST, ["steady_state_possible"]),
+    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]}, ["steady_state_possible"]),
+    ({**MEDIUM, "smax": 0.0}, ["steady_state_blocked", "blocked"]),
+    ({**MEDIUM, "single_cycle": True}, ["steady_state_blocked", "kinetics"]),
+    ({**FAST, "single_cycle": True}, ["steady_state_blocked", "blocked"]),
     # A jump is most of the signal lost by a slow dissociation
-    ({**SLOW, "jump": 5.0}, ["kinetics"]),
+    ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics"]),
 ])
 def test_flags(settings, flags):
     result = analyzer(x=simulate(**settings)).classify_fittings()["x"]
     assert result["flags"] == flags
-    assert set(result["reasons"]) == {"steady_state", "kinetics"} - set(flags)
+    allowed = {"steady_state_possible": "steady_state", "kinetics": "kinetics"}
+    assert set(result["reasons"]) == {"steady_state", "kinetics"} - {allowed.get(flag) for flag in flags}
 
 
 def test_data_without_dissociation_or_with_few_points():
@@ -62,7 +65,7 @@ def test_data_without_dissociation_or_with_few_points():
     short.assoc_lst = [y[:9] for y in short.assoc_lst]
     results = analyzer(association_only=association_only, short=short, solution=object()).classify_fittings()
     assert {name: r["flags"] for name, r in results.items()} == {
-        "association_only": ["steady_state", "kinetics"], "short": ["blocked"]}
+        "association_only": ["steady_state_possible", "kinetics"], "short": ["steady_state_blocked", "blocked"]}
 
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
@@ -112,3 +115,62 @@ def test_force_fits_everything():
         kinetics.submit_steady_state_fitting(force=True)
         assert kinetics.submit_kinetics_fitting(force=True) == ([fit], [])
     assert not [w for w in record if "skipped" in str(w.message)]
+
+
+# The lowest concentrations of a slower binder are still rising.
+MIXED = {"k_off": 0.005, "concentrations": [0.02, 0.04, 0.4, 1.2, 4]}
+
+
+def test_curves_that_do_not_level_off_are_left_out():
+    fit = simulate(**MIXED)
+    kinetics = analyzer(x=fit)
+    result = kinetics.classify_fittings()["x"]
+    assert result["flags"] == ["steady_state_possible", "kinetics"]
+    excluded = result["excluded_curves"]
+    assert excluded == [1, 2]
+
+    with pytest.warns(UserWarning, match="left out of the steady-state fit.*: 1, 2"):
+        kinetics.submit_steady_state_fitting()
+    assert np.isnan(fit.signal_ss_fit[0][:2]).all() and np.isfinite(fit.signal_ss_fit[0][2:]).all()
+    assert len(fit.assoc_lst) == len(fit.signal_ss[0]) == len(fit.lig_conc_lst_per_id[0]) == 5
+
+    others = KineticsFitter(fit.time_assoc_lst[2:], fit.assoc_lst[2:], fit.lig_conc_lst[2:],
+                            fit.time_disso_lst[2:], fit.disso_lst[2:], name_lst=["x"])
+    others.fit_steady_state_one_site()
+    assert fit.Kd_ss == pytest.approx(others.Kd_ss)
+    # The saved fit is scored only with the curves that were fitted
+    assert fit.compare_saved_fits()["Reduced χ²"].iloc[0] == pytest.approx(
+        others.compare_saved_fits()["Reduced χ²"].iloc[0])
+
+    assert kinetics.submit_kinetics_fitting() == ([fit], [])
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        kinetics.submit_steady_state_fitting(force=True)
+    assert not [w for w in record if "left out" in str(w.message)]
+    assert np.isfinite(fit.signal_ss_fit[0]).all()
+
+
+def test_each_smax_group_needs_a_curve_that_levels_off():
+    def grouped(smax_id):
+        fit = simulate(**MIXED)
+        return KineticsFitter(fit.time_assoc_lst, fit.assoc_lst, fit.lig_conc_lst, fit.time_disso_lst,
+                              fit.disso_lst, smax_id=smax_id, name_lst=["x", "y"])
+
+    good, bad = grouped([0, 1, 0, 1, 1]), grouped([0, 0, 1, 1, 1])
+    kinetics = analyzer(good=good, bad=bad)
+    flags = {name: r["flags"][0] for name, r in kinetics.classify_fittings().items()}
+    assert flags == {"good": "steady_state_possible", "bad": "steady_state_blocked"}
+
+    with pytest.warns(UserWarning):
+        kinetics.submit_steady_state_fitting()
+    assert [np.isnan(signal).tolist() for signal in good.signal_ss_fit] == [[True, False], [True, False, False]]
+    assert bad.fit_params_ss is None
+
+
+def test_steady_state_plots_with_curves_left_out():
+    kinetics = analyzer(x=simulate(**MIXED))
+    with pytest.warns(UserWarning):
+        kinetics.submit_steady_state_fitting()
+    plot_steady_state(kinetics, plot_fit=True).to_json()
+    plotting_xy.plot_steady_state(kinetics, trace_config=plotting_xy.TraceConfig(show_fit=True)).to_html()
+    plotting_xy.plot_steady_state_residuals(kinetics).to_html()

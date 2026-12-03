@@ -703,18 +703,24 @@ class KineticsAnalyzer:
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flags': list with 'steady_state', 'kinetics' or both, or only 'blocked'.
+            - 'flags': list that always has one of the first two flags.
 
-              - 'steady_state': the curves have several concentrations, were not measured
-                in a single cycle, and all those with enough signal are levelling off by the
-                end of the association. The limit is permissive, to keep the data that can be
-                fitted: for 1:1 binding, it is about 80% of the equilibrium signal. A slow
-                phase after a fast one can be missed.
+              - 'steady_state_possible': the data were not measured in a single cycle, and
+                all the curves with enough signal level off by the end of the association.
+                If some do not, at least 3 concentrations must, and one curve of each Smax
+                group. The limit is permissive, to keep the data that can be fitted: for 1:1
+                binding, it is about 80% of the equilibrium signal. A slow phase after a fast
+                one can be missed.
+              - 'steady_state_blocked': the data do not allow a steady-state fit.
               - 'kinetics': the highest concentration does not decay too fast (see the
                 'Decay flag' column).
-              - 'blocked': neither fit is allowed, or the highest concentration ends the
-                association with less than 20 times the noise.
+              - 'blocked': the data allow neither fit.
 
+              Both fits are blocked if the highest concentration ends the association with
+              less than 20 times the noise.
+
+            - 'excluded_curves': numbers (from 1) of the curves that did not reach
+              equilibrium, which are left out of the steady-state fit.
             - 'reasons': dict with the reason why each fit is not allowed, keyed by
               'steady_state' and 'kinetics'. Empty if both are allowed.
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
@@ -724,10 +730,9 @@ class KineticsAnalyzer:
               evaluated), Slope error (caused by the noise), Equilibrium flag ('warn' if the
               normalised slope is above 0.5 by more than its error, 'pass' if it is not, or
               'not_evaluated' if the signal is too low or there are too few points) and
-              Decay flag ('warn' if the curve loses at least
-              half of its signal and fewer than 5 dissociation points pass before half of
-              the loss, 'pass' if not, or 'not_evaluated' if too little signal is lost or
-              there are too few points).
+              Decay flag ('warn' if the curve loses at least half of its signal and fewer
+              than 5 dissociation points pass before half of the loss, 'pass' if not, or
+              'not_evaluated' if too little signal is lost or there are too few points).
         """
         decays = self.check_fast_decay()
 
@@ -737,6 +742,9 @@ class KineticsAnalyzer:
             df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.5)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
+            excluded = df['Equilibrium flag'] == 'warn'
+            levelled = df.loc[df['Equilibrium flag'] == 'pass', 'Concentration [µM]'].nunique()
+            smax_id = np.asarray(fit.smax_id)
 
             reasons = {}
             if (top['Equilibrium flag'] == 'not_evaluated').all():
@@ -745,46 +753,53 @@ class KineticsAnalyzer:
             else:
                 if fit.is_single_cycle:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
-                elif (df['Equilibrium flag'] == 'warn').any():
-                    reasons['steady_state'] = 'the association does not level off in all curves'
+                elif excluded.any() and (levelled < 3 or set(smax_id) != set(smax_id[~excluded])):
+                    reasons['steady_state'] = 'too few curves level off in the association'
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
 
-            flags = [kind for kind in ('steady_state', 'kinetics') if kind not in reasons]
-            results[name] = {'flags': flags or ['blocked'], 'reasons': reasons, 'curves': df}
+            flags = ['steady_state_' + ('blocked' if 'steady_state' in reasons else 'possible')]
+            if 'kinetics' not in reasons:
+                flags.append('kinetics')
+            elif 'steady_state' in reasons:
+                flags.append('blocked')
+            results[name] = {'flags': flags, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
+                             'reasons': reasons, 'curves': df}
 
         return results
 
-    def _fittings_not_allowed(self, kind):
+    @staticmethod
+    def _fittings_not_allowed(classification, kind):
         """
         Get the surface fittings whose data do not allow a fit, with a warning for each one.
 
         Parameters
         ----------
+        classification : dict of str to dict
+            Result of classify_fittings.
         kind : str
             Fit to check: 'steady_state' or 'kinetics'.
 
         Returns
         -------
-        dict of str to list of str
-            Flags of classify_fittings for each fitting that does not allow the fit, keyed
-            by fitting name.
+        set of str
+            Names of the surface fittings that do not allow the fit.
         """
-        not_allowed = {}
-        for name, result in self.classify_fittings().items():
-            if kind in result['reasons']:
-                not_allowed[name] = result['flags']
-                warnings.warn(f"{name}: {kind.replace('_', '-')} fit skipped, {result['reasons'][kind]}.",
-                              stacklevel=3)
+        not_allowed = {name for name, result in classification.items() if kind in result['reasons']}
+        for name in classification:
+            if name in not_allowed:
+                warnings.warn(f"{name}: {kind.replace('_', '-')} fit skipped, "
+                              f"{classification[name]['reasons'][kind]}.", stacklevel=3)
         return not_allowed
 
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False):
         """
         Submit steady-state fitting for all fitting objects whose data allow it.
 
-        Fittings that classify_fittings does not flag as 'steady_state' are skipped with a
+        Fittings that classify_fittings flags as 'steady_state_blocked' are skipped with a
         warning. If they allow kinetics, the starting Kd of the kinetic fit is still
-        estimated, but no steady-state results are kept.
+        estimated, but no steady-state results are kept. In the other fittings, the curves
+        that did not reach equilibrium are left out of the fit, with a warning.
 
         Parameters
         ----------
@@ -796,7 +811,7 @@ class KineticsAnalyzer:
             Only used when fitting_model='two_to_one'. If True, fit a shared
             cooperativity factor (sigma). Default is False.
         force : bool, optional
-            Fit all the fittings, whatever their classification. Default is False.
+            Fit all the fittings and curves, whatever their classification. Default is False.
 
         Returns
         -------
@@ -809,13 +824,20 @@ class KineticsAnalyzer:
         if fitting_model not in ['one_to_one', 'two_to_one'] + heterogeneous_ligand_models:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        not_allowed = {} if force else self._fittings_not_allowed('steady_state')
+        classification = {} if force else self.classify_fittings()
+        not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
+                kf.steady_state_excluded = []
                 if name in not_allowed:
-                    if 'kinetics' in not_allowed[name]:
+                    if 'kinetics' in classification[name]['flags']:
                         kf.estimate_steady_state_kd()
                     continue
+                excluded = classification[name]['excluded_curves'] if name in classification else []
+                if excluded:
+                    kf.steady_state_excluded = excluded
+                    warnings.warn(f"{name}: curves left out of the steady-state fit because they did not "
+                                  f"reach equilibrium: {', '.join(map(str, excluded))}.", stacklevel=2)
                 if fitting_model == 'one_to_one':
                     kf.fit_steady_state_one_site()
                 elif fitting_model == 'two_to_one':
@@ -937,7 +959,7 @@ class KineticsAnalyzer:
         successful_fits = []
         failed_fits = []
 
-        not_allowed = {} if force else self._fittings_not_allowed('kinetics')
+        not_allowed = set() if force else self._fittings_not_allowed(self.classify_fittings(), 'kinetics')
         for name, kf in self.fittings.items():
 
             if name in not_allowed:
