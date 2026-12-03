@@ -587,8 +587,16 @@ class KineticsAnalyzer:
 
             - 'flag': 'pass' if at least one curve loses more than threshold, 'warn'
               if none does, 'not_evaluated' if no curve has a dissociated fraction.
-            - 'curves': DataFrame from KineticsFitter.get_dissociated_fractions, plus
-              the column Above threshold (bool).
+            - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
+              Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
+              the step is too short or its start signal is not positive) and Above
+              threshold (bool). The start and end signals are the medians of the first
+              and last 5 fitted points of the dissociation.
+
+        Raises
+        ------
+        ValueError
+            If threshold is not between 0 and 1.
         """
         if not 0 < threshold < 1:
             raise ValueError("threshold must be a fraction between 0 and 1, got " + repr(threshold))

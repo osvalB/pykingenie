@@ -251,8 +251,9 @@ class KineticsFitter(KineticsFitterGeneral):
         Fraction of the signal each curve loses during its dissociation step.
 
         The fraction is (start - end) / start, where start and end are the medians
-        of the first and last points to fit (see trim_time), so that a single noisy
-        point does not decide it.
+        of the first and last fitted points, so that a single noisy point does not
+        decide it. The first trim_time seconds of the step are not fitted, so they
+        are ignored here too.
 
         Parameters
         ----------
@@ -263,9 +264,14 @@ class KineticsFitter(KineticsFitterGeneral):
         Returns
         -------
         pandas.DataFrame
-            One row per curve, with the columns Curve (from 1), Concentration [µM],
-            Start signal, End signal and Dissociated fraction. The fraction is NaN
-            if the step is too short or its start signal is not positive.
+            One row per curve, empty without dissociation data, with the columns:
+
+            - Curve: number of the curve, from 1.
+            - Concentration [µM]: analyte concentration of the curve.
+            - Start signal: median of the first fitted points.
+            - End signal: median of the last fitted points.
+            - Dissociated fraction: fraction of the start signal lost. NaN if the
+              step has fewer than 2 points or its start signal is not positive.
         """
         signals = [] if self.disso_lst is None else self.disso_lst
         masks = trim_masks(self.time_disso_lst, self.trim_time) or [slice(None)] * len(signals)
