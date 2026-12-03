@@ -30,7 +30,7 @@ def analyzer(**fittings):
     return result
 
 
-# One curve above the threshold is enough to pass; no curve above it warns.
+# Only the highest concentration (the last curve) sets the flag.
 def test_flags():
     noisy_end = decay(0.02)
     noisy_end[-1] = 0.5  # a single outlier must not count as dissociation
@@ -38,13 +38,16 @@ def test_flags():
     kinetics = analyzer(
         measurable=fitter(decay(0.01), decay(0.10)),
         slow=fitter(decay(0.01), decay(0.03), noisy_end),
+        weak_curve_decays=fitter(decay(0.5, start=0.01), decay(0.01)),
+        top_without_signal=fitter(decay(0.5), decay(0.5, start=-1.0)),
         no_signal=fitter(decay(0.5, start=-1.0), np.array([1.0]), np.full(10, np.nan)),
         association_only=association_only,
         solution=object(),  # not a surface fitting
     )
     results = kinetics.check_dissociation_fraction()
     assert {name: r["flag"] for name, r in results.items()} == {
-        "measurable": "pass", "slow": "warn",
+        "measurable": "pass", "slow": "warn", "weak_curve_decays": "warn",
+        "top_without_signal": "not_evaluated",
         "no_signal": "not_evaluated", "association_only": "not_evaluated"}
 
     curves = results["measurable"]["curves"]
@@ -58,7 +61,16 @@ def test_flags():
     assert results["no_signal"]["curves"]["Dissociated fraction"].isna().all()
     assert results["association_only"]["curves"].empty
 
-    assert kinetics.check_dissociation_fraction(threshold=0.025)["slow"]["flag"] == "pass"
+    assert list(results["weak_curve_decays"]["curves"]["Above threshold"]) == [True, False]
+
+    assert kinetics.check_dissociation_fraction(threshold=0.015)["slow"]["flag"] == "pass"
+
+
+# With replicates of the highest concentration, one above the threshold is enough.
+def test_replicates_of_the_highest_concentration():
+    replicates = fitter(decay(0.01), decay(0.10), decay(0.01))
+    replicates.lig_conc_lst = [1.0, 2.0, 2.0]
+    assert analyzer(fit=replicates).check_dissociation_fraction()["fit"]["flag"] == "pass"
 
 
 # A bulk spike left out of the fit does not count as dissociation.

@@ -570,23 +570,28 @@ class KineticsAnalyzer:
 
     def check_dissociation_fraction(self, threshold=0.05):
         """
-        Check that each surface fitting has a curve that dissociates measurably.
+        Check that the highest concentration of each surface fitting dissociates measurably.
 
         If the signal barely decays during dissociation, k_off (and the Kd derived
-        from it) is only an upper limit. No fit is needed, only generate_fittings.
+        from it) is only an upper limit. Only the highest concentration sets the flag,
+        because noise can look like dissociation in curves with a low signal. No fit is
+        needed, only generate_fittings.
 
         Parameters
         ----------
         threshold : float, optional
-            Fraction of the start signal that a curve must lose. Default is 0.05 (5%).
+            Fraction of the start signal that the highest concentration must lose.
+            Default is 0.05 (5%).
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flag': 'pass' if at least one curve loses more than threshold, 'warn'
-              if none does, 'not_evaluated' if no curve has a dissociated fraction.
+            - 'flag': 'pass' if the curve with the highest concentration loses more than
+              threshold, 'warn' if it does not, 'not_evaluated' if it has no dissociated
+              fraction. With replicates of that concentration, one above threshold is
+              enough to pass.
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
               the step is too short or its start signal is not positive) and Above
@@ -607,10 +612,11 @@ class KineticsAnalyzer:
                 continue
             df = self.fittings[name].get_dissociated_fractions()
             df['Above threshold'] = df['Dissociated fraction'] > threshold
-            if df['Dissociated fraction'].isna().all():
+            top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
+            if top['Dissociated fraction'].isna().all():
                 flag = 'not_evaluated'
             else:
-                flag = 'pass' if df['Above threshold'].any() else 'warn'
+                flag = 'pass' if top['Above threshold'].any() else 'warn'
             results[name] = {'flag': flag, 'curves': df}
 
         return results
