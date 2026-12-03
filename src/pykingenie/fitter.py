@@ -447,6 +447,14 @@ class KineticsFitterGeneral:
 
         Names come from the correlation matrix, which follows the order of the
         parameter vector. Solution fits have none, so nothing is stored.
+
+        Returns
+        -------
+        None
+            Sets fit_params_ss_bounds after a steady-state fit, or
+            fit_params_kinetics_bounds after a kinetics fit, to a DataFrame with one
+            row per parameter and the columns Parameter, Value, Lower bound and
+            Upper bound.
         """
         table = 'fit_params_ss' if self.fit_model.startswith('steady_state') else 'fit_params_kinetics'
         corr = getattr(self, table + '_correlation')

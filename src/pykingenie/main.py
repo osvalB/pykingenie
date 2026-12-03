@@ -916,8 +916,14 @@ class KineticsAnalyzer:
               and is not an estimate; 'warn' if only other parameters (for
               example Smax or t0) are; 'pass' otherwise.
             - 'parameters': DataFrame with the columns Parameter, Value,
-              Lower bound, Upper bound, Binding (bool) and Near bound
-              ('lower', 'upper' or None).
+              Lower bound, Upper bound, Binding (bool, True for binding parameters)
+              and Near bound ('lower', 'upper' or None).
+
+        Raises
+        ------
+        ValueError
+            If kind is not 'kinetics' or 'steady_state', or if threshold is not a
+            positive, finite number.
         """
         attributes = {'kinetics': 'fit_params_kinetics_bounds',
                       'steady_state': 'fit_params_ss_bounds'}
