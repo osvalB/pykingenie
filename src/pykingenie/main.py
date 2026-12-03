@@ -706,8 +706,10 @@ class KineticsAnalyzer:
             - 'flags': list with 'steady_state', 'kinetics' or both, or only 'blocked'.
 
               - 'steady_state': the curves have several concentrations, were not measured
-                in a single cycle, and all those with enough signal level off by the end of
-                the association. A slow phase after a fast one can be missed.
+                in a single cycle, and all those with enough signal are levelling off by the
+                end of the association. The limit is permissive, to keep the data that can be
+                fitted: for 1:1 binding, it is about 80% of the equilibrium signal. A slow
+                phase after a fast one can be missed.
               - 'kinetics': the highest concentration does not decay too fast (see the
                 'Decay flag' column).
               - 'blocked': neither fit is allowed, or the highest concentration ends the
@@ -720,7 +722,7 @@ class KineticsAnalyzer:
               Association noise, Normalised slope (slope of the last 20% of the association,
               multiplied by its duration and divided by its end signal, NaN if not
               evaluated), Slope error (caused by the noise), Equilibrium flag ('warn' if the
-              normalised slope is above 0.25 by more than its error, 'pass' if it is not, or
+              normalised slope is above 0.5 by more than its error, 'pass' if it is not, or
               'not_evaluated' if the signal is too low or there are too few points) and
               Decay flag ('warn' if the curve loses at least
               half of its signal and fewer than 5 dissociation points pass before half of
@@ -732,7 +734,7 @@ class KineticsAnalyzer:
         results = {}
         for name, decay in decays.items():
             fit = self.fittings[name]
-            df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.25)
+            df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.5)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
 

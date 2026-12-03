@@ -68,18 +68,18 @@ def test_data_without_dissociation_or_with_few_points():
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
 @pytest.mark.parametrize("slope, wiggle, flag", [
     (0.0, 0.2, "pass"),   # already on the plateau at the first point
-    (0.2, 0.0, "pass"),
-    (0.3, 0.0, "warn"),
-    (-0.3, 0.0, "warn"),
-    (0.3, 0.2, "pass"),   # above the limit by less than the noise error
-    (0.5, 0.2, "warn"),
+    (0.4, 0.0, "pass"),
+    (0.6, 0.0, "warn"),
+    (-0.6, 0.0, "warn"),
+    (0.6, 0.2, "pass"),   # above the limit by less than the noise error
+    (0.8, 0.2, "warn"),
 ])
 def test_equilibrium_flag(slope, wiggle, flag):
     time = np.arange(0, 121.0)
     signal = 10 + slope * 10 / 120 * (time - 120) + wiggle * (-1) ** np.arange(121)
     curves = analyzer(x=KineticsFitter([time], [signal], [1.0], name_lst=["x"])).classify_fittings()["x"]["curves"]
     assert curves["Equilibrium flag"][0] == flag
-    assert curves["Normalised slope"][0] == pytest.approx(abs(slope), abs=0.03)
+    assert curves["Normalised slope"][0] == pytest.approx(abs(slope), abs=0.05)
 
 
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.

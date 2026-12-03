@@ -402,8 +402,8 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     Check whether each association curve has levelled off, and flag it.
 
     The slope of the last 20% of the association is normalised by the duration of the
-    association and by the signal at its end. A value of 0.25 means that the signal would
-    change by 25% if that slope were kept for another whole association.
+    association and by the signal at its end. A value of 0.5 means that the signal would
+    change by 50% if that slope were kept for another whole association.
 
     Parameters
     ----------
