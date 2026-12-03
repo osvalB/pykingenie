@@ -909,7 +909,7 @@ class KineticsAnalyzer:
         return get_plotting_df(labels)
 
     def check_inter_step_correction(self, threshold=0.05, noise_multiplier=3.0,
-                                    noise_window_seconds=20.0, correction_npoints=None):
+                                    noise_window_seconds=20.0):
         """
         Check for signal jumps between association and dissociation in surface fittings.
 
@@ -927,9 +927,6 @@ class KineticsAnalyzer:
             With None, only the relative cutoff is used.
         noise_window_seconds : float, optional
             Seconds on each side of the transition used to estimate the noise. Default is 20.
-        correction_npoints : int or None, optional
-            npoints used in assoc_inter_step_correction, for traces corrected with it.
-            Default is None (traces not corrected).
 
         Returns
         -------
@@ -937,9 +934,17 @@ class KineticsAnalyzer:
             One entry per surface fitting, keyed by fitting name, with:
 
             - 'flag': 'warn' if any trace warns, 'pass' if all pass, 'not_evaluated' otherwise.
-            - 'traces': DataFrame with the endpoints, jump, noise and flag of each trace.
-              A trace is 'not_evaluated' if an endpoint is missing, or if the jump exceeds
-              the relative cutoff and there are too few points to estimate the noise.
+            - 'traces': DataFrame with one row per trace and the columns Trace (from 1),
+              Association end, Dissociation start, Jump, Relative jump, Local noise,
+              Jump / noise and Flag. A trace is 'not_evaluated' if an endpoint is missing,
+              or if the jump exceeds the relative cutoff and there are too few points to
+              estimate the noise.
+
+        Raises
+        ------
+        ValueError
+            If threshold is negative, if noise_multiplier or noise_window_seconds is not
+            positive, or if any of them is not finite.
         """
         if not 0 <= threshold < np.inf:
             raise ValueError("threshold must be a finite, nonnegative fraction, got " + repr(threshold))
@@ -948,16 +953,13 @@ class KineticsAnalyzer:
         if not 0 < noise_window_seconds < np.inf:
             raise ValueError("noise_window_seconds must be a positive number, got " +
                              repr(noise_window_seconds))
-        if correction_npoints is not None and (
-                not isinstance(correction_npoints, (int, np.integer)) or correction_npoints < 1):
-            raise ValueError("correction_npoints must be a positive integer or None, got " + repr(correction_npoints))
 
         results = {}
         for name in self.fittings_names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             traces = inter_step_jumps(
-                self.fittings[name], threshold, noise_multiplier, noise_window_seconds, correction_npoints)
+                self.fittings[name], threshold, noise_multiplier, noise_window_seconds)
             flags = set(traces['Flag'])
             flag = 'warn' if 'warn' in flags else 'pass' if flags == {'pass'} else 'not_evaluated'
             results[name] = {'flag': flag, 'traces': traces}
@@ -997,8 +999,21 @@ class KineticsAnalyzer:
 
             - 'flag': 'fail' if any step fails, else 'warn' if any warns, else 'pass' if
               at least one passes and the others have a low signal, else 'not_evaluated'.
-            - 'traces': DataFrame with the error, noise and flag of each trace and fitted step.
-            - 'flagged_curves': list of the curves that warn or fail, with the steps that did.
+            - 'traces': DataFrame with one row per trace and fitted step, and the columns
+              Trace (from 1), Phase, Analyte_concentration_micromolar, Fitted points, RMSE,
+              Association response span, Estimated noise, Signal / noise, Normalised RMSE (%),
+              Flag and Reason (why a step was not scored). Steps flagged 'low_signal' or
+              'not_evaluated' are not scored.
+            - 'flagged_curves': list with one dict per curve that warns or fails, with its
+              Trace, Analyte_concentration_micromolar, Flag and Phases (the Phase, Flag and
+              Normalised RMSE (%) of each step that warns or fails).
+
+        Raises
+        ------
+        ValueError
+            If threshold_percent is not positive, if min_response or min_signal_to_noise is
+            negative, if fail_threshold_percent is below threshold_percent, or if any of
+            them is not finite.
         """
         if not 0 < threshold_percent < np.inf:
             raise ValueError("threshold_percent must be a positive percentage, got " + repr(threshold_percent))

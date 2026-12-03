@@ -2,64 +2,76 @@
 
 import numpy as np
 import pandas as pd
-from numpy.lib.stride_tricks import sliding_window_view
 from scipy.stats import median_abs_deviation
 
 
-def _noise_residuals(time, signal, boundary, window, correction_npoints):
-    """Fluctuations of one step near the transition. Points are ordered from it outward."""
-    excluded = 2 if correction_npoints is None else correction_npoints
-    offsets, signal = time[excluded:] - boundary, signal[excluded:]
-    nearby = np.abs(offsets) <= window
-    offsets, signal = offsets[nearby], signal[nearby]
-
-    if correction_npoints is None:
-        finite = np.isfinite(signal)
-        offsets, signal = offsets[finite], signal[finite]
-        if len(signal) < 5 or offsets[0] == offsets[-1]:
-            return np.array([])
-        return signal - np.polyval(np.polyfit(offsets, signal, 1), offsets)
-
-    if len(signal) < correction_npoints:
-        return np.array([])
-    # The correction matches the means of correction_npoints points, so each
-    # endpoint keeps its deviation from the mean of its window.
-    windows = sliding_window_view(signal, correction_npoints)
-    residuals = windows[:, 0] - windows.mean(axis=1)
-    residuals = residuals[np.isfinite(residuals)]
-    return residuals - np.median(residuals) if len(residuals) else residuals
-
-
-def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20, correction_npoints=None):
+def _noise_residuals(time, signal, boundary, window):
     """
-    Noise of the jump between the last association and first dissociation points.
+    Get the noise of one step near the transition between association and dissociation.
 
-    It is the scaled median absolute deviation of the differences between the
-    fluctuations on both sides of the transition. The points nearest to it (2 per
-    step, or correction_npoints) are left out.
+    The noise is what remains after subtracting a straight line from the points
+    within the window. The two points nearest to the transition are left out, so
+    that the jump being checked does not count as noise.
 
     Parameters
     ----------
-    time_assoc, assoc, time_disso, disso : numpy.ndarray
-        Time and signal of both steps.
+    time : numpy.ndarray
+        Time of each point, in seconds, ordered from the transition outward (reversed
+        in time for the association step).
+    signal : numpy.ndarray
+        Signal of each point, in the same order as time.
+    boundary : float
+        Time of the transition, in seconds.
+    window : float
+        Largest distance to the transition of the points used, in seconds.
+
+    Returns
+    -------
+    numpy.ndarray
+        Signal minus the fitted line, for each finite point used. Empty if there are
+        fewer than 5 points, or if they all have the same time.
+    """
+    offsets, signal = time[2:] - boundary, signal[2:]
+    used = (np.abs(offsets) <= window) & np.isfinite(signal)
+    offsets, signal = offsets[used], signal[used]
+    if len(signal) < 5 or offsets[0] == offsets[-1]:
+        return np.array([])
+    return signal - np.polyval(np.polyfit(offsets, signal, 1), offsets)
+
+
+def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20):
+    """
+    Estimate the noise of the jump between association and dissociation.
+
+    The jump is the difference between one point of each step. Its noise is the
+    median absolute deviation, scaled to a standard deviation, of the differences
+    between the noise of every dissociation point and every association point near
+    the transition.
+
+    Parameters
+    ----------
+    time_assoc : numpy.ndarray
+        Time of the association points, in seconds.
+    assoc : numpy.ndarray
+        Association signal, one value per time point.
+    time_disso : numpy.ndarray
+        Time of the dissociation points, in seconds. The first one is the time of
+        the transition.
+    disso : numpy.ndarray
+        Dissociation signal, one value per time point.
     window : float, optional
-        Seconds of each step used to estimate the noise. Default is 20.
-    correction_npoints : int or None, optional
-        Points per step averaged by the inter-step correction, None if the traces
-        were not corrected.
+        Seconds of each step, counted from the transition, used to estimate the
+        noise. Default is 20.
 
     Returns
     -------
     float
-        NaN if there are fewer than 5 fluctuations in a step. 0 after a one-point
-        correction, which matches both endpoints exactly.
+        Noise of the jump, in signal units. NaN if either step has fewer than 5
+        usable points in the window.
     """
-    if correction_npoints == 1:
-        return 0.0
-
     boundary = time_disso[0]
-    residuals = [_noise_residuals(time_assoc[::-1], assoc[::-1], boundary, window, correction_npoints),
-                 _noise_residuals(time_disso, disso, boundary, window, correction_npoints)]
+    residuals = [_noise_residuals(time_assoc[::-1], assoc[::-1], boundary, window),
+                 _noise_residuals(time_disso, disso, boundary, window)]
     if min(map(len, residuals)) < 5:
         return np.nan
 
@@ -69,17 +81,43 @@ def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20, correction
     return float(median_abs_deviation(np.subtract.outer(after, before), axis=None, scale='normal'))
 
 
-def inter_step_jumps(fit, threshold, noise_multiplier, noise_window, correction_npoints):
+def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
     """
-    Jump between association and dissociation of each trace.
+    Measure and flag the jump between association and dissociation of each trace.
 
-    See KineticsAnalyzer.check_inter_step_correction for the parameters and the
-    meaning of the flags.
+    The jump is the absolute difference between the last association point and the
+    first dissociation point, including points left out of the fits by trim_time.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the traces to check. It does not need to be fitted.
+    threshold : float
+        Relative cutoff, as a fraction of the absolute value of the last association
+        point (0.05 means 5%).
+    noise_multiplier : float or None
+        Noise cutoff, as a multiple of the estimated noise of the jump. With None,
+        only the relative cutoff is used and the noise is not estimated.
+    noise_window : float
+        Seconds on each side of the transition used to estimate the noise.
 
     Returns
     -------
     pandas.DataFrame
-        One row per trace.
+        One row per trace, with the columns:
+
+        - Trace: number of the trace, from 1.
+        - Association end: last association point.
+        - Dissociation start: first dissociation point.
+        - Jump: absolute difference between both points.
+        - Relative jump: jump divided by the absolute value of the association end.
+          NaN if the association ends at 0.
+        - Local noise: estimated noise of the jump. NaN if it was not estimated or
+          there are too few points.
+        - Jump / noise: jump divided by the noise. NaN if the noise is 0 or NaN.
+        - Flag: 'warn' if the jump is above both cutoffs, 'pass' if it is not, and
+          'not_evaluated' if an endpoint is missing or not finite, or if the jump is
+          above the relative cutoff and the noise could not be estimated.
     """
     n = len(fit.assoc_lst)
     time_disso_lst = [[]] * n if fit.disso_lst is None else fit.time_disso_lst
@@ -95,7 +133,7 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window, correction_
 
         noise = np.nan
         if noise_multiplier is not None and np.isfinite(jump):
-            noise = inter_step_noise(time_assoc, assoc, time_disso, disso, noise_window, correction_npoints)
+            noise = inter_step_noise(time_assoc, assoc, time_disso, disso, noise_window)
 
         if not np.isfinite(jump):
             flag = 'not_evaluated'
@@ -123,7 +161,28 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window, correction_
 
 
 def _response_span(time, signal, trim_time):
-    """95th percentile of the distances between the fitted association and its first 3 points."""
+    """
+    Get the size of the association response of one trace.
+
+    It is the 95th percentile of the absolute differences between the fitted
+    association points and the baseline, which is the median of the first three
+    association points (before trimming).
+
+    Parameters
+    ----------
+    time : numpy.ndarray
+        Time of the association points, in seconds.
+    signal : numpy.ndarray
+        Association signal, one value per time point.
+    trim_time : float
+        Seconds, from the first point, left out of the fit.
+
+    Returns
+    -------
+    float
+        Response span, in signal units. NaN if fewer than 3 points were fitted or if
+        the signal contains NaN.
+    """
     response = signal[time - time[0] >= trim_time]
     if len(response) < 3:
         return np.nan
@@ -132,15 +191,51 @@ def _response_span(time, signal, trim_time):
 
 def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise):
     """
-    Residual error of each trace in each fitted step.
+    Measure and flag the residual error of each trace in each fitted step.
 
-    See KineticsAnalyzer.check_kinetics_fit_rmse for the parameters and the meaning
-    of the flags.
+    Only the fitted points count: those left out by trim_time, or by the time limit
+    of a dissociation fit, are ignored. The normalised RMSE divides the error by the
+    association response span of the trace, which is used for both steps.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting whose active kinetics fit is checked.
+    threshold_percent : float
+        Normalised RMSE, in percent, from which a step warns.
+    min_response : float
+        Steps whose response span is at or below this value, in signal units, are
+        not scored.
+    fail_threshold_percent : float or None
+        Normalised RMSE, in percent, above which a step fails. With None, steps
+        warn but never fail.
+    min_signal_to_noise : float
+        Steps whose response span divided by the noise is below this value are not
+        scored. With 0, the noise is ignored.
 
     Returns
     -------
     pandas.DataFrame
-        One row per trace and fitted step, empty without a kinetics fit.
+        One row per trace and fitted step, empty without a kinetics fit, with the
+        columns:
+
+        - Trace: number of the trace, from 1.
+        - Phase: 'Association' or 'Dissociation'.
+        - Analyte_concentration_micromolar: analyte concentration of the trace.
+        - Fitted points: number of points used by the fit.
+        - RMSE: root mean square error of the fit, in signal units.
+        - Association response span: size of the association response.
+        - Estimated noise: median absolute deviation of the successive residual
+          differences, scaled to a standard deviation and divided by sqrt(2). NaN
+          with fewer than 4 fitted points.
+        - Signal / noise: response span divided by the noise. NaN if the noise is 0
+          or NaN.
+        - Normalised RMSE (%): RMSE as a percentage of the response span. NaN if the
+          step was not scored.
+        - Flag: 'pass', 'warn' or 'fail' for the scored steps, 'low_signal' if the
+          response or the signal-to-noise ratio is too low, and 'not_evaluated' if
+          the error, the response span or the noise is not available.
+        - Reason: why the step was not scored, missing for the scored steps.
     """
     steps = [('Association', fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
              ('Dissociation', fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit)]
@@ -193,7 +288,25 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
 
 
 def flagged_curves(errors):
-    """List the curves that warn or fail in a kinetics_fit_errors table, with the steps that did."""
+    """
+    List the curves that warn or fail, with the steps that triggered it.
+
+    Parameters
+    ----------
+    errors : pandas.DataFrame
+        Table returned by kinetics_fit_errors.
+
+    Returns
+    -------
+    list of dict
+        One entry per curve with at least one step flagged 'warn' or 'fail', with:
+
+        - 'Trace': number of the trace, from 1.
+        - 'Analyte_concentration_micromolar': analyte concentration of the trace.
+        - 'Flag': 'fail' if any step fails, 'warn' otherwise.
+        - 'Phases': list with the Phase, Flag and Normalised RMSE (%) of each step
+          that warns or fails.
+    """
     curves = []
     for trace, rows in errors[errors['Flag'].isin(['warn', 'fail'])].groupby('Trace'):
         curves.append({

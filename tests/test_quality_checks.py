@@ -67,25 +67,15 @@ def test_warns_only_above_both_cutoffs(monkeypatch):
     assert kinetics.check_inter_step_correction(noise_multiplier=4)["fit"]["flag"] == "pass"
 
 
-# The noise needs enough points in its window, except after a one-point correction.
+# Without enough points in the noise window, a jump above the relative cutoff is not evaluated.
 def test_noise_window():
     kinetics = analyzer(fit=fitter(
         [[1.9, 2.0, 1.8, 1.9, 2.1, 1.8, 2.0, 1.6, 2.4]], [[2.8, 1.2, 2.4, 1.9, 2.3, 2.0, 1.8, 1.7, 2.1]],
         time_assoc=[np.arange(-9, 0) / 5], time_disso=[np.arange(9) / 5]))
-    for npoints in (None, 2):
-        traces = kinetics.check_inter_step_correction(correction_npoints=npoints)["fit"]["traces"]
-        assert traces["Local noise"][0] > 0
-        result = kinetics.check_inter_step_correction(noise_window_seconds=0.1, correction_npoints=npoints)["fit"]
-        assert result["flag"] == "not_evaluated"
-        assert np.isnan(result["traces"]["Local noise"][0])
-
-    result = kinetics.check_inter_step_correction(correction_npoints=1)["fit"]
-    assert result["flag"] == "warn"
-    assert result["traces"]["Local noise"][0] == 0
-
-    # Fewer points in the window than in the correction
-    result = kinetics.check_inter_step_correction(correction_npoints=8)["fit"]
+    assert kinetics.check_inter_step_correction()["fit"]["traces"]["Local noise"][0] > 0
+    result = kinetics.check_inter_step_correction(noise_window_seconds=0.1)["fit"]
     assert result["flag"] == "not_evaluated"
+    assert np.isnan(result["traces"]["Local noise"][0])
 
 
 # The noise of densely sampled steps agrees with the full distribution of differences.
@@ -105,7 +95,7 @@ def test_densely_sampled_noise():
 
 @pytest.mark.parametrize("parameter, value", [
     ("threshold", -0.05), ("threshold", np.nan), ("noise_multiplier", 0), ("noise_multiplier", np.inf),
-    ("noise_window_seconds", 0), ("correction_npoints", 0), ("correction_npoints", 1.5),
+    ("noise_window_seconds", 0),
 ])
 def test_inter_step_invalid_arguments(parameter, value):
     with pytest.raises(ValueError, match=parameter):
