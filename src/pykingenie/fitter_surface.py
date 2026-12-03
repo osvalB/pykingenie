@@ -802,6 +802,27 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return None
 
+    def estimate_steady_state_kd(self):
+        """
+        Estimate the starting Kd of the kinetic fits with a one-site steady-state fit.
+
+        Use it for data that do not reach equilibrium. The estimate is not a result: the
+        steady-state fit is neither kept as the active fit nor saved in fit_results.
+
+        Returns
+        -------
+        None
+            Sets Kd_ss and Smax_upper_bound_factor. The active fit, if any, is saved and
+            cleared.
+        """
+        self.clear_fittings()
+        self._fit_in_progress = True
+        try:
+            self.fit_steady_state_one_site()
+        finally:
+            self._fit_in_progress = False
+        self.clear_fittings()
+
     def get_k_off_initial_guess(self):
         """
         Get initial guess and bounds for k_off parameter.

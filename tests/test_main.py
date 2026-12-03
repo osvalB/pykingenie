@@ -491,6 +491,7 @@ def test_submit_kinetics_fitting_heterogeneous_ligand_model_routing():
         shared_smax=True,
         Kd1_values=[Kd1_true],
         Kd2_values=[Kd2_true],
+        force=True,  # the fast site loses half of the signal within 5 points
     )
 
     df_fit = fitter.fit_params_kinetics

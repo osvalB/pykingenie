@@ -370,9 +370,10 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
         - Points above half: dissociation points before the signal falls below half of
           the signal lost, for two points in a row. Points left out by trim_time count
           as part of the dissociation. NaN if it never falls or was not evaluated.
-        - Flag: 'warn' if there are fewer than min_points points above half, 'pass' if
-          there are more, and 'not_evaluated' if the signal lost is too small compared
-          with the noise, or if there are fewer than 10 dissociation points.
+        - Flag: 'warn' if there are fewer than min_points points above half and the
+          curve loses at least half of the association end, 'pass' otherwise, and
+          'not_evaluated' if the signal lost is too small compared with the noise, or if
+          there are fewer than 10 dissociation points.
     """
     rows = []
     if fit.disso_lst is not None:
@@ -388,8 +389,62 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                     # Two points in a row, so that a single noisy point does not decide it
                     falls = np.flatnonzero(below[:-1] & below[1:])
                     points = falls[0] if len(falls) else np.nan
-                    flag = 'warn' if points < min_points else 'pass'
+                    # A jump between steps can be most of a small loss, so a small loss never warns
+                    flag = 'warn' if points < min_points and lost >= start / 2 else 'pass'
             rows.append((i + 1, conc, start, end, noise, points, flag))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Dissociation end',
                                        'Noise', 'Points above half', 'Flag'])
+
+
+def association_equilibria(fit, min_signal_to_noise, min_equilibrium):
+    """
+    Measure how close each association curve gets to equilibrium, and flag it.
+
+    For a signal that starts at 0 and approaches equilibrium exponentially, the ratio
+    between the signals at the end and at half of the association gives the fraction of
+    the equilibrium signal reached at the end: 1 - (end / half - 1)^2.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It does not need to be fitted.
+    min_signal_to_noise : float
+        Curves whose association end is below this multiple of the noise are not
+        evaluated.
+    min_equilibrium : float
+        Fraction of the equilibrium signal that a curve must reach, from 0 to 1.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per curve, with the columns:
+
+        - Curve: number of the curve, from 1.
+        - Concentration [µM]: analyte concentration of the curve.
+        - Association end: median of the last 5 association points.
+        - Association noise: noise of the association points.
+        - Equilibrium reached: estimated fraction of the equilibrium signal reached at
+          the end of the association, from 0 to 1. NaN if it was not evaluated.
+        - Equilibrium flag: 'pass' if the fraction is at least min_equilibrium, 'warn' if
+          it is not, and 'not_evaluated' if the signal is too low or there are fewer than
+          10 association points.
+    """
+    rows = []
+    for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
+        time, assoc = np.asarray(time, dtype=float), np.asarray(assoc, dtype=float)
+        end = noise = reached = np.nan
+        flag = 'not_evaluated'
+        if len(assoc) >= 10:
+            end, noise = np.median(assoc[-5:]), successive_noise(assoc)
+            if end > 0 and end >= min_signal_to_noise * noise:
+                middle = np.searchsorted(time, (time[0] + time[-1]) / 2)
+                half = np.median(assoc[max(middle - 2, 0):middle + 3])
+                # An end of at least twice the half signal means no sign of a plateau
+                rise = np.clip(end / half - 1, 0, 1) if half > 0 else 1.0
+                reached = 1 - rise ** 2
+                flag = 'pass' if reached >= min_equilibrium else 'warn'
+        rows.append((i + 1, conc, end, noise, reached, flag))
+
+    return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
+                                       'Equilibrium reached', 'Equilibrium flag'])
