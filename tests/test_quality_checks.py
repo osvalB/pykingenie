@@ -1,0 +1,218 @@
+"""
+Quality checks of surface sensorgrams: jumps between association and dissociation,
+and the residual error of the kinetics fits.
+"""
+import numpy as np
+import pytest
+from scipy.stats import median_abs_deviation
+
+from pykingenie import KineticsAnalyzer, KineticsFitter
+from pykingenie.kingenie_surface import KinGenieCsv
+
+TIME = np.arange(8.0)
+STEP = np.array([0, 0, 0, 10, 10, 10, 10, 10.0])
+
+
+def analyzer(**fittings):
+    result = KineticsAnalyzer()
+    for name, fitting in fittings.items():
+        result.add_fitting(fitting, name)
+    return result
+
+
+def fitter(assoc, disso=None, time_assoc=None, time_disso=None, trim_time=0):
+    """Fitter with the given traces, sampled every second unless times are given."""
+    assoc = [np.asarray(y, dtype=float) for y in assoc]
+    if disso is not None:
+        disso = [np.asarray(y, dtype=float) for y in disso]
+        time_disso = time_disso or [100.0 + np.arange(len(y)) for y in disso]
+    return KineticsFitter(time_assoc or [np.arange(len(y), dtype=float) for y in assoc], assoc,
+                          [0.1 * (i + 1) for i in range(len(assoc))], time_disso, disso, trim_time=trim_time)
+
+
+# ---------------------------------------------------------------- inter-step jump
+
+# Too few points to estimate the noise: only jumps within the relative cutoff pass.
+def test_relative_cutoff_and_unavailable_noise():
+    kinetics = analyzer(
+        mixed=fitter([[10.0, 1.0], [-200.0, -100.0], [np.nan]], [[1.05, 5.0], [-90.0, -200.0], []],
+                     time_disso=[np.array([2.0, 3.0]), np.array([2.0, 3.0]), np.array([])]),
+        zero=fitter([[0.0], [0.0]], [[0.0], [0.01]]),
+        association_only=fitter([[1.0]]),
+        solution=object(),  # not a surface fitting
+    )
+    results = kinetics.check_inter_step_correction()
+    assert {name: r["flag"] for name, r in results.items()} == {
+        "mixed": "not_evaluated", "zero": "not_evaluated", "association_only": "not_evaluated"}
+    assert list(results["mixed"]["traces"]["Flag"]) == ["pass", "not_evaluated", "not_evaluated"]
+
+    results = kinetics.check_inter_step_correction(noise_multiplier=None)
+    assert results["mixed"]["flag"] == results["zero"]["flag"] == "warn"
+    assert results["mixed"]["traces"]["Jump"][1] == 10.0
+    assert results["mixed"]["traces"]["Relative jump"][1] == 0.1
+    assert list(results["zero"]["traces"]["Flag"]) == ["pass", "warn"]
+    assert results["zero"]["traces"]["Relative jump"].isna().all()
+
+    relaxed = kinetics.check_inter_step_correction(threshold=0.11, noise_multiplier=None)
+    assert relaxed["mixed"]["traces"]["Flag"][1] == "pass"
+
+
+# A jump exactly at the noise cutoff passes.
+def test_warns_only_above_both_cutoffs(monkeypatch):
+    monkeypatch.setattr("pykingenie.utils.quality_checks.inter_step_noise", lambda *args: 0.125)
+    kinetics = analyzer(fit=fitter([[4.0]] * 3, [[4.125], [4.375], [4.5]]))
+    result = kinetics.check_inter_step_correction()["fit"]
+    assert list(result["traces"]["Flag"]) == ["pass", "pass", "warn"]
+    assert list(result["traces"]["Jump / noise"]) == [1.0, 3.0, 4.0]
+    assert kinetics.check_inter_step_correction(noise_multiplier=4)["fit"]["flag"] == "pass"
+
+
+# Without enough points in the noise window, a jump above the relative cutoff is not evaluated.
+def test_noise_window():
+    kinetics = analyzer(fit=fitter(
+        [[1.9, 2.0, 1.8, 1.9, 2.1, 1.8, 2.0, 1.6, 2.4]], [[2.8, 1.2, 2.4, 1.9, 2.3, 2.0, 1.8, 1.7, 2.1]],
+        time_assoc=[np.arange(-9, 0) / 5], time_disso=[np.arange(9) / 5]))
+    assert kinetics.check_inter_step_correction()["fit"]["traces"]["Local noise"][0] > 0
+    result = kinetics.check_inter_step_correction(noise_window_seconds=0.1)["fit"]
+    assert result["flag"] == "not_evaluated"
+    assert np.isnan(result["traces"]["Local noise"][0])
+
+
+# The noise of densely sampled steps agrees with the full distribution of differences.
+def test_densely_sampled_noise():
+    samples = np.arange(400)
+    time_assoc, time_disso = (samples - 400) / 40, samples / 40
+    assoc, disso = 2.0 + 0.03 * np.sin(samples * 0.65), 2.3 + 0.05 * np.cos(samples * 0.91)
+    left = assoc[:-2] - np.polyval(np.polyfit(time_assoc[:-2], assoc[:-2], 1), time_assoc[:-2])
+    right = disso[2:] - np.polyval(np.polyfit(time_disso[2:], disso[2:], 1), time_disso[2:])
+    expected = median_abs_deviation(np.subtract.outer(right, left), axis=None, scale="normal")
+
+    kinetics = analyzer(fit=fitter([assoc], [disso], time_assoc=[time_assoc], time_disso=[time_disso]))
+    result = kinetics.check_inter_step_correction()["fit"]
+    assert result["flag"] == "warn"
+    assert result["traces"]["Local noise"][0] == pytest.approx(expected, rel=0.03)
+
+
+@pytest.mark.parametrize("parameter, value", [
+    ("threshold", -0.05), ("threshold", np.nan), ("noise_multiplier", 0), ("noise_multiplier", np.inf),
+    ("noise_window_seconds", 0),
+])
+def test_inter_step_invalid_arguments(parameter, value):
+    with pytest.raises(ValueError, match=parameter):
+        KineticsAnalyzer().check_inter_step_correction(**{parameter: value})
+
+
+# --------------------------------------------------------------- error of the fits
+
+# Only fitted points count, and both steps use the association response span.
+def test_trimmed_points_and_shared_span():
+    fit = fitter([[100, 0, 0, 4, 4, 4, 4, 4]], [[0, 0, 0, 4, 4, 4, 4, 4]], trim_time=3)
+    fit.signal_assoc_fit = [np.array([np.nan, -100, -100, 4, 4, 4, 4, 4])]
+    fit.signal_disso_fit = [np.array([np.nan, -100, -100, 3.5, 3.5, 3.5, 3.5, 3.5])]
+    kinetics = analyzer(fit=fit)
+
+    result = kinetics.check_kinetics_fit_rmse(threshold_percent=12.6, fail_threshold_percent=None)["fit"]
+    traces = result["traces"]
+    assert result["flag"] == "pass"
+    assert list(traces["Fitted points"]) == [5, 5]
+    assert list(traces["Association response span"]) == [4, 4]
+    assert list(traces["RMSE"]) == [0, 0.5]
+    assert list(traces["Normalised RMSE (%)"]) == [0, 12.5]
+
+    result = kinetics.check_kinetics_fit_rmse(threshold_percent=12.5, fail_threshold_percent=None)["fit"]
+    assert list(result["traces"]["Flag"]) == ["pass", "warn"]
+
+
+# The warning threshold is inclusive and the failure threshold exclusive.
+def test_flags_and_flagged_curves():
+    fit = fitter([STEP, STEP], [STEP, STEP])
+    fit.signal_assoc_fit = [STEP + 0.5, STEP + 1]
+    fit.signal_disso_fit = [STEP + 1.25, STEP + 0.25]
+    result = analyzer(fit=fit).check_kinetics_fit_rmse()["fit"]
+    assert result["flag"] == "fail"
+    assert list(result["traces"]["Normalised RMSE (%)"]) == [5, 10, 12.5, 2.5]
+    assert list(result["traces"]["Flag"]) == ["warn", "warn", "fail", "pass"]
+    assert result["flagged_curves"] == [
+        {"Trace": 1, "Analyte_concentration_micromolar": 0.1, "Flag": "fail", "Phases": [
+            {"Phase": "Association", "Flag": "warn", "Normalised RMSE (%)": 5},
+            {"Phase": "Dissociation", "Flag": "fail", "Normalised RMSE (%)": 12.5}]},
+        {"Trace": 2, "Analyte_concentration_micromolar": 0.2, "Flag": "warn", "Phases": [
+            {"Phase": "Association", "Flag": "warn", "Normalised RMSE (%)": 10}]},
+    ]
+
+
+# Steps with a low signal are not scored, and do not hide the steps that pass.
+def test_low_signal():
+    time = np.arange(9)
+    weak = np.array([0, 0, 0] + [0.05] * 6)
+    weak_fit = weak + 0.02 * (-1.0) ** time
+    mixed = fitter([weak, 200 * weak])
+    mixed.signal_assoc_fit = [weak_fit, 200 * weak + 0.25]
+    weak_only = fitter([weak])
+    weak_only.signal_assoc_fit = [weak_fit]
+    kinetics = analyzer(mixed=mixed, weak_only=weak_only, unfitted=fitter([weak]), solution=object())
+
+    results = kinetics.check_kinetics_fit_rmse()
+    assert {name: r["flag"] for name, r in results.items()} == {
+        "mixed": "pass", "weak_only": "not_evaluated", "unfitted": "not_evaluated"}
+    assert results["unfitted"]["traces"].empty
+    assert results["mixed"]["flagged_curves"] == results["unfitted"]["flagged_curves"] == []
+    traces = results["mixed"]["traces"]
+    noise = 0.04 / (0.6744897501960817 * np.sqrt(2))
+    assert list(traces["Flag"]) == ["low_signal", "pass"]
+    assert traces["Estimated noise"][0] == pytest.approx(noise)
+    assert traces["Signal / noise"][0] == pytest.approx(0.05 / noise)
+    assert traces["RMSE"][0] == pytest.approx(0.02)
+    assert np.isnan(traces["Normalised RMSE (%)"][0])
+
+    by_response = kinetics.check_kinetics_fit_rmse(min_response=0.05, min_signal_to_noise=0)
+    assert list(by_response["mixed"]["traces"]["Flag"]) == ["low_signal", "pass"]
+
+
+# Steps that cannot be scored say why.
+@pytest.mark.parametrize("signal, fitted, trim_time, reason", [
+    (STEP, np.full(8, np.nan), 0, "non-finite"),
+    (STEP, STEP, 20, "empty"),
+    (STEP, STEP, 6, "span is unavailable"),
+    (STEP, STEP, 5, "at least four points"),
+])
+def test_not_evaluated(signal, fitted, trim_time, reason):
+    fit = fitter([signal], trim_time=trim_time)
+    fit.signal_assoc_fit = [fitted]
+    result = analyzer(fit=fit).check_kinetics_fit_rmse()["fit"]
+    assert result["flag"] == "not_evaluated"
+    assert reason in result["traces"]["Reason"][0]
+
+
+# Real fits: every point of a perfect fit counts, and only those within a time limit.
+def test_simulated_data():
+    experiment = KinGenieCsv()
+    experiment.read_csv("./test_files/simulation_Kd-10_koff-0.01.csv")
+    kinetics = KineticsAnalyzer()
+    kinetics.add_experiment(experiment, "simulation")
+    kinetics.merge_ligand_conc_df()
+    kinetics.generate_fittings(kinetics.combined_ligand_conc_df)
+    fit, = kinetics.fittings.values()
+
+    kinetics.submit_steady_state_fitting()
+    kinetics.submit_kinetics_fitting(shared_smax=True, compute_k_obs=False)
+    result, = kinetics.check_kinetics_fit_rmse().values()
+    assert result["flag"] == "pass"
+    assert list(result["traces"]["Fitted points"]) == [len(y) for y in fit.assoc_lst + fit.disso_lst]
+
+    fit.fit_one_site_dissociation(time_limit=20)
+    result, = kinetics.check_kinetics_fit_rmse().values()
+    assert set(result["traces"]["Phase"]) == {"Dissociation"}
+    assert list(result["traces"]["Fitted points"]) == [len(y) for y in fit.disso_lst_subset]
+    assert len(fit.disso_lst_subset[0]) < len(fit.disso_lst[0])
+    assert result["traces"]["RMSE"].max() < 1e-3
+
+
+@pytest.mark.parametrize("parameter, value", [
+    ("threshold_percent", 0), ("threshold_percent", np.nan), ("min_response", -1), ("min_response", np.inf),
+    ("fail_threshold_percent", 0), ("fail_threshold_percent", np.nan),
+    ("min_signal_to_noise", -1), ("min_signal_to_noise", np.inf),
+])
+def test_rmse_invalid_arguments(parameter, value):
+    with pytest.raises(ValueError, match=parameter):
+        KineticsAnalyzer().check_kinetics_fit_rmse(**{parameter: value})

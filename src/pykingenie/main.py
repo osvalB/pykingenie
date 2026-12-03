@@ -7,6 +7,7 @@ from .fitter_surface  import KineticsFitter
 from .fitter_solution import KineticsFitterSolution
 
 from .utils.processing import get_plotting_df
+from .utils.quality_checks import flagged_curves, inter_step_jumps, kinetics_fit_errors
 
 from .solution_exp import SolutionBasedExp
 
@@ -1021,6 +1022,141 @@ class KineticsAnalyzer:
         labels = [item for sublist in labels for item in sublist]
 
         return get_plotting_df(labels)
+
+    def check_inter_step_correction(self, threshold=0.05, noise_multiplier=3.0,
+                                    noise_window_seconds=20.0):
+        """
+        Check for signal jumps between association and dissociation in surface fittings.
+
+        Compares the last association point with the first dissociation point,
+        including points left out of the fits by trim_time. A trace warns when the
+        jump exceeds both the relative cutoff and the noise cutoff. No fit is needed,
+        only generate_fittings, preferably on data with the association aligned.
+
+        Parameters
+        ----------
+        threshold : float, optional
+            Relative cutoff, as a fraction of the last association point. Default is 0.05 (5%).
+        noise_multiplier : float or None, optional
+            Noise cutoff, as a multiple of the estimated noise of the jump. Default is 3.
+            With None, only the relative cutoff is used.
+        noise_window_seconds : float, optional
+            Seconds on each side of the transition used to estimate the noise. Default is 20.
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'warn' if any trace warns, 'pass' if all pass, 'not_evaluated' otherwise.
+            - 'traces': DataFrame with one row per trace and the columns Trace (from 1),
+              Association end, Dissociation start, Jump, Relative jump, Local noise,
+              Jump / noise and Flag. A trace is 'not_evaluated' if an endpoint is missing,
+              or if the jump exceeds the relative cutoff and there are too few points to
+              estimate the noise.
+
+        Raises
+        ------
+        ValueError
+            If threshold is negative, if noise_multiplier or noise_window_seconds is not
+            positive, or if any of them is not finite.
+        """
+        if not 0 <= threshold < np.inf:
+            raise ValueError("threshold must be a finite, nonnegative fraction, got " + repr(threshold))
+        if noise_multiplier is not None and not 0 < noise_multiplier < np.inf:
+            raise ValueError("noise_multiplier must be a positive number or None, got " + repr(noise_multiplier))
+        if not 0 < noise_window_seconds < np.inf:
+            raise ValueError("noise_window_seconds must be a positive number, got " +
+                             repr(noise_window_seconds))
+
+        results = {}
+        for name in self.fittings_names:
+            if not isinstance(self.fittings[name], KineticsFitter):
+                continue
+            traces = inter_step_jumps(
+                self.fittings[name], threshold, noise_multiplier, noise_window_seconds)
+            flags = set(traces['Flag'])
+            flag = 'warn' if 'warn' in flags else 'pass' if flags == {'pass'} else 'not_evaluated'
+            results[name] = {'flag': flag, 'traces': traces}
+
+        return results
+
+    def check_kinetics_fit_rmse(self, threshold_percent=5.0, min_response=0.0,
+                                fail_threshold_percent=10.0, min_signal_to_noise=20.0):
+        """
+        Check the residual error of the active kinetics fit, per trace and fitted step.
+
+        The normalised RMSE is the RMSE of the fitted points, as a percentage of the
+        association response span of the trace. The span is the 95th percentile of the
+        distances between the fitted association points and the median of the first
+        three association points. Both steps of a trace use the same span.
+
+        Steps with a low signal are not scored. Their noise is the scaled median
+        absolute deviation of successive residual differences, divided by sqrt(2).
+
+        Parameters
+        ----------
+        threshold_percent : float, optional
+            Normalised RMSE from which a step warns. Default is 5.
+        min_response : float, optional
+            Steps whose response span is at or below this value, in signal units, are
+            not scored. Default is 0.
+        fail_threshold_percent : float or None, optional
+            Normalised RMSE above which a step fails. Default is 10. None for warnings only.
+        min_signal_to_noise : float, optional
+            Steps whose response span divided by the noise is below this value are not
+            scored. Default is 20. Use 0 to disable it.
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'fail' if any step fails, else 'warn' if any warns, else 'pass' if
+              at least one passes and the others have a low signal, else 'not_evaluated'.
+            - 'traces': DataFrame with one row per trace and fitted step, and the columns
+              Trace (from 1), Phase, Analyte_concentration_micromolar, Fitted points, RMSE,
+              Association response span, Estimated noise, Signal / noise, Normalised RMSE (%),
+              Flag and Reason (why a step was not scored). Steps flagged 'low_signal' or
+              'not_evaluated' are not scored.
+            - 'flagged_curves': list with one dict per curve that warns or fails, with its
+              Trace, Analyte_concentration_micromolar, Flag and Phases (the Phase, Flag and
+              Normalised RMSE (%) of each step that warns or fails).
+
+        Raises
+        ------
+        ValueError
+            If threshold_percent is not positive, if min_response or min_signal_to_noise is
+            negative, if fail_threshold_percent is below threshold_percent, or if any of
+            them is not finite.
+        """
+        if not 0 < threshold_percent < np.inf:
+            raise ValueError("threshold_percent must be a positive percentage, got " + repr(threshold_percent))
+        if not 0 <= min_response < np.inf:
+            raise ValueError("min_response must be finite and nonnegative, got " + repr(min_response))
+        if fail_threshold_percent is not None and not threshold_percent <= fail_threshold_percent < np.inf:
+            raise ValueError("fail_threshold_percent must be None or a percentage of at least "
+                             "threshold_percent, got " + repr(fail_threshold_percent))
+        if not 0 <= min_signal_to_noise < np.inf:
+            raise ValueError("min_signal_to_noise must be finite and nonnegative, got " + repr(min_signal_to_noise))
+
+        results = {}
+        for name in self.fittings_names:
+            if not isinstance(self.fittings[name], KineticsFitter):
+                continue
+            traces = kinetics_fit_errors(
+                self.fittings[name], threshold_percent, min_response,
+                fail_threshold_percent, min_signal_to_noise)
+            flags = set(traces['Flag'])
+            if 'fail' in flags:
+                flag = 'fail'
+            elif 'warn' in flags:
+                flag = 'warn'
+            else:
+                flag = 'pass' if flags - {'low_signal'} == {'pass'} else 'not_evaluated'
+            results[name] = {'flag': flag, 'traces': traces, 'flagged_curves': flagged_curves(traces)}
+
+        return results
 
     def create_export_df(self,type='raw'):
 
