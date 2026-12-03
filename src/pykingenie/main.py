@@ -706,8 +706,8 @@ class KineticsAnalyzer:
             - 'flags': list with 'steady_state', 'kinetics' or both, or only 'blocked'.
 
               - 'steady_state': the curves have several concentrations, were not measured
-                in a single cycle, and all those with enough signal reach at least 90% of
-                their equilibrium signal.
+                in a single cycle, and all those with enough signal level off by the end of
+                the association. A slow phase after a fast one can be missed.
               - 'kinetics': the highest concentration does not decay too fast (see the
                 'Decay flag' column).
               - 'blocked': neither fit is allowed, or the highest concentration ends the
@@ -717,9 +717,12 @@ class KineticsAnalyzer:
               'steady_state' and 'kinetics'. Empty if both are allowed.
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Association end (median of the last 5 points),
-              Association noise, Equilibrium reached (fraction of the equilibrium signal,
-              NaN if not evaluated), Equilibrium flag ('pass', 'warn', or 'not_evaluated'
-              if the signal is too low) and Decay flag ('warn' if the curve loses at least
+              Association noise, Normalised slope (slope of the last 20% of the association,
+              multiplied by its duration and divided by its end signal, NaN if not
+              evaluated), Slope error (caused by the noise), Equilibrium flag ('warn' if the
+              normalised slope is above 0.25 by more than its error, 'pass' if it is not, or
+              'not_evaluated' if the signal is too low or there are too few points) and
+              Decay flag ('warn' if the curve loses at least
               half of its signal and fewer than 5 dissociation points pass before half of
               the loss, 'pass' if not, or 'not_evaluated' if too little signal is lost or
               there are too few points).
@@ -729,7 +732,7 @@ class KineticsAnalyzer:
         results = {}
         for name, decay in decays.items():
             fit = self.fittings[name]
-            df = association_equilibria(fit, min_signal_to_noise=20, min_equilibrium=0.9)
+            df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.25)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
 
@@ -741,7 +744,7 @@ class KineticsAnalyzer:
                 if fit.is_single_cycle:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
                 elif (df['Equilibrium flag'] == 'warn').any():
-                    reasons['steady_state'] = 'the association does not reach equilibrium in all curves'
+                    reasons['steady_state'] = 'the association does not level off in all curves'
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
 

@@ -65,19 +65,21 @@ def test_data_without_dissociation_or_with_few_points():
         "association_only": ["steady_state", "kinetics"], "short": ["blocked"]}
 
 
-@pytest.mark.parametrize("slow_rate, slow_amplitude, drift, flag", [
-    (0.2, 50, 0.0, "pass"),
-    (0.2, 50, 0.02, "pass"),    # a small drift is not a slow phase
-    (0.002, 50, 0.0, "warn"),   # the fast phase levels off, the slow one does not
-    (0.02, 50, 0.0, "pass"),    # 95% of the equilibrium signal
-    (0.0, 0, 0.5, "warn"),      # the rise does not slow down
+# The slope is relative to the final signal and the duration. The wiggle is the noise.
+@pytest.mark.parametrize("slope, wiggle, flag", [
+    (0.0, 0.2, "pass"),   # already on the plateau at the first point
+    (0.2, 0.0, "pass"),
+    (0.3, 0.0, "warn"),
+    (-0.3, 0.0, "warn"),
+    (0.3, 0.2, "pass"),   # above the limit by less than the noise error
+    (0.5, 0.2, "warn"),
 ])
-def test_equilibrium_with_a_fast_and_a_slow_phase(slow_rate, slow_amplitude, drift, flag):
+def test_equilibrium_flag(slope, wiggle, flag):
     time = np.arange(0, 121.0)
-    signal = (50 * (1 - np.exp(-0.2 * time)) + slow_amplitude * (1 - np.exp(-slow_rate * time))
-              + drift * time + np.random.default_rng(0).normal(0, 0.05, 121))
-    fit = KineticsFitter([time], [signal], [1.0], name_lst=["x"])
-    assert analyzer(x=fit).classify_fittings()["x"]["curves"]["Equilibrium flag"][0] == flag
+    signal = 10 + slope * 10 / 120 * (time - 120) + wiggle * (-1) ** np.arange(121)
+    curves = analyzer(x=KineticsFitter([time], [signal], [1.0], name_lst=["x"])).classify_fittings()["x"]["curves"]
+    assert curves["Equilibrium flag"][0] == flag
+    assert curves["Normalised slope"][0] == pytest.approx(abs(slope), abs=0.03)
 
 
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
