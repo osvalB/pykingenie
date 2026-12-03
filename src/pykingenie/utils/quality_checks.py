@@ -5,6 +5,29 @@ import pandas as pd
 from scipy.stats import median_abs_deviation
 
 
+def successive_noise(signal):
+    """
+    Estimate the noise of a signal from the differences between successive points.
+
+    It is the median absolute deviation of the differences, scaled to a standard
+    deviation and divided by sqrt(2), because each difference has the noise of two
+    points. Slow changes of the signal barely affect it.
+
+    Parameters
+    ----------
+    signal : numpy.ndarray
+        Signal of each point, in order of time.
+
+    Returns
+    -------
+    float
+        Noise of each point, in signal units. NaN with fewer than 4 points.
+    """
+    if len(signal) < 4:
+        return np.nan
+    return float(median_abs_deviation(np.diff(signal), scale='normal') / np.sqrt(2))
+
+
 def _noise_residuals(time, signal, boundary, window):
     """
     Get the noise of one step near the transition between association and dissociation.
@@ -253,11 +276,10 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
             residuals = residuals[time - time[0] >= fit.trim_time]
 
             span = spans[i]
-            rmse = noise = percent = np.nan
+            rmse = percent = np.nan
             if len(residuals):
                 rmse = float(np.sqrt(np.mean(residuals ** 2)))
-            if len(residuals) >= 4:
-                noise = float(median_abs_deviation(np.diff(residuals), scale='normal') / np.sqrt(2))
+            noise = successive_noise(residuals)
             signal_to_noise = span / noise if noise > 0 else np.nan
 
             flag, reason = 'not_evaluated', None
@@ -316,3 +338,58 @@ def flagged_curves(errors):
             'Phases': rows[['Phase', 'Flag', 'Normalised RMSE (%)']].to_dict('records'),
         })
     return curves
+
+
+def dissociation_decays(fit, min_points, min_signal_to_noise):
+    """
+    Measure how many points each curve takes to lose half of its signal, and flag it.
+
+    The signal lost is the difference between the end of the association and the end
+    of the dissociation. Using the association means that a signal that is gone before
+    the first dissociation point still counts as a fast decay.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It does not need to be fitted.
+    min_points : int
+        Dissociation points a curve must keep above half of the signal lost.
+    min_signal_to_noise : float
+        Curves that lose less than this multiple of the noise are not evaluated.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per curve, empty without dissociation data, with the columns:
+
+        - Curve: number of the curve, from 1.
+        - Concentration [µM]: analyte concentration of the curve.
+        - Association end: median of the last 5 association points.
+        - Dissociation end: median of the last 5 dissociation points.
+        - Noise: noise of the dissociation points.
+        - Points above half: dissociation points before the signal falls below half of
+          the signal lost, for two points in a row. Points left out by trim_time count
+          as part of the dissociation. NaN if it never falls or was not evaluated.
+        - Flag: 'warn' if there are fewer than min_points points above half, 'pass' if
+          there are more, and 'not_evaluated' if the signal lost is too small compared
+          with the noise, or if there are fewer than 10 dissociation points.
+    """
+    rows = []
+    if fit.disso_lst is not None:
+        for i, (conc, assoc, disso) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst, fit.disso_lst)):
+            assoc, disso = np.asarray(assoc, dtype=float), np.asarray(disso, dtype=float)
+            start, end = np.median(assoc[-5:]), np.nan
+            points, flag, noise = np.nan, 'not_evaluated', successive_noise(disso)
+            if len(disso) >= 10:
+                end = np.median(disso[-5:])
+                lost = start - end
+                if lost > 0 and lost >= min_signal_to_noise * noise:
+                    below = disso < end + lost / 2
+                    # Two points in a row, so that a single noisy point does not decide it
+                    falls = np.flatnonzero(below[:-1] & below[1:])
+                    points = falls[0] if len(falls) else np.nan
+                    flag = 'warn' if points < min_points else 'pass'
+            rows.append((i + 1, conc, start, end, noise, points, flag))
+
+    return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Dissociation end',
+                                       'Noise', 'Points above half', 'Flag'])

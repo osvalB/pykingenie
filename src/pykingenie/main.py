@@ -7,7 +7,7 @@ from .fitter_surface  import KineticsFitter
 from .fitter_solution import KineticsFitterSolution
 
 from .utils.processing import get_plotting_df
-from .utils.quality_checks import flagged_curves, inter_step_jumps, kinetics_fit_errors
+from .utils.quality_checks import dissociation_decays, flagged_curves, inter_step_jumps, kinetics_fit_errors
 
 from .solution_exp import SolutionBasedExp
 
@@ -618,6 +618,65 @@ class KineticsAnalyzer:
                 flag = 'not_evaluated'
             else:
                 flag = 'pass' if top['Above threshold'].any() else 'warn'
+            results[name] = {'flag': flag, 'curves': df}
+
+        return results
+
+    def check_fast_decay(self, min_points=5, min_signal_to_noise=20):
+        """
+        Check that the highest concentration of each surface fitting does not decay too fast.
+
+        If the signal is lost within a few dissociation points, there is too little data
+        to determine k_off. The signal lost is measured from the end of the association,
+        so a signal that is gone before the first dissociation point is also detected.
+        Only the highest concentration sets the flag. No fit is needed, only
+        generate_fittings.
+
+        A jump between association and dissociation, such as an SPR bulk shift, looks like
+        a fast decay if it is larger than about half of the signal lost. Subtract the
+        reference and correct the jump between steps first.
+
+        Parameters
+        ----------
+        min_points : int, optional
+            Dissociation points the highest concentration must keep before losing half of
+            the signal. Default is 5.
+        min_signal_to_noise : float, optional
+            Curves that lose less than this multiple of the noise are not evaluated.
+            Default is 20.
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'warn' if the curve with the highest concentration decays too fast,
+              'pass' if it does not, 'not_evaluated' if it loses too little signal or has
+              fewer than 10 dissociation points. With replicates of that concentration,
+              one that decays too fast is enough to warn.
+            - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
+              Concentration [µM], Association end and Dissociation end (medians of the last
+              5 points of each step), Noise (of the dissociation), Points above half
+              (dissociation points before half of the signal is lost, including those left
+              out by trim_time; NaN if not evaluated) and Flag (of each curve).
+
+        Raises
+        ------
+        ValueError
+            If min_points is less than 1 or min_signal_to_noise is not positive.
+        """
+        if not min_points >= 1:
+            raise ValueError("min_points must be at least 1, got " + repr(min_points))
+        if not min_signal_to_noise > 0:
+            raise ValueError("min_signal_to_noise must be positive, got " + repr(min_signal_to_noise))
+
+        results = {}
+        for name in self.fittings_names:
+            if not isinstance(self.fittings[name], KineticsFitter):
+                continue
+            df = dissociation_decays(self.fittings[name], min_points, min_signal_to_noise)
+            top = set(df.loc[df['Concentration [µM]'] == df['Concentration [µM]'].max(), 'Flag'])
+            flag = next((f for f in ('warn', 'pass') if f in top), 'not_evaluated')
             results[name] = {'flag': flag, 'curves': df}
 
         return results
