@@ -65,6 +65,21 @@ def test_data_without_dissociation_or_with_few_points():
         "association_only": ["steady_state", "kinetics"], "short": ["blocked"]}
 
 
+@pytest.mark.parametrize("slow_rate, slow_amplitude, drift, flag", [
+    (0.2, 50, 0.0, "pass"),
+    (0.2, 50, 0.02, "pass"),    # a small drift is not a slow phase
+    (0.002, 50, 0.0, "warn"),   # the fast phase levels off, the slow one does not
+    (0.02, 50, 0.0, "pass"),    # 95% of the equilibrium signal
+    (0.0, 0, 0.5, "warn"),      # the rise does not slow down
+])
+def test_equilibrium_with_a_fast_and_a_slow_phase(slow_rate, slow_amplitude, drift, flag):
+    time = np.arange(0, 121.0)
+    signal = (50 * (1 - np.exp(-0.2 * time)) + slow_amplitude * (1 - np.exp(-slow_rate * time))
+              + drift * time + np.random.default_rng(0).normal(0, 0.05, 121))
+    fit = KineticsFitter([time], [signal], [1.0], name_lst=["x"])
+    assert analyzer(x=fit).classify_fittings()["x"]["curves"]["Equilibrium flag"][0] == flag
+
+
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
 def test_only_allowed_fits_run():
     fits = {"slow": simulate(**SLOW), "medium": simulate(**MEDIUM), "fast": simulate(**FAST),

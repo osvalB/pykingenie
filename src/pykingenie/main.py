@@ -719,9 +719,10 @@ class KineticsAnalyzer:
               Concentration [µM], Association end (median of the last 5 points),
               Association noise, Equilibrium reached (fraction of the equilibrium signal,
               NaN if not evaluated), Equilibrium flag ('pass', 'warn', or 'not_evaluated'
-              if the signal is too low) and Decay flag ('warn' if fewer than 5 dissociation
-              points pass before half of the signal is lost, 'pass' if there are more, or
-              'not_evaluated' if too little signal is lost or there are too few points).
+              if the signal is too low) and Decay flag ('warn' if the curve loses at least
+              half of its signal and fewer than 5 dissociation points pass before half of
+              the loss, 'pass' if not, or 'not_evaluated' if too little signal is lost or
+              there are too few points).
         """
         decays = self.check_fast_decay()
 

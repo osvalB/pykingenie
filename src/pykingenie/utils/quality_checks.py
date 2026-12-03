@@ -397,13 +397,49 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                                        'Noise', 'Points above half', 'Flag'])
 
 
+def _equilibrium_reached(assoc, end, noise):
+    """
+    Estimate the fraction of the equilibrium signal that an association curve reaches.
+
+    The last 60% of the points are split into three blocks. The rise between the last two
+    blocks, compared with the rise between the first two, tells how fast the curve levels
+    off, and therefore how much signal is missing. Only the slowest phase is left by then,
+    so curves with a fast and a slow phase are also described.
+
+    Parameters
+    ----------
+    assoc : numpy.ndarray
+        Association signal, evenly sampled, with at least 10 points.
+    end : float
+        Signal at the end of the association. It must be positive.
+    noise : float
+        Noise of each point, in signal units.
+
+    Returns
+    -------
+    float
+        Fraction from 0 to 1. It is 1 if the last rise is within the noise or below 1% of
+        the signal, and 0 if the rise is not slowing down.
+    """
+    blocks = np.array_split(assoc[int(0.4 * len(assoc)):], 3)
+    first, middle, last = [np.mean(block) for block in blocks]
+    previous_rise, last_rise = middle - first, last - middle
+    # A small drift on a plateau never slows down, so it must not count as binding
+    if last_rise <= max(4 * noise * np.sqrt(2 / len(blocks[-1])), 0.01 * end):
+        return 1.0
+    if last_rise >= previous_rise:
+        return 0.0
+    # Each rise is a constant fraction of the previous one, so the missing ones add up to this
+    plateau = last + last_rise ** 2 / (previous_rise - last_rise)
+    return float(min(end / plateau, 1.0))
+
+
 def association_equilibria(fit, min_signal_to_noise, min_equilibrium):
     """
     Measure how close each association curve gets to equilibrium, and flag it.
 
-    For a signal that starts at 0 and approaches equilibrium exponentially, the ratio
-    between the signals at the end and at half of the association gives the fraction of
-    the equilibrium signal reached at the end: 1 - (end / half - 1)^2.
+    The equilibrium signal is extrapolated from how the rise slows down in the last 60% of
+    the association.
 
     Parameters
     ----------
@@ -431,18 +467,14 @@ def association_equilibria(fit, min_signal_to_noise, min_equilibrium):
           10 association points.
     """
     rows = []
-    for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
-        time, assoc = np.asarray(time, dtype=float), np.asarray(assoc, dtype=float)
+    for i, (conc, assoc) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst)):
+        assoc = np.asarray(assoc, dtype=float)
         end = noise = reached = np.nan
         flag = 'not_evaluated'
         if len(assoc) >= 10:
             end, noise = np.median(assoc[-5:]), successive_noise(assoc)
             if end > 0 and end >= min_signal_to_noise * noise:
-                middle = np.searchsorted(time, (time[0] + time[-1]) / 2)
-                half = np.median(assoc[max(middle - 2, 0):middle + 3])
-                # An end of at least twice the half signal means no sign of a plateau
-                rise = np.clip(end / half - 1, 0, 1) if half > 0 else 1.0
-                reached = 1 - rise ** 2
+                reached = _equilibrium_reached(assoc, end, noise)
                 flag = 'pass' if reached >= min_equilibrium else 'warn'
         rows.append((i + 1, conc, end, noise, reached, flag))
 
