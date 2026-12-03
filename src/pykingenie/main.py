@@ -890,6 +890,62 @@ class KineticsAnalyzer:
 
         return matrices
 
+    def check_parameter_bounds(self, kind='kinetics', threshold=0.01):
+        """
+        Flag surface fits whose parameters ended up at a fitting bound.
+
+        A parameter is near a bound when |value - bound| <= threshold * |bound|,
+        so a bound of 0 is only reached by a value of exactly 0.
+
+        Parameters
+        ----------
+        kind : str, optional
+            'kinetics' (default) for the latest kinetics fit, or 'steady_state'
+            for the latest steady-state fit.
+        threshold : float, optional
+            Relative distance to a bound counted as near it. Default is 0.01 (1%).
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per fitting, keyed by fitting name. Fittings whose active
+            fit is not of that kind are left out. Each entry has:
+
+            - 'flag': 'error' if a binding parameter (Kd, a rate constant or
+              sigma) is near a bound, because its value is then set by the bound
+              and is not an estimate; 'warn' if only other parameters (for
+              example Smax or t0) are; 'pass' otherwise.
+            - 'parameters': DataFrame with the columns Parameter, Value,
+              Lower bound, Upper bound, Binding (bool) and Near bound
+              ('lower', 'upper' or None).
+        """
+        attributes = {'kinetics': 'fit_params_kinetics_bounds',
+                      'steady_state': 'fit_params_ss_bounds'}
+        if kind not in attributes:
+            raise ValueError("kind must be 'kinetics' or 'steady_state', got " + repr(kind))
+        if not 0 < threshold < np.inf:
+            raise ValueError("threshold must be a positive number, got " + repr(threshold))
+
+        results = {}
+        for name in self.fittings_names:
+            bounds = getattr(self.fittings[name], attributes[kind], None)
+            if bounds is None:
+                continue
+            df = bounds.copy()
+            at_low = np.isclose(df['Value'], df['Lower bound'], rtol=threshold, atol=0)
+            at_high = np.isclose(df['Value'], df['Upper bound'], rtol=threshold, atol=0)
+            # Kd, Kd1, k_on, k_off1, k_c, k_a2, sigma, ...
+            df['Binding'] = df['Parameter'].str.startswith(('Kd', 'k_', 'sigma'))
+            # dtype=object keeps None, which pandas would otherwise turn into NaN
+            df['Near bound'] = pd.Series(
+                np.where(at_low, 'lower', np.where(at_high, 'upper', None)), dtype=object)
+
+            near = at_low | at_high
+            flag = 'error' if (near & df['Binding']).any() else 'warn' if near.any() else 'pass'
+            results[name] = {'flag': flag, 'parameters': df}
+
+        return results
+
     def get_legends_table(self):
         """
         Get the legends table for plotting the kinetics data.

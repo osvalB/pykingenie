@@ -57,6 +57,7 @@ def store_fit_result(model, **variants):
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
                     self.fit_parameter_count = int(np.size(self.params))
+                self._store_parameter_bounds()
                 if not hasattr(self, 'model'):
                     self.model = key
                 self.active_fit_result = key
@@ -105,6 +106,7 @@ class KineticsFitterGeneral:
         'fit_data_fingerprint', 'fit_parameter_count',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
+        'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
         'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
         'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev',
@@ -144,6 +146,10 @@ class KineticsFitterGeneral:
             Correlation matrix of the fitted kinetics parameters.
         fit_params_ss_correlation : pandas.DataFrame or None
             Correlation matrix of the fitted steady-state parameters.
+        fit_params_kinetics_bounds : pandas.DataFrame or None
+            Name, value and fitting bounds of each fitted kinetics parameter (surface fits only).
+        fit_params_ss_bounds : pandas.DataFrame or None
+            Name, value and fitting bounds of each fitted steady-state parameter.
         fitted_params_boundaries : pandas.DataFrame or None
             DataFrame with fitting boundaries and fitted parameters.
         params : numpy.ndarray or None
@@ -169,6 +175,8 @@ class KineticsFitterGeneral:
         self.fit_params_ss = None  # Values of the fitted parameters - steady state
         self.fit_params_kinetics_correlation = None  # Correlation of the fitted kinetics parameters
         self.fit_params_ss_correlation = None  # Correlation of the fitted steady-state parameters
+        self.fit_params_kinetics_bounds = None  # Values and bounds of the fitted kinetics parameters
+        self.fit_params_ss_bounds = None  # Values and bounds of the fitted steady-state parameters
         self.fitted_params_boundaries = None  # DataFrame with fitting boundaries and fitted parameters
         self.params = None  # Parameters used for fitting
         self.low_bounds = None  # Lower bounds for fitting parameters
@@ -422,6 +430,8 @@ class KineticsFitterGeneral:
         self.fit_params_ss = None  # Values of the fitted parameters - steady state
         self.fit_params_kinetics_correlation = None
         self.fit_params_ss_correlation = None
+        self.fit_params_kinetics_bounds = None
+        self.fit_params_ss_bounds = None
         self.fit_params_kinetics_error = None
         self.fit_params_kinetics_ci95 = None
         self.fitted_params_boundaries = None
@@ -430,6 +440,23 @@ class KineticsFitterGeneral:
         self.high_bounds = None
 
         return None
+
+    def _store_parameter_bounds(self):
+        """
+        Store the name, value and bounds of each parameter of the fit just run.
+
+        Names come from the correlation matrix, which follows the order of the
+        parameter vector. Solution fits have none, so nothing is stored.
+        """
+        table = 'fit_params_ss' if self.fit_model.startswith('steady_state') else 'fit_params_kinetics'
+        corr = getattr(self, table + '_correlation')
+        if corr is not None:
+            setattr(self, table + '_bounds', pd.DataFrame({
+                'Parameter': corr.columns,
+                'Value': self.params,
+                'Lower bound': self.low_bounds,
+                'Upper bound': self.high_bounds,
+            }))
 
     @update_fit_result
     def create_fitting_bounds_table(self):
