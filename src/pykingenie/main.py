@@ -568,6 +568,59 @@ class KineticsAnalyzer:
 
         return messages
 
+    def check_dissociation_fraction(self, threshold=0.05):
+        """
+        Check that the highest concentration of each surface fitting dissociates measurably.
+
+        If the signal barely decays during dissociation, k_off (and the Kd derived
+        from it) is only an upper limit. Only the highest concentration sets the flag,
+        because noise can look like dissociation in curves with a low signal. No fit is
+        needed, only generate_fittings.
+
+        Parameters
+        ----------
+        threshold : float, optional
+            Fraction of the start signal that the highest concentration must lose.
+            Default is 0.05 (5%).
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'pass' if the curve with the highest concentration loses more than
+              threshold, 'warn' if it does not, 'not_evaluated' if it has no dissociated
+              fraction. With replicates of that concentration, one above threshold is
+              enough to pass.
+            - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
+              Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
+              the step is too short or its start signal is not positive) and Above
+              threshold (bool). The start and end signals are the medians of the first
+              and last 5 fitted points of the dissociation.
+
+        Raises
+        ------
+        ValueError
+            If threshold is not between 0 and 1.
+        """
+        if not 0 < threshold < 1:
+            raise ValueError("threshold must be a fraction between 0 and 1, got " + repr(threshold))
+
+        results = {}
+        for name in self.fittings_names:
+            if not isinstance(self.fittings[name], KineticsFitter):
+                continue
+            df = self.fittings[name].get_dissociated_fractions()
+            df['Above threshold'] = df['Dissociated fraction'] > threshold
+            top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
+            if top['Dissociated fraction'].isna().all():
+                flag = 'not_evaluated'
+            else:
+                flag = 'pass' if top['Above threshold'].any() else 'warn'
+            results[name] = {'flag': flag, 'curves': df}
+
+        return results
+
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False):
         """
         Submit steady-state fitting for all fitting objects.

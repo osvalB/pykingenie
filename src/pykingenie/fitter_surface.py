@@ -246,6 +246,47 @@ class KineticsFitter(KineticsFitterGeneral):
                 rss += np.sum((np.asarray(y)[mask] - np.asarray(fit_y)[mask]) ** 2)
         return rss
 
+    def get_dissociated_fractions(self, npoints=5):
+        """
+        Fraction of the signal each curve loses during its dissociation step.
+
+        The fraction is (start - end) / start, where start and end are the medians
+        of the first and last fitted points, so that a single noisy point does not
+        decide it. The first trim_time seconds of the step are not fitted, so they
+        are ignored here too.
+
+        Parameters
+        ----------
+        npoints : int, optional
+            Number of points in each median. Default is 5. Steps with fewer than
+            2 * npoints points use half of their points.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per curve, empty without dissociation data, with the columns:
+
+            - Curve: number of the curve, from 1.
+            - Concentration [µM]: analyte concentration of the curve.
+            - Start signal: median of the first fitted points.
+            - End signal: median of the last fitted points.
+            - Dissociated fraction: fraction of the start signal lost. NaN if the
+              step has fewer than 2 points or its start signal is not positive.
+        """
+        signals = [] if self.disso_lst is None else self.disso_lst
+        masks = trim_masks(self.time_disso_lst, self.trim_time) or [slice(None)] * len(signals)
+
+        rows = []
+        for conc, signal, mask in zip(self.lig_conc_lst, signals, masks):
+            y = np.asarray(signal, dtype=float)[mask]
+            y = y[np.isfinite(y)]
+            n = min(npoints, len(y) // 2)
+            start, end = (np.median(y[:n]), np.median(y[-n:])) if n > 0 else (np.nan, np.nan)
+            rows.append((len(rows) + 1, conc, start, end, (start - end) / start if start > 0 else np.nan))
+
+        return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Start signal',
+                                           'End signal', 'Dissociated fraction'])
+
     def get_steady_state(self):
 
         """
