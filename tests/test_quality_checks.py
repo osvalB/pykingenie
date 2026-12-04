@@ -216,3 +216,48 @@ def test_simulated_data():
 def test_rmse_invalid_arguments(parameter, value):
     with pytest.raises(ValueError, match=parameter):
         KineticsAnalyzer().check_kinetics_fit_rmse(**{parameter: value})
+
+
+# ---------------------------------------------------------------- fast decay
+
+def decay(k_off, amplitude=100.0, noise=0.1):
+    """Association plateau and dissociation, which starts 1 s after the association ends."""
+    rng = np.random.default_rng(0)
+    return (amplitude + rng.normal(0, noise, 50),
+            amplitude * np.exp(-k_off * np.arange(1, 201.0)) + rng.normal(0, noise, 200))
+
+
+# At 100 1/s the signal is gone before the first dissociation point.
+@pytest.mark.parametrize("k_off, flag", [
+    (1e-5, "not_evaluated"), (0.01, "pass"), (0.05, "pass"), (0.3, "warn"), (1, "warn"), (100, "warn")])
+def test_fast_decay_flag(k_off, flag):
+    assoc, disso = decay(k_off)
+    assert analyzer(x=fitter([assoc], [disso])).check_fast_decay()["x"]["flag"] == flag
+
+
+def test_fast_decay_uses_the_highest_concentration():
+    (slow_a, slow_d), (fast_a, fast_d) = decay(0.01), decay(1)
+    replicates = fitter([slow_a, fast_a], [slow_d, fast_d])
+    replicates.lig_conc_lst = [1.0, 1.0]
+    results = analyzer(
+        slow_top=fitter([fast_a, slow_a], [fast_d, slow_d]),
+        fast_top=fitter([slow_a, fast_a], [slow_d, fast_d]),
+        replicates=replicates,
+        trimmed=fitter([fast_a], [fast_d], trim_time=20),
+        short=fitter([fast_a], [fast_d[:9]]),
+        association_only=fitter([fast_a]),
+        solution=object(),  # not a surface fitting
+    ).check_fast_decay()
+    assert {name: r["flag"] for name, r in results.items()} == {
+        "slow_top": "pass", "fast_top": "warn", "replicates": "warn", "trimmed": "warn",
+        "short": "not_evaluated", "association_only": "not_evaluated"}
+    assert list(results["slow_top"]["curves"]["Flag"]) == ["warn", "pass"]
+
+
+def test_fast_decay_thresholds():
+    kinetics = analyzer(x=fitter(*[[y] for y in decay(0.05)]))  # 13 points above half
+    assert kinetics.check_fast_decay(min_points=20)["x"]["flag"] == "warn"
+    assert kinetics.check_fast_decay(min_signal_to_noise=1e5)["x"]["flag"] == "not_evaluated"
+    for arguments in ({"min_points": 0}, {"min_signal_to_noise": 0}, {"min_points": np.nan}):
+        with pytest.raises(ValueError):
+            kinetics.check_fast_decay(**arguments)
