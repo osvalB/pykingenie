@@ -9,8 +9,8 @@ from pykingenie.utils import plotting_xy
 from pykingenie.utils.plotting import plot_steady_state
 
 
-def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False):
-    """One-to-one binding at 1 point/s, with noise and an optional jump between steps."""
+def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False, aligned=False):
+    """One-to-one binding at 1 point/s, with noise, and an optional jump or alignment between steps."""
     rng = np.random.default_rng(0)
     time_assoc, time_disso = np.arange(0, 120.5), np.arange(121, 361.0)
     assoc, disso = [], []
@@ -20,6 +20,8 @@ def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle
         end = plateau * (1 - np.exp(-rate * 120.5))
         assoc.append(plateau * (1 - np.exp(-rate * time_assoc)) + jump + rng.normal(0, 0.3, 121))
         disso.append(end * np.exp(-k_off * (time_disso - 120.5)) + rng.normal(0, 0.3, 240))
+        if aligned:
+            disso[-1] += assoc[-1][-10:].mean() - disso[-1][:10].mean()
     n = len(concentrations)
     fit = KineticsFitter([time_assoc] * n, assoc, list(concentrations), [time_disso] * n, disso,
                          name_lst=["x"], is_single_cycle=single_cycle)
@@ -44,10 +46,19 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
     (SLOW, ["steady_state_blocked", "kinetics_possible"]),
     (MEDIUM, ["steady_state_possible", "kinetics_possible"]),
     (FAST, ["steady_state_possible", "kinetics_blocked"]),
-    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]}, ["steady_state_possible", "kinetics_blocked"]),
+    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]},
+     ["steady_state_possible", "kinetics_blocked"]),
     ({**MEDIUM, "smax": 0.0}, ["steady_state_blocked", "kinetics_blocked"]),
     ({**MEDIUM, "single_cycle": True}, ["steady_state_blocked", "kinetics_possible"]),
     ({**FAST, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
+    # Aligning the dissociation hides a fast decay, but the associations are still fast
+    ({**FAST, "aligned": True}, ["steady_state_possible", "kinetics_blocked"]),
+    ({**FAST, "aligned": True, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
+    # All the curves are saturated within a few points, so k_on cannot be determined
+    ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_blocked"]),
+    # One slow association is enough, and so is a dissociation that can be fitted
+    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
+    ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
     # A jump is most of the signal lost by a slow dissociation
     ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
 ])
@@ -57,6 +68,15 @@ def test_flags(settings, flags):
     assert [kind + "_blocked" for kind in result["reasons"]] == [flag for flag in flags if "blocked" in flag]
 
 
+# A fast site that loses most of the signal, plus a slow one or a constant offset
+@pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
+def test_slow_phase_left_after_a_fast_one(k_off, flag):
+    fit, slow = (simulate(k, FAST["concentrations"], smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
+    fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, slow.assoc_lst)]
+    fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, slow.disso_lst)]
+    assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
+
+
 def test_data_without_dissociation_or_with_few_points():
     association_only = simulate(**MEDIUM)
     association_only.disso_lst = association_only.time_disso_lst = None
@@ -64,7 +84,8 @@ def test_data_without_dissociation_or_with_few_points():
     short.assoc_lst = [y[:9] for y in short.assoc_lst]
     results = analyzer(association_only=association_only, short=short, solution=object()).classify_fittings()
     assert {name: r["flags"] for name, r in results.items()} == {
-        "association_only": ["steady_state_possible", "kinetics_possible"], "short": ["steady_state_blocked", "kinetics_blocked"]}
+        "association_only": ["steady_state_possible", "kinetics_possible"],
+        "short": ["steady_state_blocked", "kinetics_blocked"]}
 
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
