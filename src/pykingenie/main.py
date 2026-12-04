@@ -1377,6 +1377,74 @@ class KineticsAnalyzer:
 
         return results
 
+    def classify_kinetics_fits(self):
+        """
+        Classify the active kinetic fit of each surface fitting by how far to trust it.
+
+        Combines check_parameter_bounds, check_kinetics_fit_rmse and
+        check_dissociation_fraction, with their default limits. Run it after
+        submit_kinetics_fitting.
+
+        A 'pass' does not guarantee that the binding model is correct. A wrong model can
+        fit the data well, for example a one-to-one model fitted to two binding phases.
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting with an active kinetic fit, keyed by fitting
+            name, with:
+
+            - 'flag': 'fail', 'warn' or 'pass'.
+
+              - 'fail': a binding parameter (Kd, a rate constant or sigma) is at a fitting
+                bound, or at least half of the curves have a normalised RMSE above 10%.
+              - 'warn': another parameter is at a bound, at least half of the curves have
+                a normalised RMSE of at least 5%, no curve has enough signal to evaluate
+                it, or the highest concentration loses 5% of its signal or less in the
+                dissociation. In that case, k_off and Kd may only be upper limits, and
+                they only warn if they are at their lower bound.
+              - 'pass': none of these.
+
+            - 'reasons': list of the reasons for the flag, the ones that fail first. Empty
+              for 'pass'.
+        """
+        bounds = self.check_parameter_bounds()
+        fractions = self.check_dissociation_fraction()
+
+        results = {}
+        for name, errors in self.check_kinetics_fit_rmse().items():
+            if name not in bounds:
+                continue
+            fail, warn = [], []
+            upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
+
+            near = bounds[name]['parameters'].dropna(subset='Near bound')
+            is_limit = upper_limit & near['Parameter'].str.startswith(('Kd', 'k_off')) & (near['Near bound'] == 'lower')
+            fails = near['Binding'] & ~is_limit
+            for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
+                if len(parameters):
+                    # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
+                    names = parameters['Parameter'].str.split().str[0].unique()
+                    reasons.append(f"at a fitting bound: {', '.join(names)}")
+
+            # Weak curves can have a high error in a good fit, so it takes half of the curves
+            traces = errors['traces']
+            scored = traces.loc[traces['Flag'].isin(['pass', 'warn', 'fail']), 'Trace'].nunique()
+            high = [curve['Flag'] for curve in errors['flagged_curves']]
+            if not scored:
+                warn.append('the fit error could not be evaluated')
+            elif high.count('fail') >= scored / 2:
+                fail.append('fit error above 10% in at least half of the curves')
+            elif len(high) >= scored / 2:
+                warn.append('fit error of at least 5% in at least half of the curves')
+
+            if upper_limit:
+                warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')
+
+            results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
+
+        return results
+
     def create_export_df(self,type='raw'):
 
         """
