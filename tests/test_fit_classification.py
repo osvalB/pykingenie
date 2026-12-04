@@ -215,7 +215,7 @@ def fitted(**changes):
     """Analyzer with the kinetic fit of one simulated dataset, named x."""
     kinetics = analyzer(x=simulate(**{**MEDIUM, **changes}))
     kinetics.submit_steady_state_fitting(force=True)   # gives the starting Kd
-    kinetics.submit_kinetics_fitting()
+    kinetics.submit_kinetics_fitting(force=True)
     return kinetics
 
 
@@ -251,6 +251,12 @@ def test_fit_flag_from_the_bounds(k_off, parameter, bound, flag):
     result = kinetics.classify_kinetics_fits()["x"]
     assert result["flag"] == flag
     assert result["reasons"][0] == f"at a fitting bound: {parameter}"
+
+
+def test_fit_flag_without_enough_signal():
+    result = fitted(smax=3.0).classify_kinetics_fits()["x"]
+    assert result["flag"] == "warn"
+    assert "the fit error could not be evaluated" in result["reasons"]
 
 
 def test_fit_flag_without_dissociation_or_fit():
