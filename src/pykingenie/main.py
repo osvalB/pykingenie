@@ -641,6 +641,9 @@ class KineticsAnalyzer:
         it were a jump. An uncorrected jump only looks like a fast decay if the curve loses
         at least half of its signal.
 
+        A curve with a fast and a slow phase passes if the slow one can still be fitted: after
+        4 * min_points dissociation points, it must lose at least 10% of the association end.
+
         Parameters
         ----------
         min_points : int, optional
@@ -696,7 +699,7 @@ class KineticsAnalyzer:
 
         Use aligned and reference-subtracted data. Correcting the jump between association
         and dissociation hides a very fast decay: such data may be blocked after correcting
-        the association, or allow kinetics after aligning the dissociation.
+        the association, or sometimes allow kinetics after aligning the dissociation.
 
         Returns
         -------
@@ -712,10 +715,13 @@ class KineticsAnalyzer:
                 binding, it is about 80% of the equilibrium signal. A slow phase after a fast
                 one can be missed.
               - 'steady_state_blocked': the data do not allow a steady-state fit.
-              - 'kinetics_possible': the highest concentration does not decay too fast, or
-                its decay could not be evaluated (see the 'Decay flag' column).
-              - 'kinetics_blocked': the highest concentration decays too fast to determine
-                k_off.
+              - 'kinetics_possible': the data allow a kinetic fit.
+              - 'kinetics_blocked': the binding is too fast for a kinetic fit. Either the
+                highest concentration decays too fast to determine k_off (see the 'Decay
+                flag' column), or all the curves with enough signal reach half of their
+                association end in fewer than 3 points (see the 'Points to half' column) and
+                the highest concentration does not lose half of its signal during the
+                dissociation. If it does, k_off can still be determined.
 
               Both fits are blocked if the highest concentration ends the association with
               less than 20 times the noise.
@@ -728,11 +734,13 @@ class KineticsAnalyzer:
               Concentration [µM], Association end (median of the last 5 points),
               Association noise, Normalised slope (slope of the last 20% of the association,
               multiplied by its duration and divided by its end signal, NaN if not
-              evaluated), Slope error (caused by the noise), Equilibrium flag ('warn' if the
-              normalised slope is above 0.5 by more than its error, 'pass' if it is not, or
-              'not_evaluated' if the signal is too low or there are too few points) and
-              Decay flag ('warn' if the curve loses at least half of its signal and fewer
-              than 5 dissociation points pass before half of the loss, 'pass' if not, or
+              evaluated), Slope error (caused by the noise), Points to half (association
+              points before the signal reaches half of its end, NaN if not evaluated),
+              Equilibrium flag ('warn' if the normalised slope is above 0.5 by more than its
+              error, 'pass' if it is not, or 'not_evaluated' if the signal is too low or
+              there are too few points) and Decay flag ('warn' if the curve loses at least
+              half of its signal, fewer than 5 dissociation points pass before half of the
+              loss, and no slow phase is left, 'pass' if not, or
               'not_evaluated' if too little signal is lost or there are too few points).
         """
         decays = self.check_fast_decay()
@@ -756,8 +764,13 @@ class KineticsAnalyzer:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
                 elif excluded.any() and (levelled < 3 or set(smax_id) != set(smax_id[~excluded])):
                     reasons['steady_state'] = 'too few curves level off in the association'
+                evaluated = df['Equilibrium flag'] != 'not_evaluated'
+                ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
+                loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
+                elif (df.loc[evaluated, 'Points to half'] < 3).all() and not loses_half:
+                    reasons['kinetics'] = 'the association is too fast'
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
