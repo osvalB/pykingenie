@@ -100,6 +100,7 @@ class KineticsFitterGeneral:
         'Smax_upper_bound_factor', 'signal_ss', 'lig_conc_lst_per_id',
         'smax_guesses_unq', 'smax_guesses_shared', 'params_guess',
         'unq_prot_conc', 'signal_ss_per_protein', 'lig_conc_per_protein',
+        'steady_state_excluded',
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
