@@ -370,9 +370,10 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
         - Points above half: dissociation points before the signal falls below half of
           the signal lost, for two points in a row. Points left out by trim_time count
           as part of the dissociation. NaN if it never falls or was not evaluated.
-        - Flag: 'warn' if there are fewer than min_points points above half, 'pass' if
-          there are more, and 'not_evaluated' if the signal lost is too small compared
-          with the noise, or if there are fewer than 10 dissociation points.
+        - Flag: 'warn' if there are fewer than min_points points above half and the
+          curve loses at least half of the association end, 'pass' otherwise, and
+          'not_evaluated' if the signal lost is too small compared with the noise, or if
+          there are fewer than 10 dissociation points.
     """
     rows = []
     if fit.disso_lst is not None:
@@ -388,8 +389,62 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                     # Two points in a row, so that a single noisy point does not decide it
                     falls = np.flatnonzero(below[:-1] & below[1:])
                     points = falls[0] if len(falls) else np.nan
-                    flag = 'warn' if points < min_points else 'pass'
+                    # A jump between steps can be most of a small loss, so a small loss never warns
+                    flag = 'warn' if points < min_points and lost >= start / 2 else 'pass'
             rows.append((i + 1, conc, start, end, noise, points, flag))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Dissociation end',
                                        'Noise', 'Points above half', 'Flag'])
+
+
+def association_equilibria(fit, min_signal_to_noise, max_slope):
+    """
+    Check whether each association curve has levelled off, and flag it.
+
+    The slope of the last 20% of the association is normalised by the duration of the
+    association and by the signal at its end. A value of 0.5 means that the signal would
+    change by 50% if that slope were kept for another whole association.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It does not need to be fitted.
+    min_signal_to_noise : float
+        Curves whose association end is below this multiple of the noise are not
+        evaluated.
+    max_slope : float
+        Largest normalised slope of a curve that has levelled off.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per curve, with the columns:
+
+        - Curve: number of the curve, from 1.
+        - Concentration [µM]: analyte concentration of the curve.
+        - Association end: median of the last 5 association points.
+        - Association noise: noise of the association points.
+        - Normalised slope: absolute normalised slope at the end of the association. NaN if
+          it was not evaluated.
+        - Slope error: standard error of the normalised slope caused by the noise.
+        - Equilibrium flag: 'warn' if the normalised slope is above max_slope by more than
+          its error, 'pass' if it is not, and 'not_evaluated' if the signal is too low or
+          there are fewer than 10 association points.
+    """
+    rows = []
+    for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
+        time, assoc = np.asarray(time, dtype=float), np.asarray(assoc, dtype=float)
+        end = noise = slope = error = np.nan
+        flag = 'not_evaluated'
+        if len(assoc) >= 10:
+            end, noise = np.median(assoc[-5:]), successive_noise(assoc)
+            if end > 0 and end >= min_signal_to_noise * noise:
+                n = max(len(assoc) // 5, 3)
+                last, scale = time[-n:], (time[-1] - time[0]) / end
+                slope = abs(np.polyfit(last, assoc[-n:], 1)[0]) * scale
+                error = noise / (np.std(last) * np.sqrt(n)) * scale
+                flag = 'warn' if slope - error > max_slope else 'pass'
+        rows.append((i + 1, conc, end, noise, slope, error, flag))
+
+    return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
+                                       'Normalised slope', 'Slope error', 'Equilibrium flag'])
