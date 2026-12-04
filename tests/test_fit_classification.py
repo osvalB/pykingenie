@@ -209,3 +209,56 @@ def test_saved_fit_keeps_its_score_after_refitting_other_curves():
     assert saved["Reduced χ²"].iloc[0] == pytest.approx(score)
     with pytest.raises(ValueError, match="different observations"):
         fit.compare_saved_fits()
+
+
+def fitted(**changes):
+    """Analyzer with the kinetic fit of one simulated dataset, named x."""
+    kinetics = analyzer(x=simulate(**{**MEDIUM, **changes}))
+    kinetics.submit_steady_state_fitting(force=True)   # gives the starting Kd
+    kinetics.submit_kinetics_fitting()
+    return kinetics
+
+
+# The fitted association of some of the five curves is moved by a percentage of the signal.
+@pytest.mark.parametrize("curves, percent, flag, reason", [
+    (0, 0, "pass", None),
+    (2, 20, "pass", None),   # weak curves can have a high error in a good fit
+    (3, 7, "warn", "at least 5%"),
+    (3, 20, "fail", "above 10%"),
+])
+def test_fit_flag_from_the_fit_error(curves, percent, flag, reason):
+    kinetics = fitted()
+    fit = kinetics.fittings["x"]
+    for i in range(curves):
+        fit.signal_assoc_fit[i] = fit.signal_assoc_fit[i] + percent / 100 * np.ptp(fit.signal_assoc_fit[i])
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert [reason in text for text in result["reasons"]] == ([True] if reason else [])
+
+
+# k_off at its lower bound is an upper limit if nothing dissociates, and a failed fit otherwise.
+@pytest.mark.parametrize("k_off, parameter, bound, flag", [
+    (0.05, "Smax", "Upper bound", "warn"),
+    (0.05, "k_off", "Lower bound", "fail"),
+    (1e-4, "k_off", "Lower bound", "warn"),
+    (1e-4, "k_off", "Upper bound", "fail"),
+])
+def test_fit_flag_from_the_bounds(k_off, parameter, bound, flag):
+    kinetics = fitted(k_off=k_off)
+    bounds = kinetics.fittings["x"].fit_params_kinetics_bounds
+    rows = bounds["Parameter"].str.startswith(parameter)
+    bounds.loc[rows, bound] = bounds.loc[rows, "Value"]
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert result["reasons"][0] == f"at a fitting bound: {parameter}"
+
+
+def test_fit_flag_without_dissociation_or_fit():
+    slow = fitted(k_off=1e-4).classify_kinetics_fits()["x"]
+    assert slow["flag"] == "warn" and "upper limits" in slow["reasons"][0]
+
+    kinetics = analyzer(x=simulate(**MEDIUM), not_fitted=simulate(**MEDIUM))
+    assert kinetics.classify_kinetics_fits() == {}
+    kinetics.submit_steady_state_fitting()
+    kinetics.fittings["x"].fit_one_site_association()
+    assert list(kinetics.classify_kinetics_fits()) == ["x"]
