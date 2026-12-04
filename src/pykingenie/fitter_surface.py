@@ -629,6 +629,7 @@ class KineticsFitter(KineticsFitterGeneral):
             low_bounds=low_bounds,
             high_bounds=high_bounds,
             times=3,
+            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * len(self.signal_ss),
             **kwargs,
         )
 

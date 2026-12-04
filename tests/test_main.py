@@ -122,6 +122,26 @@ def test_submit_steady_state_fitting():
     assert np.allclose(Kd_ss, expected), f"Expected {expected}, got {Kd_ss}"
 
 
+def test_steady_state_fitting_continues_after_a_failed_fit(monkeypatch):
+    concs = [0.1, 0.3, 1.0, 3.0, 10.0]
+
+    def fitter():
+        signals = [np.full(50, 100 * conc / (conc + 1)) for conc in concs]
+        return KineticsFitter([np.arange(50.0)] * 5, signals, concs, name_lst=["x"])
+
+    def fail():
+        raise RuntimeError("no convergence")
+
+    ka = KineticsAnalyzer()
+    for name in ("first", "bad", "last"):
+        ka.add_fitting(fitter(), name)
+    monkeypatch.setattr(ka.fittings["bad"], "fit_steady_state_one_site", fail)
+
+    with pytest.warns(UserWarning, match="^bad: steady-state fit failed, no convergence$"):
+        ka.submit_steady_state_fitting()
+    assert [name for name, kf in ka.fittings.items() if kf.fit_params_ss is None] == ["bad"]
+
+
 def test_submit_steady_state_fitting_model_routing():
 
     # Build a real surface fitter from simulated two-site cooperative steady-state data.

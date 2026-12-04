@@ -657,7 +657,8 @@ def fit_steady_state_two_site_heterogeneous_ligand(
 
         return out
 
-    global_fit_params, cov = curve_fit(
+    # The Kds and Rmax span orders of magnitude: on a linear scale, many fits do not converge
+    global_fit_params, cov = curve_fit_log_scale(
         fit_fx,
         1,
         all_signal,

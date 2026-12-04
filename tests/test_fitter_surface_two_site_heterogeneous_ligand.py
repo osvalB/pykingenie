@@ -395,3 +395,15 @@ def test_heterogeneous_ligand_grid_requires_kd2_above_the_final_bound():
             Kd1_values=[0.001, 0.002],
             Kd2_values=[0.004, 0.005],
         )
+
+
+# With one site, the fraction of site 1 ends at 1 and the fit is repeated with wider bounds
+@pytest.mark.parametrize("kd", [0.02, 0.05])
+def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
+    concs = np.logspace(-2, 1, 8)
+    signals = [np.full(50, 100 * conc / (conc + kd)) for conc in concs]
+    fitter = KineticsFitter([np.arange(50.0)] * 8, signals, list(concs), name_lst=["x"])
+    fitter.fit_steady_state_two_site_heterogeneous_ligand()
+    assert fitter.Kd1_ss == pytest.approx(kd, rel=1e-3)
+    assert fitter.fraction_site1_ss == pytest.approx(1)
+    assert fitter.high_bounds[2] == 1

@@ -1,5 +1,7 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
+import warnings
+
 import pandas as pd
 import numpy as np
 
@@ -685,6 +687,9 @@ class KineticsAnalyzer:
         """
         Submit steady-state fitting for all fitting objects.
 
+        If a fit fails, a warning names the fitting and the others are still fitted. The
+        fitting that failed keeps the results it had before.
+
         Parameters
         ----------
         fitting_model : str, optional
@@ -706,16 +711,19 @@ class KineticsAnalyzer:
         if fitting_model not in ['one_to_one', 'two_to_one'] + heterogeneous_ligand_models:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        for kf in self.fittings.values():
+        for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
-                if fitting_model == 'one_to_one':
-                    kf.fit_steady_state_one_site()
-                elif fitting_model == 'two_to_one':
-                    kf.fit_steady_state_two_site(fit_sigma=fit_sigma)
-                elif fitting_model in heterogeneous_ligand_models:
-                    kf.fit_steady_state_two_site_heterogeneous_ligand()
+                try:
+                    if fitting_model == 'one_to_one':
+                        kf.fit_steady_state_one_site()
+                    elif fitting_model == 'two_to_one':
+                        kf.fit_steady_state_two_site(fit_sigma=fit_sigma)
+                    elif fitting_model in heterogeneous_ligand_models:
+                        kf.fit_steady_state_two_site_heterogeneous_ligand()
 
-                kf.create_fitting_bounds_table()
+                    kf.create_fitting_bounds_table()
+                except Exception as error:
+                    warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
             else:
                 kf.Smax_upper_bound_factor = 1e2 # Normal values for lower than micromolar affinity
         return None
