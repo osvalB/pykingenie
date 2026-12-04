@@ -799,6 +799,9 @@ class KineticsAnalyzer:
         estimated, but no steady-state results are kept. In the other fittings, the curves
         that did not reach equilibrium are left out of the fit, with a warning.
 
+        If a fit fails, a warning names the fitting and the others are still fitted. The
+        fitting that failed keeps the results it had before.
+
         Parameters
         ----------
         fitting_model : str, optional
@@ -827,23 +830,26 @@ class KineticsAnalyzer:
         for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
                 kf.steady_state_excluded = []
-                if name in not_allowed:
-                    if 'kinetics_possible' in classification[name]['flags']:
-                        kf.estimate_steady_state_kd()
-                    continue
-                excluded = classification[name]['excluded_curves'] if name in classification else []
-                if excluded:
-                    kf.steady_state_excluded = excluded
-                    warnings.warn(f"{name}: curves left out of the steady-state fit because they did not "
-                                  f"reach equilibrium: {', '.join(map(str, excluded))}.", stacklevel=2)
-                if fitting_model == 'one_to_one':
-                    kf.fit_steady_state_one_site()
-                elif fitting_model == 'two_to_one':
-                    kf.fit_steady_state_two_site(fit_sigma=fit_sigma)
-                elif fitting_model in heterogeneous_ligand_models:
-                    kf.fit_steady_state_two_site_heterogeneous_ligand()
+                try:
+                    if name in not_allowed:
+                        if 'kinetics_possible' in classification[name]['flags']:
+                            kf.estimate_steady_state_kd()
+                        continue
+                    excluded = classification[name]['excluded_curves'] if name in classification else []
+                    if excluded:
+                        kf.steady_state_excluded = excluded
+                        warnings.warn(f"{name}: curves left out of the steady-state fit because they did not "
+                                      f"reach equilibrium: {', '.join(map(str, excluded))}.", stacklevel=2)
+                    if fitting_model == 'one_to_one':
+                        kf.fit_steady_state_one_site()
+                    elif fitting_model == 'two_to_one':
+                        kf.fit_steady_state_two_site(fit_sigma=fit_sigma)
+                    elif fitting_model in heterogeneous_ligand_models:
+                        kf.fit_steady_state_two_site_heterogeneous_ligand()
 
-                kf.create_fitting_bounds_table()
+                    kf.create_fitting_bounds_table()
+                except Exception as error:
+                    warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
             else:
                 kf.Smax_upper_bound_factor = 1e2 # Normal values for lower than micromolar affinity
         return None
