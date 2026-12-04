@@ -41,21 +41,20 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
 
 
 @pytest.mark.parametrize("settings, flags", [
-    (SLOW, ["steady_state_blocked", "kinetics"]),
-    (MEDIUM, ["steady_state_possible", "kinetics"]),
-    (FAST, ["steady_state_possible"]),
-    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]}, ["steady_state_possible"]),
-    ({**MEDIUM, "smax": 0.0}, ["steady_state_blocked", "blocked"]),
-    ({**MEDIUM, "single_cycle": True}, ["steady_state_blocked", "kinetics"]),
-    ({**FAST, "single_cycle": True}, ["steady_state_blocked", "blocked"]),
+    (SLOW, ["steady_state_blocked", "kinetics_possible"]),
+    (MEDIUM, ["steady_state_possible", "kinetics_possible"]),
+    (FAST, ["steady_state_possible", "kinetics_blocked"]),
+    ({**FAST, "k_off": 100.0, "concentrations": [100, 300, 1000, 3000, 10000]}, ["steady_state_possible", "kinetics_blocked"]),
+    ({**MEDIUM, "smax": 0.0}, ["steady_state_blocked", "kinetics_blocked"]),
+    ({**MEDIUM, "single_cycle": True}, ["steady_state_blocked", "kinetics_possible"]),
+    ({**FAST, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
     # A jump is most of the signal lost by a slow dissociation
-    ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics"]),
+    ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
 ])
 def test_flags(settings, flags):
     result = analyzer(x=simulate(**settings)).classify_fittings()["x"]
     assert result["flags"] == flags
-    allowed = {"steady_state_possible": "steady_state", "kinetics": "kinetics"}
-    assert set(result["reasons"]) == {"steady_state", "kinetics"} - {allowed.get(flag) for flag in flags}
+    assert [kind + "_blocked" for kind in result["reasons"]] == [flag for flag in flags if "blocked" in flag]
 
 
 def test_data_without_dissociation_or_with_few_points():
@@ -65,7 +64,7 @@ def test_data_without_dissociation_or_with_few_points():
     short.assoc_lst = [y[:9] for y in short.assoc_lst]
     results = analyzer(association_only=association_only, short=short, solution=object()).classify_fittings()
     assert {name: r["flags"] for name, r in results.items()} == {
-        "association_only": ["steady_state_possible", "kinetics"], "short": ["steady_state_blocked", "blocked"]}
+        "association_only": ["steady_state_possible", "kinetics_possible"], "short": ["steady_state_blocked", "kinetics_blocked"]}
 
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
@@ -125,7 +124,7 @@ def test_curves_that_do_not_level_off_are_left_out():
     fit = simulate(**MIXED)
     kinetics = analyzer(x=fit)
     result = kinetics.classify_fittings()["x"]
-    assert result["flags"] == ["steady_state_possible", "kinetics"]
+    assert result["flags"] == ["steady_state_possible", "kinetics_possible"]
     excluded = result["excluded_curves"]
     assert excluded == [1, 2]
 

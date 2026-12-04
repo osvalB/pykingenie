@@ -703,7 +703,7 @@ class KineticsAnalyzer:
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flags': list that always has one of the first two flags.
+            - 'flags': list with one steady-state flag and one kinetics flag.
 
               - 'steady_state_possible': the data were not measured in a single cycle, and
                 all the curves with enough signal level off by the end of the association.
@@ -712,9 +712,10 @@ class KineticsAnalyzer:
                 binding, it is about 80% of the equilibrium signal. A slow phase after a fast
                 one can be missed.
               - 'steady_state_blocked': the data do not allow a steady-state fit.
-              - 'kinetics': the highest concentration does not decay too fast (see the
-                'Decay flag' column).
-              - 'blocked': the data allow neither fit.
+              - 'kinetics_possible': the highest concentration does not decay too fast, or
+                its decay could not be evaluated (see the 'Decay flag' column).
+              - 'kinetics_blocked': the highest concentration decays too fast to determine
+                k_off.
 
               Both fits are blocked if the highest concentration ends the association with
               less than 20 times the noise.
@@ -758,11 +759,8 @@ class KineticsAnalyzer:
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
 
-            flags = ['steady_state_' + ('blocked' if 'steady_state' in reasons else 'possible')]
-            if 'kinetics' not in reasons:
-                flags.append('kinetics')
-            elif 'steady_state' in reasons:
-                flags.append('blocked')
+            flags = [kind + ('_blocked' if kind in reasons else '_possible')
+                     for kind in ('steady_state', 'kinetics')]
             results[name] = {'flags': flags, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
                              'reasons': reasons, 'curves': df}
 
@@ -830,7 +828,7 @@ class KineticsAnalyzer:
             if not kf.is_single_cycle:
                 kf.steady_state_excluded = []
                 if name in not_allowed:
-                    if 'kinetics' in classification[name]['flags']:
+                    if 'kinetics_possible' in classification[name]['flags']:
                         kf.estimate_steady_state_kd()
                     continue
                 excluded = classification[name]['excluded_curves'] if name in classification else []
@@ -904,7 +902,7 @@ class KineticsAnalyzer:
         """
         Fit models to surface-based kinetics data.
 
-        Fittings that classify_fittings does not flag as 'kinetics' are not fitted. They
+        Fittings that classify_fittings flags as 'kinetics_blocked' are not fitted. They
         are returned as failed, with a warning.
 
         Parameters
