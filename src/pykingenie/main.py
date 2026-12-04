@@ -1385,6 +1385,9 @@ class KineticsAnalyzer:
         check_dissociation_fraction, with their default limits. Run it after
         submit_kinetics_fitting.
 
+        A 'pass' does not guarantee that the binding model is correct. A wrong model can
+        fit the data well, for example a one-to-one model fitted to two binding phases.
+
         Returns
         -------
         dict of str to dict
