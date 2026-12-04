@@ -173,3 +173,18 @@ def test_steady_state_plots_with_curves_left_out():
     plot_steady_state(kinetics, plot_fit=True).to_json()
     plotting_xy.plot_steady_state(kinetics, trace_config=plotting_xy.TraceConfig(show_fit=True)).to_html()
     plotting_xy.plot_steady_state_residuals(kinetics).to_html()
+
+
+# A saved fit is scored with its own curves, whatever a later fit leaves out
+def test_saved_fit_keeps_its_score_after_refitting_other_curves():
+    fit = simulate(**MIXED)
+    kinetics = analyzer(x=fit)
+    with pytest.warns(UserWarning, match="left out"):
+        kinetics.submit_steady_state_fitting()
+    score = fit.compare_saved_fits()["Reduced χ²"].iloc[0]
+
+    kinetics.submit_steady_state_fitting(fitting_model="two_to_one", force=True)
+    saved = fit.compare_saved_fits(names=["steady_state_one_site"])
+    assert saved["Reduced χ²"].iloc[0] == pytest.approx(score)
+    with pytest.raises(ValueError, match="different observations"):
+        fit.compare_saved_fits()
