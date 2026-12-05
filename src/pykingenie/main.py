@@ -15,6 +15,11 @@ from .utils.quality_checks import (
 
 from .solution_exp import SolutionBasedExp
 
+
+# Added with AI assistance.
+_PREFIT_MIN_SIGNAL_TO_NOISE = 30
+
+
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -626,7 +631,7 @@ class KineticsAnalyzer:
 
         return results
 
-    def check_fast_decay(self, min_points=5, min_signal_to_noise=20):
+    def check_fast_decay(self, min_points=5, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE):
         """
         Check that the highest concentration of each surface fitting does not decay too fast.
 
@@ -651,7 +656,7 @@ class KineticsAnalyzer:
             the signal. Default is 5.
         min_signal_to_noise : float, optional
             Curves that lose less than this multiple of the noise are not evaluated.
-            Default is 20.
+            Default is 30.
 
         Returns
         -------
@@ -724,7 +729,7 @@ class KineticsAnalyzer:
                 dissociation. If it does, k_off can still be determined.
 
               Both fits are blocked if the highest concentration ends the association with
-              less than 20 times the noise.
+              less than 30 times the noise.
 
             - 'excluded_curves': numbers (from 1) of the curves that did not reach
               equilibrium, which are left out of the steady-state fit.
@@ -748,7 +753,7 @@ class KineticsAnalyzer:
         results = {}
         for name, decay in decays.items():
             fit = self.fittings[name]
-            df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.5)
+            df = association_equilibria(fit, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE, max_slope=0.5)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
             excluded = df['Equilibrium flag'] == 'warn'
