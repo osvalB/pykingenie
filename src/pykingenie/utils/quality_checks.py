@@ -363,11 +363,13 @@ def points_before(reached):
 # Added with AI assistance.
 def dissociation_dose_order(fit):
     """
-    Compare the early dissociation of the two highest concentrations in multi-cycle data.
+    Compare the early dissociation of the highest concentration with a lower one.
 
-    The time of each curve is counted from its first dissociation point. Both concentrations
-    are compared on a uniform time grid over the first half of the time they share. With
-    replicates of a concentration, the median of their signals is used at each time.
+    The lower one is the highest concentration that is at most half of the highest one.
+    Only multi-cycle data are compared. The time of each curve is counted from its first
+    dissociation point. Both concentrations are compared on a uniform time grid over the first
+    half of the time they share. With replicates of a concentration, the median of their
+    signals is used at each time.
 
     Parameters
     ----------
@@ -380,16 +382,15 @@ def dissociation_dose_order(fit):
         With the keys:
 
         - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
-          the next one, by more than 1% of it, in the median over the compared time. 'pass' if it
-          is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if there
-          are fewer than two positive concentrations, if the next highest one is more than half
-          of the highest, or if one of them has no usable curve (at least two points, all of
-          them finite, with increasing times).
+          the other one, by more than 5% of it, in the median over the compared time. 'pass' if
+          it is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if no
+          positive concentration is at most half of the highest one, or if one of the two has no
+          usable curve (at least two points, all of them finite, with increasing times).
         - 'highest_concentration_micromolar': highest analyte concentration, in µM.
-        - 'comparison_concentration_micromolar': next highest concentration, in µM.
+        - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
         - 'window_end_seconds': end of the compared time, in seconds.
         - 'median_response_difference': median over the compared time of the signal of the
-          highest concentration minus the signal of the next one, without the 1% margin.
+          highest concentration minus the signal of the other one, without the 5% margin.
 
         Values that were not calculated are None.
     """
@@ -407,11 +408,13 @@ def dissociation_dose_order(fit):
     doses = np.unique(concentrations[np.isfinite(concentrations) & (concentrations > 0)])
     if len(doses) < 2:
         return result
-    lower, higher = doses[-2:]
+    higher = doses[-1]
     result['highest_concentration_micromolar'] = float(higher)
-    result['comparison_concentration_micromolar'] = float(lower)
-    if lower > higher / 2:
+    lower_doses = doses[doses <= higher / 2]
+    if len(lower_doses) == 0:
         return result
+    lower = lower_doses[-1]
+    result['comparison_concentration_micromolar'] = float(lower)
 
     traces = {lower: [], higher: []}
     for dose, time, response in zip(concentrations, fit.time_disso_lst, fit.disso_lst):
@@ -434,7 +437,7 @@ def dissociation_dose_order(fit):
         np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
         for dose in (lower, higher)
     ]
-    comparison_limit = lower_response - 0.01 * np.abs(lower_response)
+    comparison_limit = lower_response - 0.05 * np.abs(lower_response)
     inverted = np.median(higher_response - comparison_limit) < 0
     result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))

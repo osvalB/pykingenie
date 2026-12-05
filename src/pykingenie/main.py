@@ -701,13 +701,13 @@ class KineticsAnalyzer:
         Check that the highest concentration keeps the highest signal early in the dissociation.
 
         In multi-cycle data, the highest concentration should start the dissociation with at
-        least the signal of the next highest one. A lower signal usually points to a problem in
-        the data. No fit is needed, only generate_fittings.
+        least the signal of a lower one. A lower signal usually points to a problem in the
+        data. No fit is needed, only generate_fittings.
 
-        The two highest concentrations are compared over the first half of the dissociation
-        time they share, if they are at least twofold apart. The signal of the highest one may
-        be up to 1% lower. Near saturation both signals are almost the same, so a small drift
-        can be enough to warn.
+        It is compared with the highest concentration that is at most half of it, over the
+        first half of the dissociation time they share. The signal of the highest one may be up
+        to 5% lower. Near saturation both signals are almost the same, so drift or a different
+        Smax can still be enough to warn.
 
         Returns
         -------
@@ -715,15 +715,15 @@ class KineticsAnalyzer:
             One entry per surface fitting, keyed by fitting name, with:
 
             - 'flag': 'warn' if the signal of the highest concentration is lower by more than
-              that 1%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle or
-              have fewer than two positive concentrations, if the two concentrations are less
-              than twofold apart, or if one of them has no usable dissociation.
+              that 5%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle, if
+              no positive concentration is at most half of the highest one, or if one of the two
+              has no usable dissociation.
             - 'highest_concentration_micromolar': highest analyte concentration, in µM.
-            - 'comparison_concentration_micromolar': next highest concentration, in µM.
+            - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
             - 'window_end_seconds': end of the compared time, in seconds from the first
               dissociation point.
             - 'median_response_difference': median over that time of the signal of the highest
-              concentration minus the signal of the next one, without the 1% margin.
+              concentration minus the signal of the other one, without the 5% margin.
 
             Values that were not calculated are None.
         """
@@ -762,8 +762,8 @@ class KineticsAnalyzer:
                 flag' column), or all the curves with enough signal reach half of their
                 association end in fewer than 3 points (see the 'Points to half' column) and
                 the highest concentration does not lose half of its signal during the
-                dissociation. For multi-cycle data, an inverted early dissociation response
-                at the two highest concentrations also blocks kinetics.
+                dissociation. Multi-cycle data are also blocked if the highest concentration has
+                a lower signal early in the dissociation than one at least twofold lower.
 
               Both fits are blocked if the highest concentration ends the association with
               less than 30 times the noise.

@@ -56,9 +56,8 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
     ({**FAST, "aligned": True, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
     # All the curves are saturated within a few points, so k_on cannot be determined
     ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_blocked"]),
-    # One slow association is enough, and so is a dissociation that can be fitted.
-    # Closely spaced top doses keep the slow association case focused on that gate.
-    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 300, 500]}, ["steady_state_possible", "kinetics_possible"]),
+    # One slow association is enough, and so is a dissociation that can be fitted
+    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
     ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
     # A jump is most of the signal lost by a slow dissociation
     ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
@@ -72,9 +71,7 @@ def test_flags(settings, flags):
 # A fast site that loses most of the signal, plus a slow one or a constant offset
 @pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
 def test_slow_phase_left_after_a_fast_one(k_off, flag):
-    # Closely spaced top doses leave the slow dissociation tail as the deciding check.
-    doses = [1, 3, 10, 60, 100]
-    fit, slow = (simulate(k, doses, smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
+    fit, slow = (simulate(k, FAST["concentrations"], smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
     fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, slow.assoc_lst)]
     fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, slow.disso_lst)]
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
