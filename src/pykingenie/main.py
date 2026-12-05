@@ -10,10 +10,16 @@ from .fitter_solution import KineticsFitterSolution
 
 from .utils.processing import get_plotting_df
 from .utils.quality_checks import (
-    association_equilibria, dissociation_decays, flagged_curves, inter_step_jumps, kinetics_fit_errors,
+    association_equilibria, dissociation_decays, dissociation_dose_order, flagged_curves,
+    inter_step_jumps, kinetics_fit_errors,
 )
 
 from .solution_exp import SolutionBasedExp
+
+
+# Added with AI assistance.
+_PREFIT_MIN_SIGNAL_TO_NOISE = 30
+
 
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
@@ -626,7 +632,7 @@ class KineticsAnalyzer:
 
         return results
 
-    def check_fast_decay(self, min_points=5, min_signal_to_noise=20):
+    def check_fast_decay(self, min_points=5, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE):
         """
         Check that the highest concentration of each surface fitting does not decay too fast.
 
@@ -651,7 +657,7 @@ class KineticsAnalyzer:
             the signal. Default is 5.
         min_signal_to_noise : float, optional
             Curves that lose less than this multiple of the noise are not evaluated.
-            Default is 20.
+            Default is 30.
 
         Returns
         -------
@@ -689,6 +695,41 @@ class KineticsAnalyzer:
 
         return results
 
+    # Added with AI assistance.
+    def check_dose_order_inversion(self):
+        """
+        Check that the highest concentration keeps the highest signal early in the dissociation.
+
+        In multi-cycle data, the highest concentration should start the dissociation with at
+        least the signal of a lower one. A lower signal usually points to a problem in the
+        data. No fit is needed, only generate_fittings.
+
+        It is compared with the highest concentration that is at most half of it, over the
+        first half of the dissociation time they share. The signal of the highest one may be up
+        to 5% lower. Near saturation both signals are almost the same, so drift or a different
+        Smax can still be enough to warn.
+
+        Returns
+        -------
+        dict of str to dict
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'warn' if the signal of the highest concentration is lower by more than
+              that 5%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle, if
+              no positive concentration is at most half of the highest one, or if one of the two
+              has no usable dissociation.
+            - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+            - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
+            - 'window_end_seconds': end of the compared time, in seconds from the first
+              dissociation point.
+            - 'median_response_difference': median over that time of the signal of the highest
+              concentration minus the signal of the other one, without the 5% margin.
+
+            Values that were not calculated are None.
+        """
+        return {name: dissociation_dose_order(fit) for name, fit in self.fittings.items()
+                if isinstance(fit, KineticsFitter)}
+
     def classify_fittings(self):
         """
         Classify each surface fitting by the fits that its data allow.
@@ -716,20 +757,22 @@ class KineticsAnalyzer:
                 one can be missed.
               - 'steady_state_blocked': the data do not allow a steady-state fit.
               - 'kinetics_possible': the data allow a kinetic fit.
-              - 'kinetics_blocked': the binding is too fast for a kinetic fit. Either the
-                highest concentration decays too fast to determine k_off (see the 'Decay
+              - 'kinetics_blocked': the data do not allow a kinetic fit. The
+                highest concentration may decay too fast to determine k_off (see the 'Decay
                 flag' column), or all the curves with enough signal reach half of their
                 association end in fewer than 3 points (see the 'Points to half' column) and
                 the highest concentration does not lose half of its signal during the
-                dissociation. If it does, k_off can still be determined.
+                dissociation. Multi-cycle data are also blocked if the highest concentration has
+                a lower signal early in the dissociation than one at least twofold lower.
 
               Both fits are blocked if the highest concentration ends the association with
-              less than 20 times the noise.
+              less than 30 times the noise.
 
             - 'excluded_curves': numbers (from 1) of the curves that did not reach
               equilibrium, which are left out of the steady-state fit.
             - 'reasons': dict with the reason why each fit is not allowed, keyed by
               'steady_state' and 'kinetics'. Empty if both are allowed.
+            - 'dose_order_inversion': result from check_dose_order_inversion for this fitting.
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Association end (median of the last 5 points),
               Association noise, Normalised slope (slope of the last 20% of the association,
@@ -744,11 +787,12 @@ class KineticsAnalyzer:
               'not_evaluated' if too little signal is lost or there are too few points).
         """
         decays = self.check_fast_decay()
+        dose_orders = self.check_dose_order_inversion()
 
         results = {}
         for name, decay in decays.items():
             fit = self.fittings[name]
-            df = association_equilibria(fit, min_signal_to_noise=20, max_slope=0.5)
+            df = association_equilibria(fit, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE, max_slope=0.5)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
             excluded = df['Equilibrium flag'] == 'warn'
@@ -771,11 +815,13 @@ class KineticsAnalyzer:
                     reasons['kinetics'] = 'the dissociation is too fast'
                 elif (df.loc[evaluated, 'Points to half'] < 3).all() and not loses_half:
                     reasons['kinetics'] = 'the association is too fast'
+                elif dose_orders[name]['flag'] == 'warn':
+                    reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
             results[name] = {'flags': flags, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
-                             'reasons': reasons, 'curves': df}
+                             'reasons': reasons, 'curves': df, 'dose_order_inversion': dose_orders[name]}
 
         return results
 
