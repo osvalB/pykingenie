@@ -701,17 +701,18 @@ class KineticsAnalyzer:
 
         Compare the highest and next-highest positive concentrations if they are
         at least twofold apart. The first half of their shared dissociation time
-        is compared using the median paired response difference (highest minus
-        next-highest). A negative difference gives 'warn', and a nonnegative
-        difference gives 'pass'. Single-cycle data, doses closer than twofold,
+        is compared using the median paired response difference after allowing
+        a margin of 1% of the absolute next-highest response at each point. A
+        negative difference after applying the margin gives 'warn'. Otherwise
+        the comparison passes. Single-cycle data, doses closer than twofold,
         and data without two usable dissociation traces give 'not_evaluated'.
 
         Returns
         -------
         dict of str to dict
             The flag, the two concentrations in µM, the end of the comparison
-            window in elapsed seconds, and the median response difference for
-            each surface fitting. Unavailable metrics are None.
+            window in elapsed seconds, and the median response difference before
+            applying the margin. Unavailable metrics are None.
         """
         return {name: dissociation_dose_order(fit) for name, fit in self.fittings.items()
                 if isinstance(fit, KineticsFitter)}

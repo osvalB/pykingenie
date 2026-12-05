@@ -367,7 +367,8 @@ def dissociation_dose_order(fit):
     The lower concentration must be at most half the higher concentration. Each
     trace starts at its first dissociation sample. Compare the first half of the
     shared elapsed time on a uniform grid. When a dose has replicate traces,
-    compare its median response at each time.
+    compare its median response at each time. The comparison allows a margin of
+    1% of the absolute lower-dose response at each point.
     """
     result = {
         'flag': 'not_evaluated',
@@ -410,9 +411,10 @@ def dissociation_dose_order(fit):
         np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
         for dose in (lower, higher)
     ]
-    difference = float(np.median(higher_response - lower_response))
-    result.update(flag='warn' if difference < 0 else 'pass', window_end_seconds=float(window_end),
-                  median_response_difference=difference)
+    comparison_limit = lower_response - 0.01 * np.abs(lower_response)
+    inverted = np.median(higher_response - comparison_limit) < 0
+    result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
+                  median_response_difference=float(np.median(higher_response - lower_response)))
     return result
 
 

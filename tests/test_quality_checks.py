@@ -274,6 +274,9 @@ def test_fast_decay_thresholds():
 # Added with AI assistance.
 @pytest.mark.parametrize('doses, single_cycle, highest_early, expected', [
     ([0.1, 0.5, 1.0], False, 1.0, 'warn'),
+    ([0.1, 0.5, 1.0], False, 1.979, 'warn'),
+    ([0.1, 0.5, 1.0], False, 1.98, 'pass'),
+    ([0.1, 0.5, 1.0], False, 1.99, 'pass'),
     ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
     ([0.1, 0.6, 1.0], False, 1.0, 'not_evaluated'),
     ([0.1, 0.5, 1.0], True, 1.0, 'not_evaluated'),
@@ -293,3 +296,16 @@ def test_dissociation_dose_order(doses, single_cycle, highest_early, expected):
         assert result['comparison_concentration_micromolar'] == 0.5
         assert result['window_end_seconds'] == 4.5
         assert result['median_response_difference'] == highest_early - 2.0
+
+
+# Added with AI assistance.
+def test_dissociation_dose_order_uses_median_margin():
+    lower = np.full(11, 100.0)
+    higher = np.array([98.0] * 4 + [100.0] * 7)
+    fit = fitter([lower, lower], [lower, higher])
+    fit.lig_conc_lst = [1.0, 2.0]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'warn'
+    assert result['window_end_seconds'] == 5.0
