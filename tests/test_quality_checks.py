@@ -254,6 +254,14 @@ def test_fast_decay_uses_the_highest_concentration():
     assert list(results["slow_top"]["curves"]["Flag"]) == ["warn", "pass"]
 
 
+# Added with AI assistance.
+def test_fast_decay_default_signal_threshold():
+    assoc, disso = decay(0.7, amplitude=2.5)  # The loss is about 27 times the noise.
+    kinetics = analyzer(x=fitter([assoc], [disso]))
+    assert kinetics.check_fast_decay()["x"]["flag"] == "not_evaluated"
+    assert kinetics.check_fast_decay(min_signal_to_noise=20)["x"]["flag"] == "warn"
+
+
 def test_fast_decay_thresholds():
     kinetics = analyzer(x=fitter(*[[y] for y in decay(0.05)]))  # 13 points above half
     assert kinetics.check_fast_decay(min_points=20)["x"]["flag"] == "warn"

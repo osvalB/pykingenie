@@ -77,6 +77,18 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
 
 
+# Added with AI assistance.
+@pytest.mark.parametrize("smax, flags, reason", [
+    (8.0, ["steady_state_blocked", "kinetics_blocked"], "the highest concentration has too little association signal"),
+    (9.0, ["steady_state_possible", "kinetics_possible"], None),
+])
+def test_association_signal_threshold(smax, flags, reason):
+    # The highest concentration is about 28 or 31 times the noise, respectively.
+    result = analyzer(x=simulate(**MEDIUM, smax=smax)).classify_fittings()["x"]
+    assert result["flags"] == flags
+    assert result["reasons"].get("kinetics") == reason
+
+
 def test_data_without_dissociation_or_with_few_points():
     association_only = simulate(**MEDIUM)
     association_only.disso_lst = association_only.time_disso_lst = None
@@ -90,12 +102,12 @@ def test_data_without_dissociation_or_with_few_points():
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
 @pytest.mark.parametrize("slope, wiggle, flag", [
-    (0.0, 0.2, "pass"),   # already on the plateau at the first point
+    (0.0, 0.15, "pass"),  # already on the plateau at the first point
     (0.4, 0.0, "pass"),
     (0.6, 0.0, "warn"),
     (-0.6, 0.0, "warn"),
-    (0.6, 0.2, "pass"),   # above the limit by less than the noise error
-    (0.8, 0.2, "warn"),
+    (0.57, 0.15, "pass"),  # above the limit by less than the noise error
+    (0.8, 0.15, "warn"),
 ])
 def test_equilibrium_flag(slope, wiggle, flag):
     time = np.arange(0, 121.0)
