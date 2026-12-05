@@ -697,22 +697,35 @@ class KineticsAnalyzer:
 
     # Added with AI assistance.
     def check_dose_order_inversion(self):
-        """Check whether the highest dose has a lower early dissociation response in MCK data.
+        """
+        Check that the highest concentration keeps the highest signal early in the dissociation.
 
-        Compare the highest and next-highest positive concentrations if they are
-        at least twofold apart. The first half of their shared dissociation time
-        is compared using the median paired response difference after allowing
-        a margin of 1% of the absolute next-highest response at each point. A
-        negative difference after applying the margin gives 'warn'. Otherwise
-        the comparison passes. Single-cycle data, doses closer than twofold,
-        and data without two usable dissociation traces give 'not_evaluated'.
+        In multi-cycle data, the highest concentration should start the dissociation with at
+        least the signal of the next highest one. A lower signal usually points to a problem in
+        the data. No fit is needed, only generate_fittings.
+
+        The two highest concentrations are compared over the first half of the dissociation
+        time they share, if they are at least twofold apart. The signal of the highest one may
+        be up to 1% lower. Near saturation both signals are almost the same, so a small drift
+        can be enough to warn.
 
         Returns
         -------
         dict of str to dict
-            The flag, the two concentrations in µM, the end of the comparison
-            window in elapsed seconds, and the median response difference before
-            applying the margin. Unavailable metrics are None.
+            One entry per surface fitting, keyed by fitting name, with:
+
+            - 'flag': 'warn' if the signal of the highest concentration is lower by more than
+              that 1%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle or
+              have fewer than two positive concentrations, if the two concentrations are less
+              than twofold apart, or if one of them has no usable dissociation.
+            - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+            - 'comparison_concentration_micromolar': next highest concentration, in µM.
+            - 'window_end_seconds': end of the compared time, in seconds from the first
+              dissociation point.
+            - 'median_response_difference': median over that time of the signal of the highest
+              concentration minus the signal of the next one, without the 1% margin.
+
+            Values that were not calculated are None.
         """
         return {name: dissociation_dose_order(fit) for name, fit in self.fittings.items()
                 if isinstance(fit, KineticsFitter)}

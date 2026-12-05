@@ -362,13 +362,36 @@ def points_before(reached):
 
 # Added with AI assistance.
 def dissociation_dose_order(fit):
-    """Compare the two highest concentrations over early dissociation in MCK data.
+    """
+    Compare the early dissociation of the two highest concentrations in multi-cycle data.
 
-    The lower concentration must be at most half the higher concentration. Each
-    trace starts at its first dissociation sample. Compare the first half of the
-    shared elapsed time on a uniform grid. When a dose has replicate traces,
-    compare its median response at each time. The comparison allows a margin of
-    1% of the absolute lower-dose response at each point.
+    The time of each curve is counted from its first dissociation point. Both concentrations
+    are compared on a uniform time grid over the first half of the time they share. With
+    replicates of a concentration, the median of their signals is used at each time.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It does not need to be fitted.
+
+    Returns
+    -------
+    dict
+        With the keys:
+
+        - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
+          the next one, by more than 1% of it, in the median over the compared time. 'pass' if it
+          is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if there
+          are fewer than two positive concentrations, if the next highest one is more than half
+          of the highest, or if one of them has no usable curve (at least two points, all of
+          them finite, with increasing times).
+        - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+        - 'comparison_concentration_micromolar': next highest concentration, in µM.
+        - 'window_end_seconds': end of the compared time, in seconds.
+        - 'median_response_difference': median over the compared time of the signal of the
+          highest concentration minus the signal of the next one, without the 1% margin.
+
+        Values that were not calculated are None.
     """
     result = {
         'flag': 'not_evaluated',
