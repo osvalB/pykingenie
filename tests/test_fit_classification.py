@@ -56,8 +56,9 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
     ({**FAST, "aligned": True, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
     # All the curves are saturated within a few points, so k_on cannot be determined
     ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_blocked"]),
-    # One slow association is enough, and so is a dissociation that can be fitted
-    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
+    # One slow association is enough, and so is a dissociation that can be fitted.
+    # Closely spaced top doses keep the slow association case focused on that gate.
+    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 300, 500]}, ["steady_state_possible", "kinetics_possible"]),
     ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
     # A jump is most of the signal lost by a slow dissociation
     ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
@@ -71,7 +72,9 @@ def test_flags(settings, flags):
 # A fast site that loses most of the signal, plus a slow one or a constant offset
 @pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
 def test_slow_phase_left_after_a_fast_one(k_off, flag):
-    fit, slow = (simulate(k, FAST["concentrations"], smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
+    # Closely spaced top doses leave the slow dissociation tail as the deciding check.
+    doses = [1, 3, 10, 60, 100]
+    fit, slow = (simulate(k, doses, smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
     fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, slow.assoc_lst)]
     fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, slow.disso_lst)]
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
@@ -87,6 +90,19 @@ def test_association_signal_threshold(smax, flags, reason):
     result = analyzer(x=simulate(**MEDIUM, smax=smax)).classify_fittings()["x"]
     assert result["flags"] == flags
     assert result["reasons"].get("kinetics") == reason
+
+
+# Added with AI assistance.
+def test_mck_dissociation_dose_inversion_blocks_kinetics():
+    fit = simulate(k_off=0.05, concentrations=[0.05, 0.5, 1.0])
+    fit.disso_lst = [np.full_like(trace, response) for trace, response in zip(fit.disso_lst, (0, 60, 50))]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.classify_fittings()['x']
+
+    assert result['flags'] == ['steady_state_possible', 'kinetics_blocked']
+    assert result['reasons'] == {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
 
 
 def test_data_without_dissociation_or_with_few_points():

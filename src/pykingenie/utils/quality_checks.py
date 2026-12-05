@@ -360,6 +360,62 @@ def points_before(reached):
     return pairs[0] if len(pairs) else np.nan
 
 
+# Added with AI assistance.
+def dissociation_dose_order(fit):
+    """Compare the two highest concentrations over early dissociation in MCK data.
+
+    The lower concentration must be at most half the higher concentration. Each
+    trace starts at its first dissociation sample. Compare the first half of the
+    shared elapsed time on a uniform grid. When a dose has replicate traces,
+    compare its median response at each time.
+    """
+    result = {
+        'flag': 'not_evaluated',
+        'highest_concentration_micromolar': None,
+        'comparison_concentration_micromolar': None,
+        'window_end_seconds': None,
+        'median_response_difference': None,
+    }
+    if fit.is_single_cycle or fit.disso_lst is None or fit.time_disso_lst is None:
+        return result
+
+    concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
+    doses = np.unique(concentrations[np.isfinite(concentrations) & (concentrations > 0)])
+    if len(doses) < 2:
+        return result
+    lower, higher = doses[-2:]
+    result['highest_concentration_micromolar'] = float(higher)
+    result['comparison_concentration_micromolar'] = float(lower)
+    if lower > higher / 2:
+        return result
+
+    traces = {lower: [], higher: []}
+    for dose, time, response in zip(concentrations, fit.time_disso_lst, fit.disso_lst):
+        if dose not in traces:
+            continue
+        time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
+        if time.ndim != 1 or time.shape != response.shape or len(time) < 2:
+            continue
+        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+            continue
+        traces[dose].append((time - time[0], response))
+    if not all(traces.values()):
+        return result
+
+    all_times = [time for group in traces.values() for time, _ in group]
+    window_end = min(time[-1] for time in all_times) / 2
+    npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
+    grid = np.linspace(0, window_end, max(2, npoints))
+    lower_response, higher_response = [
+        np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
+        for dose in (lower, higher)
+    ]
+    difference = float(np.median(higher_response - lower_response))
+    result.update(flag='warn' if difference < 0 else 'pass', window_end_seconds=float(window_end),
+                  median_response_difference=difference)
+    return result
+
+
 def dissociation_decays(fit, min_points, min_signal_to_noise):
     """
     Measure how many points each curve takes to lose half of its signal, and flag it.

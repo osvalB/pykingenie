@@ -269,3 +269,27 @@ def test_fast_decay_thresholds():
     for arguments in ({"min_points": 0}, {"min_signal_to_noise": 0}, {"min_points": np.nan}):
         with pytest.raises(ValueError):
             kinetics.check_fast_decay(**arguments)
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize('doses, single_cycle, highest_early, expected', [
+    ([0.1, 0.5, 1.0], False, 1.0, 'warn'),
+    ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
+    ([0.1, 0.6, 1.0], False, 1.0, 'not_evaluated'),
+    ([0.1, 0.5, 1.0], True, 1.0, 'not_evaluated'),
+])
+def test_dissociation_dose_order(doses, single_cycle, highest_early, expected):
+    time = np.arange(10.0)
+    fit = fitter([np.ones(10)] * 3,
+                 [np.zeros(10), np.full(10, 2.0), np.r_[np.full(5, highest_early), np.full(5, 4.0)]],
+                 time_disso=[time + 100, time + 200, time + 300])
+    fit.lig_conc_lst = doses
+    fit.is_single_cycle = single_cycle
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['flag'] == expected
+    if expected != 'not_evaluated':
+        assert result['comparison_concentration_micromolar'] == 0.5
+        assert result['window_end_seconds'] == 4.5
+        assert result['median_response_difference'] == highest_early - 2.0
