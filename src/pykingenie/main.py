@@ -739,6 +739,9 @@ class KineticsAnalyzer:
         submit_steady_state_fitting and submit_kinetics_fitting use it to skip the
         fittings that do not allow the requested fit.
 
+        The fast-association exception requires a highest-dose trace that both
+        loses at least half of its signal and passes the fast-dissociation check.
+
         Use aligned and reference-subtracted data. Correcting the jump between association
         and dissociation hides a very fast decay: such data may be blocked after correcting
         the association, or sometimes allow kinetics after aligning the dissociation.
@@ -831,6 +834,7 @@ class KineticsAnalyzer:
                                                'so the Kd can only be an upper limit')
                 evaluated = df['Equilibrium flag'] != 'not_evaluated'
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
+                ends = ends.loc[ends['Flag'] == 'pass']
                 loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'

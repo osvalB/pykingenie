@@ -102,7 +102,8 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
 ])
 def test_association_signal_threshold(smax, flags, reason):
     # The highest concentration is about 28 or 31 times the noise, respectively.
-    result = analyzer(x=simulate(**MEDIUM, smax=smax)).classify_fittings()["x"]
+    fit = simulate(k_off=0.01, k_on=0.02, concentrations=MEDIUM["concentrations"], smax=smax)
+    result = analyzer(x=fit).classify_fittings()["x"]
     assert result["flags"] == flags
     assert result["reasons"].get("kinetics") == reason
 
@@ -168,6 +169,32 @@ def test_only_allowed_fits_run():
     assert failed == [fits["fast"], fits["none"]]
     assert fits["medium"].fit_params_kinetics["k_off [1/s]"].iloc[0] == pytest.approx(0.05, rel=0.05)
     assert fits["fast"].fit_params_kinetics is None
+
+
+@pytest.mark.parametrize("large_loss_noise, large_loss_flag, kinetics_flag", [
+    (0.2, "pass", "kinetics_possible"),
+    (8.0, "not_evaluated", "kinetics_blocked"),
+])
+def test_fast_association_exception_requires_the_large_drop_to_pass_decay_qc(
+    large_loss_noise, large_loss_flag, kinetics_flag
+):
+    fit = simulate(0.001, [8.0, 20.0, 60.0, 60.0])
+    rng = np.random.default_rng(21)
+    # Only the first replicate of the top dose loses more than half its signal.
+    for index, remaining, noise in ((1, 1 / 3, 0.2), (2, 1 / 3, large_loss_noise), (3, 0.75, 0.2)):
+        time = np.linspace(0, 1, len(fit.disso_lst[index]))
+        end = np.median(fit.assoc_lst[index][-5:])
+        fit.disso_lst[index] = end * remaining ** time + rng.normal(0, noise, len(time))
+
+    kinetics = analyzer(x=fit)
+    top = kinetics.check_fast_decay()["x"]["curves"].iloc[-2:]
+    assert top["Flag"].tolist() == [large_loss_flag, "pass"]
+    assert (top["Dissociation end"] <= top["Association end"] / 2).tolist() == [True, False]
+
+    result = kinetics.classify_fittings()["x"]
+    assert result["flags"][1] == kinetics_flag
+    if kinetics_flag == "kinetics_blocked":
+        assert result["reasons"]["kinetics"] == "the association is too fast"
 
 
 def test_force_fits_everything():
