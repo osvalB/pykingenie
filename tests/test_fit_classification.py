@@ -69,6 +69,20 @@ def test_flags(settings, flags):
     assert [kind + "_blocked" for kind in result["reasons"]] == [flag for flag in flags if "blocked" in flag]
 
 
+@pytest.mark.parametrize("lowest_dose, k_off, points, flag", [
+    (2.0, 0.001, 4, "kinetics_blocked"),
+    (1.5, 0.001, 5, "kinetics_possible"),
+    (2.0, 0.004, 4, "kinetics_possible"),  # The highest dose loses at least half its signal.
+])
+def test_fast_association_cutoff(lowest_dose, k_off, points, flag):
+    fit = simulate(k_off, [lowest_dose, 6.0, 20.0])
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["curves"]["Points to half"].max() == points
+    assert result["flags"][1] == flag
+    if flag == "kinetics_blocked":
+        assert result["reasons"]["kinetics"] == "the association is too fast"
+
+
 # A fast site that loses most of the signal, plus a slow one or a constant offset
 @pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
 def test_slow_phase_left_after_a_fast_one(k_off, flag):
@@ -76,6 +90,31 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
     fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, slow.assoc_lst)]
     fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, slow.disso_lst)]
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize("smax, flags, reason", [
+    (8.0, ["steady_state_blocked", "kinetics_blocked"], "the highest concentration has too little association signal"),
+    (9.0, ["steady_state_possible", "kinetics_possible"], None),
+])
+def test_association_signal_threshold(smax, flags, reason):
+    # The highest concentration is about 28 or 31 times the noise, respectively.
+    result = analyzer(x=simulate(**MEDIUM, smax=smax)).classify_fittings()["x"]
+    assert result["flags"] == flags
+    assert result["reasons"].get("kinetics") == reason
+
+
+# Added with AI assistance.
+def test_mck_dissociation_dose_inversion_blocks_kinetics():
+    fit = simulate(k_off=0.05, concentrations=[0.05, 0.5, 1.0])
+    fit.disso_lst = [np.full_like(trace, response) for trace, response in zip(fit.disso_lst, (0, 60, 50))]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.classify_fittings()['x']
+
+    assert result['flags'] == ['steady_state_possible', 'kinetics_blocked']
+    assert result['reasons'] == {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
 
 
 def test_data_without_dissociation_or_with_few_points():
@@ -91,12 +130,12 @@ def test_data_without_dissociation_or_with_few_points():
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
 @pytest.mark.parametrize("slope, wiggle, flag", [
-    (0.0, 0.2, "pass"),   # already on the plateau at the first point
+    (0.0, 0.15, "pass"),  # already on the plateau at the first point
     (0.4, 0.0, "pass"),
     (0.6, 0.0, "warn"),
     (-0.6, 0.0, "warn"),
-    (0.6, 0.2, "pass"),   # above the limit by less than the noise error
-    (0.8, 0.2, "warn"),
+    (0.57, 0.15, "pass"),  # above the limit by less than the noise error
+    (0.8, 0.15, "warn"),
 ])
 def test_equilibrium_flag(slope, wiggle, flag):
     time = np.arange(0, 121.0)
@@ -265,3 +304,62 @@ def test_saturation_per_smax_group():
     result = combined(fits[1])
     assert list(result["saturation"]["Flag"]) == ["saturated", "not_evaluated"]
     assert "upper limit" in result["reasons"]["steady_state"]
+
+
+def fitted(**changes):
+    """Analyzer with the kinetic fit of one simulated dataset, named x."""
+    kinetics = analyzer(x=simulate(**{**MEDIUM, **changes}))
+    kinetics.submit_steady_state_fitting(force=True)   # gives the starting Kd
+    kinetics.submit_kinetics_fitting(force=True)
+    return kinetics
+
+
+# The fitted association of some of the five curves is moved by a percentage of the signal.
+@pytest.mark.parametrize("curves, percent, flag, reason", [
+    (0, 0, "pass", None),
+    (2, 20, "pass", None),   # weak curves can have a high error in a good fit
+    (3, 7, "warn", "at least 5%"),
+    (3, 20, "fail", "above 10%"),
+])
+def test_fit_flag_from_the_fit_error(curves, percent, flag, reason):
+    kinetics = fitted()
+    fit = kinetics.fittings["x"]
+    for i in range(curves):
+        fit.signal_assoc_fit[i] = fit.signal_assoc_fit[i] + percent / 100 * np.ptp(fit.signal_assoc_fit[i])
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert [reason in text for text in result["reasons"]] == ([True] if reason else [])
+
+
+# k_off at its lower bound is an upper limit if nothing dissociates, and a failed fit otherwise.
+@pytest.mark.parametrize("k_off, parameter, bound, flag", [
+    (0.05, "Smax", "Upper bound", "warn"),
+    (0.05, "k_off", "Lower bound", "fail"),
+    (1e-4, "k_off", "Lower bound", "warn"),
+    (1e-4, "k_off", "Upper bound", "fail"),
+])
+def test_fit_flag_from_the_bounds(k_off, parameter, bound, flag):
+    kinetics = fitted(k_off=k_off)
+    bounds = kinetics.fittings["x"].fit_params_kinetics_bounds
+    rows = bounds["Parameter"].str.startswith(parameter)
+    bounds.loc[rows, bound] = bounds.loc[rows, "Value"]
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert result["reasons"][0] == f"at a fitting bound: {parameter}"
+
+
+def test_fit_flag_without_enough_signal():
+    result = fitted(smax=3.0).classify_kinetics_fits()["x"]
+    assert result["flag"] == "warn"
+    assert "the fit error could not be evaluated" in result["reasons"]
+
+
+def test_fit_flag_without_dissociation_or_fit():
+    slow = fitted(k_off=1e-4).classify_kinetics_fits()["x"]
+    assert slow["flag"] == "warn" and "upper limits" in slow["reasons"][0]
+
+    kinetics = analyzer(x=simulate(**MEDIUM), not_fitted=simulate(**MEDIUM))
+    assert kinetics.classify_kinetics_fits() == {}
+    kinetics.submit_steady_state_fitting()
+    kinetics.fittings["x"].fit_one_site_association()
+    assert list(kinetics.classify_kinetics_fits()) == ["x"]
