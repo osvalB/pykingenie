@@ -772,7 +772,9 @@ class KineticsAnalyzer:
               - 'kinetics_blocked': the data do not allow a kinetic fit. The
                 highest concentration may decay too fast to determine k_off (see the 'Decay
                 flag' column), or all the curves with enough signal reach half of their
-                association end in fewer than 5 points (see the 'Points to half' column) and
+                association end (half of their rise in single-cycle data) in fewer than 5
+                points (see the 'Points to half' column; curves where it is NaN are left
+                out, and if all of them are, this does not block) and
                 the highest concentration does not lose half of its signal during the
                 dissociation. Multi-cycle data are also blocked if the highest concentration has
                 a lower signal early in the dissociation than one at least twofold lower.
@@ -795,7 +797,11 @@ class KineticsAnalyzer:
               Association noise, Normalised slope (slope of the last 20% of the association,
               multiplied by its duration and divided by its end signal, NaN if not
               evaluated), Slope error (caused by the noise), Points to half (association
-              points before the signal reaches half of its end, NaN if not evaluated),
+              points before the signal reaches half of its end; in single-cycle data, half
+              of its rise from the first association point, because each injection starts
+              on the signal left by the earlier ones. NaN if not evaluated, or in
+              single-cycle data if that rise is below the multiple of the noise that the
+              association end of the highest concentration needs),
               Equilibrium flag ('warn' if the normalised slope is above 0.5 by more than its
               error, 'pass' if it is not, or 'not_evaluated' if the signal is too low or
               there are too few points) and Decay flag ('warn' if the curve loses at least
@@ -829,12 +835,12 @@ class KineticsAnalyzer:
                 elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
                     reasons['steady_state'] = ('all the curves are close to saturation, '
                                                'so the Kd can only be an upper limit')
-                evaluated = df['Equilibrium flag'] != 'not_evaluated'
+                timed = df['Points to half'].dropna()
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
                 loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
-                elif (df.loc[evaluated, 'Points to half'] < 5).all() and not loses_half:
+                elif len(timed) and (timed < 5).all() and not loses_half:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'

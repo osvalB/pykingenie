@@ -579,7 +579,11 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
           it was not evaluated.
         - Slope error: standard error of the normalised slope caused by the noise.
         - Points to half: association points before the signal reaches half of the
-          association end, for two points in a row. NaN if it was not evaluated.
+          association end, for two points in a row. In single-cycle data, each injection
+          starts on the signal left by the earlier ones, so it is the points before the
+          signal reaches half-way from the first association point to the association
+          end. NaN if it was not evaluated, and in single-cycle data also if that rise is
+          below min_signal_to_noise times the noise.
         - Equilibrium flag: 'warn' if the normalised slope is above max_slope by more than
           its error, 'pass' if it is not, and 'not_evaluated' if the signal is too low or
           there are fewer than 10 association points.
@@ -597,7 +601,10 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
                 slope = abs(np.polyfit(last, assoc[-n:], 1)[0]) * scale
                 error = noise / (np.std(last) * np.sqrt(n)) * scale
                 flag = 'warn' if slope - error > max_slope else 'pass'
-                points = points_before(assoc > end / 2)
+                # In single-cycle data, an injection starts on the signal left by the earlier ones
+                start = assoc[0] if fit.is_single_cycle else 0.0
+                if end - start >= min_signal_to_noise * noise:
+                    points = points_before(assoc > (start + end) / 2)
         rows.append((i + 1, conc, end, noise, slope, error, points, flag))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
