@@ -371,6 +371,11 @@ def dissociation_dose_order(fit):
     half of the time they share. With replicates of a concentration, the median of their
     signals is used at each time.
 
+    In 1:1 binding the highest concentration has at least the signal per unit of Smax of
+    the lower one, so with the same Smax it is never lower. The 12% margin lets each
+    concentration come from a sensor with a different Smax: a sensor with up to 12% less
+    Smax does not warn, even when both concentrations are saturated.
+
     Parameters
     ----------
     fit : KineticsFitter
@@ -382,7 +387,7 @@ def dissociation_dose_order(fit):
         With the keys:
 
         - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
-          the other one, by more than 5% of it, in the median over the compared time. 'pass' if
+          the other one, by more than 12% of it, in the median over the compared time. 'pass' if
           it is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if no
           positive concentration is at most half of the highest one, or if one of the two has no
           usable curve (at least two points, all of them finite, with increasing times).
@@ -390,7 +395,7 @@ def dissociation_dose_order(fit):
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
         - 'window_end_seconds': end of the compared time, in seconds.
         - 'median_response_difference': median over the compared time of the signal of the
-          highest concentration minus the signal of the other one, without the 5% margin.
+          highest concentration minus the signal of the other one, without the 12% margin.
 
         Values that were not calculated are None.
     """
@@ -437,7 +442,7 @@ def dissociation_dose_order(fit):
         np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
         for dose in (lower, higher)
     ]
-    comparison_limit = lower_response - 0.05 * np.abs(lower_response)
+    comparison_limit = lower_response - 0.12 * np.abs(lower_response)
     inverted = np.median(higher_response - comparison_limit) < 0
     result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))
@@ -549,11 +554,31 @@ def has_rising_dissociation(fit, association_checks):
 
 
 def dissociation_baseline_flags(fit):
-    """Flag late dissociation at least ten noise units below its baseline.
+    """Flag late dissociation that falls clearly below its baseline.
 
     Use the highest dose in multi-cycle data and the final injection per cycle
-    in single-cycle data. A drop below a recorded baseline fails. A drop below
-    a provisional reference warns.
+    in single-cycle data. The late dissociation is the median of the 75–95% time
+    window, and it needs at least three points. A drop counts when it is at least
+    ten times the dissociation noise and at least 10% of the association end of
+    the same curve, measured from that baseline (the median of its last five
+    association points). The 10% keeps a small drift in very clean data from
+    counting. A drop below a recorded baseline fails. A drop below a provisional
+    reference warns.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It needs a
+        ``dissociation_baselines`` attribute with one entry per curve: None, or
+        a (baseline, recorded) pair where recorded is True for a recorded
+        baseline and False for a provisional reference.
+
+    Returns
+    -------
+    list of str
+        One flag per curve: 'fail' for a drop below a recorded baseline, 'warn'
+        for a drop below a provisional reference, 'pass' for a checked curve
+        with a recorded baseline and no drop, and 'not_evaluated' otherwise.
     """
     flags = ['not_evaluated'] * len(fit.lig_conc_lst)
     references = getattr(fit, 'dissociation_baselines', None)
@@ -561,8 +586,8 @@ def dissociation_baseline_flags(fit):
         return flags
 
     highest = max(fit.lig_conc_lst, default=np.nan)
-    for i, (dose, reference, time, response) in enumerate(zip(
-        fit.lig_conc_lst, references, fit.time_disso_lst, fit.disso_lst
+    for i, (dose, reference, assoc, time, response) in enumerate(zip(
+        fit.lig_conc_lst, references, fit.assoc_lst, fit.time_disso_lst, fit.disso_lst
     )):
         if reference is None or (not fit.is_single_cycle and dose != highest):
             continue
@@ -580,7 +605,9 @@ def dissociation_baseline_flags(fit):
         if not np.isfinite(baseline):
             continue
         drop = baseline - np.median(late)
-        if drop > 0 and drop >= 10 * successive_noise(response):
+        assoc = np.asarray(assoc, dtype=float)
+        height = np.median(assoc[-5:]) - baseline if len(assoc) else np.nan
+        if drop > 0 and drop >= 10 * successive_noise(response) and drop >= 0.10 * height:
             flags[i] = 'fail' if recorded else 'warn'
         elif recorded:
             flags[i] = 'pass'

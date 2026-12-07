@@ -162,7 +162,9 @@ def test_below_baseline_checks_only_the_final_dissociation(tmp_path, dip_step, r
     if dip_step is not None:
         time = np.linspace(0, 1, len(signals[dip_step]))
         end = signals[dip_step - 1][-1]
-        signals[dip_step] = end + (baseline - 1 - end) * np.minimum(time / .6, 1)
+        # 5 below the baseline is about 12% of the final association end of about 40,
+        # above the 10% that a drop needs.
+        signals[dip_step] = end + (baseline - 5 - end) * np.minimum(time / .6, 1)
     else:
         assert signals[-1][-1] < signals[-2][0]
         assert signals[-1][-1] > baseline
