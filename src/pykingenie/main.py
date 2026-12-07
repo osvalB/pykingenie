@@ -13,7 +13,7 @@ from .utils.quality_checks import (
     association_equilibria, dissociation_decays, dissociation_dose_order, flagged_curves,
     inter_step_jumps, kinetics_fit_errors, plateau_saturation,
 )
-from .utils.quality_checks import has_rising_dissociation
+from .utils.quality_checks import dissociation_baseline_flags, has_rising_dissociation
 
 from .solution_exp import SolutionBasedExp
 
@@ -346,6 +346,7 @@ class KineticsAnalyzer:
         diss_all       =  []
         time_assoc_all =  []
         assoc_all      =  []
+        baseline_all   =  []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -383,11 +384,16 @@ class KineticsAnalyzer:
 
             sensor = df.loc[row, 'Sensor']
 
-            diss_all.append(self.experiments[exp].get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'y'))
-            assoc_all.append(self.experiments[exp].get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'y'))
+            experiment = self.experiments[exp]
+            diss_all.append(experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'y'))
+            assoc_all.append(experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'y'))
 
-            time_diss  = self.experiments[exp].get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'x')
-            time_assoc = self.experiments[exp].get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'x')
+            time_diss  = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'x')
+            time_assoc = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'x')
+
+            get_baseline = getattr(experiment, 'get_dissociation_baseline', None)
+            baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
+                                if get_baseline is not None else None)
 
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
@@ -406,6 +412,7 @@ class KineticsAnalyzer:
 
             lig_conc_vec = []
             smax_id_vec  = []
+            baseline_lst = []
 
             ids = df.index[(df['SampleID'] == unq) & (df['Select'])].tolist()
             
@@ -444,6 +451,7 @@ class KineticsAnalyzer:
                 time_diss_lst.extend(time_diss_sel)
                 lig_conc_vec.extend(lig_conc)
                 smax_id_vec.extend(smax_ids)
+                baseline_lst.extend(baseline_all[i] for i in ids)
 
             if len(assoc_lst) == 0:
                 continue
@@ -471,7 +479,8 @@ class KineticsAnalyzer:
                 smax_id=smax_id_vec,
                 name_lst=[f"{unq}_id_{smax}" for smax in unq_smax_id],
                 is_single_cycle=any([t[0] > 1 for t in time_assoc_lst]) or len(time_assoc_lst) == 1,
-                trim_time=trim_time
+                trim_time=trim_time,
+                dissociation_baselines=[baseline_lst[i] for i in sorted_indices],
             )
 
             fit.get_steady_state()
@@ -739,6 +748,9 @@ class KineticsAnalyzer:
         submit_steady_state_fitting and submit_kinetics_fitting use it to skip the
         fittings that do not allow the requested fit.
 
+        The fast-association exception requires a highest-dose trace that both
+        loses at least half of its signal and passes the fast-dissociation check.
+
         Use aligned and reference-subtracted data. Correcting the jump between association
         and dissociation hides a very fast decay: such data may be blocked after correcting
         the association, or sometimes allow kinetics after aligning the dissociation.
@@ -747,6 +759,12 @@ class KineticsAnalyzer:
         dissociation (single-cycle) also blocks kinetics. The median response over 75–95%
         of the dissociation must exceed the median over 5–20% by at least five times the
         dissociation noise and 10% of the association end response.
+
+        Kinetics is blocked if the median response over 75–95% of dissociation
+        falls at least ten times the dissociation noise below the recorded
+        baseline. Compare the highest dose in multi-cycle data or the final
+        dissociation with the pre-first-injection baseline in single-cycle data.
+        With a provisional first-sample reference, a below-baseline result warns.
 
         Returns
         -------
@@ -808,6 +826,8 @@ class KineticsAnalyzer:
               half of its signal, fewer than 5 dissociation points pass before half of the
               loss, and no slow phase is left, 'pass' if not, or
               'not_evaluated' if too little signal is lost or there are too few points).
+              Below-baseline flag ('fail' below a recorded baseline, 'warn' below a
+              provisional reference, 'pass' within tolerance, or 'not_evaluated').
         """
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()
@@ -817,6 +837,7 @@ class KineticsAnalyzer:
             fit = self.fittings[name]
             df = association_equilibria(fit, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE, max_slope=0.5)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
+            df['Below-baseline flag'] = dissociation_baseline_flags(fit)
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
             excluded = df['Equilibrium flag'] == 'warn'
             levelled = df.loc[df['Equilibrium flag'] == 'pass', 'Concentration [µM]'].nunique()
@@ -837,6 +858,7 @@ class KineticsAnalyzer:
                                                'so the Kd can only be an upper limit')
                 timed = df['Points to half'].dropna()
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
+                ends = ends.loc[ends['Flag'] == 'pass']
                 loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
@@ -847,6 +869,9 @@ class KineticsAnalyzer:
 
             if 'kinetics' not in reasons and has_rising_dissociation(fit, df):
                 reasons['kinetics'] = 'the signal rises during dissociation'
+
+            if (df['Below-baseline flag'] == 'fail').any():
+                reasons.setdefault('kinetics', 'the signal falls below the recorded baseline during dissociation')
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
