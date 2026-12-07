@@ -321,9 +321,19 @@ def test_final_fit_failure_raises_and_loo_skips_failed_fits(monkeypatch):
     assert len(fitter.Kd1_loo) == 0
 
 
-def test_submit_kinetics_fitting_bivalent_analyte_routing():
-    # Runs the default grid
+def test_bivalent_highest_dose_rise_can_be_missed_at_coarse_cadence():
     fitter = _fitter()
+    ka = KineticsAnalyzer()
+    ka.add_fitting(fitter, 'bivalent')
+
+    result = ka.classify_fittings()['bivalent']
+    assert 'kinetics_blocked' in result['flags']
+    assert result['reasons']['kinetics'] == 'the highest concentration has an association rise below 25 times the noise'
+
+
+def test_submit_kinetics_fitting_bivalent_analyte_routing():
+    # Sample the initial rise at the highest dose to exercise the default fit grid.
+    fitter = _fitter(time_assoc=np.arange(0, 180.1, 1.0))
     ka = KineticsAnalyzer()
     ka.add_fitting(fitter, 'bivalent')
     # The simulated dissociation curves cross within the dose-order tolerance.
