@@ -8,7 +8,7 @@ import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils import plotting_xy
-from pykingenie.utils.quality_checks import has_rising_dissociation
+from pykingenie.utils.quality_checks import has_rising_dissociation, successive_noise
 from pykingenie.utils.plotting import plot_steady_state
 
 
@@ -43,6 +43,7 @@ def analyzer(**fittings):
 SLOW = {"k_off": 1e-4, "concentrations": [0.01, 0.03, 0.1, 0.3, 1]}
 MEDIUM = {"k_off": 0.05, "concentrations": [0.05, 0.15, 0.5, 1.5, 5]}
 FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
+WEAK_ASSOCIATION_REASON = "no concentration has an association rise of at least 25 times the noise"
 
 
 @pytest.mark.parametrize("settings, flags", [
@@ -98,14 +99,42 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
 # Added with AI assistance.
 @pytest.mark.parametrize("smax, flags, reason", [
     (8.0, ["steady_state_blocked", "kinetics_blocked"], "the highest concentration has too little association signal"),
-    (9.0, ["steady_state_possible", "kinetics_possible"], None),
+    (9.0, ["steady_state_possible", "kinetics_blocked"], WEAK_ASSOCIATION_REASON),
+    (12.0, ["steady_state_possible", "kinetics_possible"], None),
 ])
 def test_association_signal_threshold(smax, flags, reason):
-    # The highest concentration is about 28 or 31 times the noise, respectively.
+    # The end signal at smax 9 clears the 30x gate, while its rise misses the 25x gate.
     fit = simulate(k_off=0.01, k_on=0.02, concentrations=MEDIUM["concentrations"], smax=smax)
     result = analyzer(x=fit).classify_fittings()["x"]
     assert result["flags"] == flags
     assert result["reasons"].get("kinetics") == reason
+
+
+@pytest.mark.parametrize("lower_dose_rise, expected", [
+    (0.15, "kinetics_blocked"),
+    (0.35, "kinetics_possible"),
+])
+def test_weak_association_uses_one_second_noise_at_each_dose(lower_dose_rise, expected):
+    # Slowly varying noise gives small differences between adjacent samples even when
+    # the points about one second apart differ enough to make the rise hard to resolve.
+    n = np.arange(600)
+    time = 0.2 * n + 0.025 * np.sin(n)
+    noise = 0.012 * np.sin(2 * np.pi * time / 4)
+    assoc = [baseline + height * (-np.expm1(-time / 15)) + noise
+             for baseline, height in [(0.3, lower_dose_rise), (0.6, 0.20)]]
+    elapsed = np.arange(0, 180, 0.2)
+    disso = [np.median(trace[-5:]) * np.exp(-elapsed / 40) for trace in assoc]
+    fit = KineticsFitter([time, time], assoc, [0.1, 1.0],
+                         [time[-1] + elapsed + 0.2] * 2, disso, name_lst=["x"])
+
+    late = (time >= 0.75 * time[-1]) & (time <= 0.95 * time[-1])
+    top_rise = np.median(assoc[-1][late]) - np.median(assoc[-1][:5])
+    assert top_rise > 25 * successive_noise(assoc[-1])
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["flags"] == ["steady_state_possible", expected]
+    assert result["reasons"].get("kinetics") == (
+        WEAK_ASSOCIATION_REASON if expected == "kinetics_blocked" else None
+    )
 
 
 # Added with AI assistance.
@@ -345,7 +374,8 @@ def test_single_cycle_points_to_half_from_the_injection_start(seed):
     assert np.median(fit.assoc_lst[-1][:5]) > 0.4 * curves["Association end"].iloc[-1]
     points = curves["Points to half"].iloc[-1]
     assert np.isnan(points) or points > 20
-    assert result["flags"][1] == "kinetics_possible"
+    assert result["reasons"]["kinetics"] == WEAK_ASSOCIATION_REASON
+    assert result["flags"][1] == "kinetics_blocked"
 
 
 def test_single_cycle_fast_association_is_still_blocked():

@@ -28,6 +28,61 @@ def successive_noise(signal):
     return float(median_abs_deviation(np.diff(signal), scale='normal') / np.sqrt(2))
 
 
+def _one_second_noise(time, signal):
+    """Estimate noise from pairs of observed samples roughly one second apart."""
+    target = time + 1.0
+    right = np.searchsorted(time, target)
+    starts = np.flatnonzero(right < len(time))
+    right = right[starts]
+    left = right - 1
+    prefer_left = ((left > starts)
+                   & (np.abs(time[left] - target[starts]) < np.abs(time[right] - target[starts])))
+    ends = np.where(prefer_left, left, right)
+    matched = np.abs(time[ends] - target[starts]) <= 0.25
+    if np.count_nonzero(matched) < 10:
+        return None
+    differences = signal[ends[matched]] - signal[starts[matched]]
+    return float(median_abs_deviation(differences, scale='normal') / np.sqrt(2))
+
+
+def has_weak_association(fit, min_signal_to_noise):
+    """Check whether every positive-dose association lacks a measurable rise.
+
+    The rise is the median over 75–95% of the association time minus the median of
+    the first five samples of that injection. Use the larger of successive-point
+    noise and noise from samples about one second apart in the 5–95% time window.
+    Match observed samples within 0.25 seconds of the target lag. With fewer
+    than ten pairs, use successive-point noise alone. An unusable positive-dose
+    trace leaves the dataset unevaluated by this check.
+    """
+    evaluated = False
+    for dose, time, response in zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst):
+        if not np.isfinite(dose) or dose <= 0:
+            continue
+        time = np.asarray(time, dtype=float)
+        response = np.asarray(response, dtype=float)
+        if time.ndim != 1 or response.shape != time.shape or len(time) < 10:
+            return False
+        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+            return False
+
+        fraction = (time - time[0]) / (time[-1] - time[0])
+        late = (fraction >= 0.75) & (fraction <= 0.95)
+        if np.count_nonzero(late) < 3:
+            return False
+        rise = np.median(response[late]) - np.median(response[:5])
+        interior = (fraction >= 0.05) & (fraction <= 0.95)
+        lagged_noise = _one_second_noise(time[interior], response[interior])
+        noise = successive_noise(response)
+        if lagged_noise is not None:
+            noise = max(noise, lagged_noise)
+        if rise > 0 and rise >= min_signal_to_noise * noise:
+            return False
+        evaluated = True
+
+    return evaluated
+
+
 def _noise_residuals(time, signal, boundary, window):
     """
     Get the noise of one step near the transition between association and dissociation.

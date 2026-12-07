@@ -10,16 +10,17 @@ from .fitter_solution import KineticsFitterSolution
 
 from .utils.processing import get_plotting_df
 from .utils.quality_checks import (
-    association_equilibria, dissociation_decays, dissociation_dose_order, flagged_curves,
+    association_equilibria, dissociation_baseline_flags, dissociation_decays,
+    dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
     inter_step_jumps, kinetics_fit_errors, plateau_saturation,
 )
-from .utils.quality_checks import dissociation_baseline_flags, has_rising_dissociation
 
 from .solution_exp import SolutionBasedExp
 
 
 # Added with AI assistance.
 _PREFIT_MIN_SIGNAL_TO_NOISE = 30
+_PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE = 25
 
 
 class KineticsAnalyzer:
@@ -766,6 +767,11 @@ class KineticsAnalyzer:
         dissociation with the pre-first-injection baseline in single-cycle data.
         With a provisional first-sample reference, a below-baseline result warns.
 
+        Kinetics is also blocked when every positive-dose association rises by less than
+        25 times its noise. Rise is relative to the first five samples of the injection.
+        The noise estimate includes differences over one second to capture fluctuations
+        that successive points can miss.
+
         Returns
         -------
         dict of str to dict
@@ -875,6 +881,12 @@ class KineticsAnalyzer:
 
             if (df['Below-baseline flag'] == 'fail').any():
                 reasons.setdefault('kinetics', 'the signal falls below the recorded baseline during dissociation')
+
+            if 'kinetics' not in reasons and has_weak_association(fit, _PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE):
+                reasons['kinetics'] = (
+                    f'no concentration has an association rise of at least '
+                    f'{_PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE} times the noise'
+                )
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
