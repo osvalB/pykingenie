@@ -760,7 +760,7 @@ class KineticsAnalyzer:
               - 'kinetics_blocked': the data do not allow a kinetic fit. The
                 highest concentration may decay too fast to determine k_off (see the 'Decay
                 flag' column), or all the curves with enough signal reach half of their
-                association end in fewer than 3 points (see the 'Points to half' column) and
+                association end in fewer than 5 points (see the 'Points to half' column) and
                 the highest concentration does not lose half of its signal during the
                 dissociation. Multi-cycle data are also blocked if the highest concentration has
                 a lower signal early in the dissociation than one at least twofold lower.
@@ -813,7 +813,7 @@ class KineticsAnalyzer:
                 loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
-                elif (df.loc[evaluated, 'Points to half'] < 3).all() and not loses_half:
+                elif (df.loc[evaluated, 'Points to half'] < 5).all() and not loses_half:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'

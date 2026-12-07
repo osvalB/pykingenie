@@ -68,6 +68,20 @@ def test_flags(settings, flags):
     assert [kind + "_blocked" for kind in result["reasons"]] == [flag for flag in flags if "blocked" in flag]
 
 
+@pytest.mark.parametrize("lowest_dose, k_off, points, flag", [
+    (2.0, 0.001, 4, "kinetics_blocked"),
+    (1.5, 0.001, 5, "kinetics_possible"),
+    (2.0, 0.004, 4, "kinetics_possible"),  # The highest dose loses at least half its signal.
+])
+def test_fast_association_cutoff(lowest_dose, k_off, points, flag):
+    fit = simulate(k_off, [lowest_dose, 6.0, 20.0])
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["curves"]["Points to half"].max() == points
+    assert result["flags"][1] == flag
+    if flag == "kinetics_blocked":
+        assert result["reasons"]["kinetics"] == "the association is too fast"
+
+
 # A fast site that loses most of the signal, plus a slow one or a constant offset
 @pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
 def test_slow_phase_left_after_a_fast_one(k_off, flag):
