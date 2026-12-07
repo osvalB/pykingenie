@@ -1,11 +1,14 @@
 """Classification of the surface data before fitting, and the fits it allows."""
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils import plotting_xy
+from pykingenie.utils.quality_checks import has_rising_dissociation
 from pykingenie.utils.plotting import plot_steady_state
 
 
@@ -156,6 +159,25 @@ def test_rising_dissociation_multi_cycle(dose_index, ramp, noise, blocked):
     assert result["flags"][1] == ("kinetics_blocked" if blocked else "kinetics_possible")
     if blocked:
         assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
+
+
+RAMP_TIME = np.arange(100.0)
+
+
+@pytest.mark.parametrize("time_assoc, time_disso, disso, rises", [
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 100)], True),
+    ([[]], [RAMP_TIME], [np.linspace(0, 10, 100)], False),  # No association start time.
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 99)], False),  # Time and signal differ in length.
+    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], False),  # Missing value.
+    ([[0.0]], [np.arange(6.0)], [np.linspace(0, 10, 6)], False),  # Too few samples per window.
+])
+def test_rising_dissociation_skips_unusable_curves(time_assoc, time_disso, disso, rises):
+    """A rising single-cycle curve is flagged, unless its data cannot be evaluated."""
+
+    fit = SimpleNamespace(is_single_cycle=True, time_assoc_lst=time_assoc,
+                          time_disso_lst=time_disso, disso_lst=disso)
+    checks = pd.DataFrame({"Equilibrium flag": ["reached"], "Association end": [10.0]})
+    assert has_rising_dissociation(fit, checks) is rises
 
 
 # The lowest concentrations of a slower binder are still rising.
