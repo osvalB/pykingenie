@@ -198,7 +198,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
-                 smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0):
+                 smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
+                 dissociation_baselines=None):
         """
         Initialize the KineticsFitter class.
         
@@ -226,6 +227,11 @@ class KineticsFitter(KineticsFitterGeneral):
             confidence intervals. The models still start at the first point of
             each step, so the fitted parameters are not shifted. Default is 0
             (every point is fitted).
+        dissociation_baselines : list, optional
+            A (reference response, recorded) pair for each dissociation with a
+            baseline reference. Use None for intermediate single-cycle phases or
+            unavailable references. Recorded baselines can block kinetics and
+            provisional references can warn.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -243,6 +249,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.time_disso_lst   = time_diss_lst
         self.is_single_cycle  = is_single_cycle
         self.trim_time        = trim_time
+        self.dissociation_baselines = dissociation_baselines
 
         self.lig_conc_lst_per_id = None  # Ligand concentrations per Smax ID
         self.smax_guesses_unq    = None  # Smax guesses per association signal

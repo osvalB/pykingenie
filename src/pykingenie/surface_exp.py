@@ -884,6 +884,43 @@ class SurfaceBasedExperiment:
 
         return None
 
+    def _association_step_index(self, location_loading, location_sample, replicate):
+        selected = self.df_steps['Type'] == 'ASSOC'
+        if location_sample:
+            selected &= self.df_steps['Column_location'] == str(location_sample)
+        if location_loading:
+            selected &= self.df_steps['Loading_location'] == str(location_loading)
+        return self.df_steps.index[selected][replicate - 1]
+
+    def get_dissociation_baseline(self, sensor_name, location_loading, location_sample, replicate):
+        """Return (reference response, recorded) for the final dissociation of a cycle.
+
+        A cycle comprises consecutive association and dissociation pairs. Use the
+        recorded baseline immediately before its first injection. The first
+        association sample is a provisional reference for warning-level checks.
+        Return None for an intermediate dissociation or unavailable reference.
+        """
+        types = self.df_steps['Type'].to_numpy()
+        first = self._association_step_index(location_loading, location_sample, replicate)
+        following = list(types[first + 1:first + 3])
+        if not following or following[0] != 'DISASSOC' or following[1:] == ['ASSOC']:
+            return None
+
+        while first >= 2 and list(types[first - 2:first]) == ['ASSOC', 'DISASSOC']:
+            first -= 2
+
+        signals = self.ys[self.sensor_names.index(sensor_name)]
+        if first > 0 and types[first - 1] == 'BASELINE':
+            baseline = np.asarray(signals[first - 1], dtype=float)
+            baseline = baseline[np.isfinite(baseline)]
+            if len(baseline) >= 3:
+                return float(np.median(baseline)), True
+
+        association = signals[first]
+        if len(association) and np.isfinite(association[0]):
+            return float(association[0]), False
+        return None
+
     def get_step_xy(self, sensor_name, location_loading, 
                  location_sample, step_type='ASSOC',
                  replicate=1, type='y'):
@@ -946,17 +983,8 @@ class SurfaceBasedExperiment:
 
         sensor = self.sensor_names.index(sensor_name)
 
-        cond   = self.df_steps['Type']             == 'ASSOC'
-
-        if location_sample != 0:
-
-            cond = np.logical_and(cond,self.df_steps['Column_location'] == str(location_sample))
-
-        if location_loading != 0:
-
-            cond = np.logical_and(cond,self.df_steps['Loading_location'] == str(location_loading))
-
-        step_index = self.df_steps[cond].index.to_numpy()[replicate-1] + 1*(step_type == 'DISASSOC')
+        step_index = self._association_step_index(location_loading, location_sample, replicate)
+        step_index += step_type == 'DISASSOC'
 
         if type == 'x':
 

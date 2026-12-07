@@ -548,6 +548,46 @@ def has_rising_dissociation(fit, association_checks):
     return False
 
 
+def dissociation_baseline_flags(fit):
+    """Flag late dissociation at least ten noise units below its baseline.
+
+    Use the highest dose in multi-cycle data and the final injection per cycle
+    in single-cycle data. A drop below a recorded baseline fails. A drop below
+    a provisional reference warns.
+    """
+    flags = ['not_evaluated'] * len(fit.lig_conc_lst)
+    references = getattr(fit, 'dissociation_baselines', None)
+    if references is None or fit.time_disso_lst is None or fit.disso_lst is None:
+        return flags
+
+    highest = max(fit.lig_conc_lst, default=np.nan)
+    for i, (dose, reference, time, response) in enumerate(zip(
+        fit.lig_conc_lst, references, fit.time_disso_lst, fit.disso_lst
+    )):
+        if reference is None or (not fit.is_single_cycle and dose != highest):
+            continue
+        time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
+        if time.ndim != 1 or time.shape != response.shape or len(time) < 4:
+            continue
+        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+            continue
+
+        fraction = (time - time[0]) / (time[-1] - time[0])
+        late = response[(fraction >= 0.75) & (fraction <= 0.95)]
+        if len(late) < 3:
+            continue
+        baseline, recorded = reference
+        if not np.isfinite(baseline):
+            continue
+        drop = baseline - np.median(late)
+        if drop > 0 and drop >= 10 * successive_noise(response):
+            flags[i] = 'fail' if recorded else 'warn'
+        elif recorded:
+            flags[i] = 'pass'
+
+    return flags
+
+
 def association_equilibria(fit, min_signal_to_noise, max_slope):
     """
     Check whether each association curve has levelled off, and how fast it rises.
