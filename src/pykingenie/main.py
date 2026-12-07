@@ -13,6 +13,7 @@ from .utils.quality_checks import (
     association_equilibria, dissociation_decays, dissociation_dose_order, flagged_curves,
     inter_step_jumps, kinetics_fit_errors, plateau_saturation,
 )
+from .utils.quality_checks import has_rising_dissociation
 
 from .solution_exp import SolutionBasedExp
 
@@ -742,6 +743,11 @@ class KineticsAnalyzer:
         and dissociation hides a very fast decay: such data may be blocked after correcting
         the association, or sometimes allow kinetics after aligning the dissociation.
 
+        A sustained rise in the highest-dose dissociation (multi-cycle) or final-injection
+        dissociation (single-cycle) also blocks kinetics. The median response over 75–95%
+        of the dissociation must exceed the median over 5–20% by at least five times the
+        dissociation noise and 10% of the association end response.
+
         Returns
         -------
         dict of str to dict
@@ -832,6 +838,9 @@ class KineticsAnalyzer:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
+
+            if 'kinetics' not in reasons and has_rising_dissociation(fit, df):
+                reasons['kinetics'] = 'the signal rises during dissociation'
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]

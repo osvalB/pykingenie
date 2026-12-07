@@ -503,6 +503,51 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                                        'Noise', 'Points above half', 'Flag'])
 
 
+def has_rising_dissociation(fit, association_checks):
+    """Detect a sustained rise during dissociation before any fitting.
+
+    Use the highest concentration in multi-cycle data and the final injection
+    in single-cycle data. If several curves share that dose or start time, any
+    one can trigger the check. A curve needs an evaluable association and at
+    least three samples in each comparison window. A rise from the 5–20% time
+    window to the 75–95% window must be at least five times dissociation noise
+    and at least 10% of the end-of-association response.
+    """
+    if fit.time_disso_lst is None or fit.disso_lst is None:
+        return False
+
+    if fit.is_single_cycle:
+        starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
+        if not np.isfinite(starts).any():
+            return False
+        selected = starts == np.max(starts[np.isfinite(starts)])
+    else:
+        doses = association_checks['Concentration [µM]']
+        selected = doses == doses.max()
+
+    evaluable = selected & (association_checks['Equilibrium flag'] != 'not_evaluated')
+    for i in np.flatnonzero(evaluable):
+        time = np.asarray(fit.time_disso_lst[i], dtype=float)
+        signal = np.asarray(fit.disso_lst[i], dtype=float)
+        if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
+            continue
+        if not (np.isfinite(time).all() and np.isfinite(signal).all() and (np.diff(time) > 0).all()):
+            continue
+
+        fraction = (time - time[0]) / (time[-1] - time[0])
+        early = signal[(fraction >= 0.05) & (fraction <= 0.20)]
+        late = signal[(fraction >= 0.75) & (fraction <= 0.95)]
+        if len(early) < 3 or len(late) < 3:
+            continue
+
+        rise = np.median(late) - np.median(early)
+        end = association_checks['Association end'].iloc[i]
+        if rise >= 5 * successive_noise(signal) and rise >= 0.10 * end:
+            return True
+
+    return False
+
+
 def association_equilibria(fit, min_signal_to_noise, max_slope):
     """
     Check whether each association curve has levelled off, and how fast it rises.

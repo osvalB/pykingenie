@@ -1,11 +1,14 @@
 """Classification of the surface data before fitting, and the fits it allows."""
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils import plotting_xy
+from pykingenie.utils.quality_checks import has_rising_dissociation
 from pykingenie.utils.plotting import plot_steady_state
 
 
@@ -175,6 +178,46 @@ def test_force_fits_everything():
         kinetics.submit_steady_state_fitting(force=True)
         assert kinetics.submit_kinetics_fitting(force=True) == ([fit], [])
     assert not [w for w in record if "skipped" in str(w.message)]
+
+
+@pytest.mark.parametrize("dose_index, ramp, noise, blocked", [
+    (2, 0.30, 0.0, True),
+    (0, 0.30, 0.0, False),  # Rise at a lower dose.
+    (2, 0.00, 0.0, False),
+    (2, 0.12, 0.0, False),  # Median rise below 10% of the association end.
+    (2, 0.30, 0.10, False),  # Median rise below five times the noise.
+])
+def test_rising_dissociation_multi_cycle(dose_index, ramp, noise, blocked):
+    fit = simulate(0.01, [0.5, 1.5, 5.0])
+    end = np.median(fit.assoc_lst[dose_index][-5:])
+    n = len(fit.disso_lst[dose_index])
+    trend = ramp * np.linspace(0, 1, n)
+    wiggle = np.random.default_rng(45).normal(0, noise, n)
+    fit.disso_lst[dose_index] = end * (1 + trend + wiggle)
+
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["flags"][1] == ("kinetics_blocked" if blocked else "kinetics_possible")
+    if blocked:
+        assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
+
+
+RAMP_TIME = np.arange(100.0)
+
+
+@pytest.mark.parametrize("time_assoc, time_disso, disso, rises", [
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 100)], True),
+    ([[]], [RAMP_TIME], [np.linspace(0, 10, 100)], False),  # No association start time.
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 99)], False),  # Time and signal differ in length.
+    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], False),  # Missing value.
+    ([[0.0]], [np.arange(6.0)], [np.linspace(0, 10, 6)], False),  # Too few samples per window.
+])
+def test_rising_dissociation_skips_unusable_curves(time_assoc, time_disso, disso, rises):
+    """A rising single-cycle curve is flagged, unless its data cannot be evaluated."""
+
+    fit = SimpleNamespace(is_single_cycle=True, time_assoc_lst=time_assoc,
+                          time_disso_lst=time_disso, disso_lst=disso)
+    checks = pd.DataFrame({"Equilibrium flag": ["reached"], "Association end": [10.0]})
+    assert has_rising_dissociation(fit, checks) is rises
 
 
 # The lowest concentrations of a slower binder are still rising.

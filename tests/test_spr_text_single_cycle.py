@@ -120,6 +120,30 @@ def test_per_curve_injection_times_and_concentrations(tmp_path):
     assert conc == CONCENTRATIONS + CONCENTRATIONS[::-1]
 
 
+@pytest.mark.parametrize("step, ramp, blocked", [
+    (-1, 0.35, True),
+    (-1, 0.00, False),
+    (-3, 0.35, False),
+])
+def test_rising_dissociation_checks_the_final_injection(tmp_path, step, ramp, blocked):
+    # The second-to-last injection has the highest concentration.
+    concentrations = [*CONCENTRATIONS[:-2], CONCENTRATIONS[-1], CONCENTRATIONS[-2]]
+    experiment = read(write_export(tmp_path / "sck.txt"), concentrations=concentrations)
+    signals = experiment.ys[0]
+    end = np.median(signals[step - 1][-5:])
+    signals[step] = end * (1 + ramp * np.linspace(0, 1, len(signals[step])))
+
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df.copy())
+
+    result = analyzer.classify_fittings()["low"]
+    assert result["flags"][1] == ("kinetics_blocked" if blocked else "kinetics_possible")
+    if blocked:
+        assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
+
+
 @pytest.mark.parametrize(
     "kwargs,message",
     [
