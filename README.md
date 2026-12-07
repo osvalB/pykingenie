@@ -58,6 +58,8 @@ plot_association_dissociation(analysis).show()
 
 Before fitting, `analysis.classify_fittings()` flags each dataset as `steady_state_possible` or `steady_state_blocked`, and as `kinetics_possible` or `kinetics_blocked`. Kinetics is blocked if the binding is too fast to fit. Fits that the data do not allow are skipped with a warning, and curves that did not reach equilibrium are left out of the steady-state fit. Pass `force=True` to the `submit_..._fitting()` method to run them anyway.
 
+After the kinetic fit, `analysis.classify_kinetics_fits()` flags each dataset as `pass`, `warn` or `fail`, with the reasons. It looks at the parameters at a fitting bound, the fit error, and how much of the signal dissociates.
+
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
 ## Fit a solution experiment
