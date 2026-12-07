@@ -54,10 +54,11 @@ FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
     # Aligning the dissociation hides a fast decay, but the associations are still fast
     ({**FAST, "aligned": True}, ["steady_state_possible", "kinetics_blocked"]),
     ({**FAST, "aligned": True, "single_cycle": True}, ["steady_state_blocked", "kinetics_blocked"]),
-    # All the curves are saturated within a few points, so k_on cannot be determined
-    ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_blocked"]),
+    # All the curves are saturated within a few points, so k_on cannot be determined, and the
+    # Kd (0.01 µM) is far below the concentrations, so the steady-state Kd is only an upper limit
+    ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_blocked", "kinetics_blocked"]),
     # One slow association is enough, and so is a dissociation that can be fitted
-    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
+    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_blocked", "kinetics_possible"]),
     ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
     # A jump is most of the signal lost by a slow dissociation
     ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
@@ -176,14 +177,15 @@ def test_each_smax_group_needs_a_curve_that_levels_off():
         return KineticsFitter(fit.time_assoc_lst, fit.assoc_lst, fit.lig_conc_lst, fit.time_disso_lst,
                               fit.disso_lst, smax_id=smax_id, name_lst=["x", "y"])
 
-    good, bad = grouped([0, 1, 0, 1, 1]), grouped([0, 0, 1, 1, 1])
+    # In good, the group with the two highest concentrations is not all saturated
+    good, bad = grouped([0, 1, 0, 1, 0]), grouped([0, 0, 1, 1, 1])
     kinetics = analyzer(good=good, bad=bad)
     flags = {name: r["flags"][0] for name, r in kinetics.classify_fittings().items()}
     assert flags == {"good": "steady_state_possible", "bad": "steady_state_blocked"}
 
     with pytest.warns(UserWarning):
         kinetics.submit_steady_state_fitting()
-    assert [np.isnan(signal).tolist() for signal in good.signal_ss_fit] == [[True, False], [True, False, False]]
+    assert [np.isnan(signal).tolist() for signal in good.signal_ss_fit] == [[True, False, False], [True, False]]
     assert bad.fit_params_ss is None
 
 
@@ -209,3 +211,57 @@ def test_saved_fit_keeps_its_score_after_refitting_other_curves():
     assert saved["Reduced χ²"].iloc[0] == pytest.approx(score)
     with pytest.raises(ValueError, match="different observations"):
         fit.compare_saved_fits()
+
+
+# Kd = 0.5 µM
+@pytest.mark.parametrize("concentrations, flag", [
+    (MEDIUM["concentrations"], "pass"),
+    ([10, 20, 40, 80, 160], "saturated"),
+    ([0.001, 0.002, 0.004, 0.008, 0.016], "pass"),   # far below saturation
+])
+def test_saturation(concentrations, flag):
+    result = analyzer(x=simulate(**{**MEDIUM, "concentrations": concentrations, "smax": 1e4})).classify_fittings()["x"]
+    assert list(result["saturation"]["Flag"]) == [flag]
+    assert result["flags"][0] == ("steady_state_blocked" if flag == "saturated" else "steady_state_possible")
+    low, high = concentrations[0], concentrations[-1]
+    expected = low / (low + 0.5) * (high + 0.5) / high
+    assert result["saturation"]["Saturation ratio"][0] == pytest.approx(expected, rel=0.05)
+
+
+# A saturated site (Kd 0.01 µM) with 90% of the signal, and one whose Kd (10 µM) is within the concentrations
+def test_saturation_lets_two_sites_pass():
+    concentrations = [1, 3, 10, 30, 100]
+    fit, weak = simulate(1e-3, concentrations, smax=90.0), simulate(1.0, concentrations, smax=10.0)
+    fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, weak.assoc_lst)]
+    fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, weak.disso_lst)]
+    fit.get_steady_state()
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert list(result["saturation"]["Flag"]) == ["pass"]
+    assert result["flags"][0] == "steady_state_possible"
+
+
+def test_saturated_data_are_not_fitted():
+    kinetics = analyzer(x=simulate(**{**MEDIUM, "concentrations": [10, 20, 40, 80, 160]}))
+    with pytest.warns(UserWarning, match="x: steady-state fit skipped, all the curves are close to saturation"):
+        kinetics.submit_steady_state_fitting()
+    assert kinetics.fittings["x"].fit_params_ss is None
+
+
+# Every Smax group must be saturated, and groups without two levelled concentrations are skipped
+def test_saturation_per_smax_group():
+    fits = [simulate(**{**MEDIUM, "concentrations": c}) for c in ([10, 20, 40, 80, 160], MEDIUM["concentrations"])]
+    def combined(second):
+        fit = KineticsFitter(fits[0].time_assoc_lst + second.time_assoc_lst, fits[0].assoc_lst + second.assoc_lst,
+                             fits[0].lig_conc_lst + second.lig_conc_lst, fits[0].time_disso_lst + second.time_disso_lst,
+                             fits[0].disso_lst + second.disso_lst, smax_id=[0] * 5 + [1] * 5, name_lst=["x"])
+        fit.get_steady_state()
+        return analyzer(x=fit).classify_fittings()["x"]
+
+    result = combined(fits[1])
+    assert list(result["saturation"]["Flag"]) == ["saturated", "pass"]
+    assert result["flags"][0] == "steady_state_possible"
+
+    fits[1].assoc_lst = [0 * curve for curve in fits[1].assoc_lst]
+    result = combined(fits[1])
+    assert list(result["saturation"]["Flag"]) == ["saturated", "not_evaluated"]
+    assert "upper limit" in result["reasons"]["steady_state"]

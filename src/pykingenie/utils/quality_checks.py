@@ -474,3 +474,62 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
                                        'Normalised slope', 'Slope error', 'Points to half',
                                        'Equilibrium flag'])
+
+
+
+def plateau_saturation(curves, smax_id, limit):
+    """
+    Check whether all the curves are close to saturation, without estimating the Kd.
+
+    The saturation ratio is the plateau of the lowest concentration divided by the plateau
+    of the highest one, within each Smax group. Close to 1 means that all the curves are
+    saturated: the Kd is then below the concentrations, and a steady-state fit can only give
+    an upper limit. A curve with more than one binding site still passes if one of its sites
+    saturates within the concentrations.
+
+    The curves used are those of the steady-state fit: all but the ones that did not reach
+    equilibrium. The plateau of a curve is its association end. With replicates of a
+    concentration, their median plateau is used.
+
+    Parameters
+    ----------
+    curves : pandas.DataFrame
+        One row per curve, in the order of the fitting, with the columns Concentration [µM],
+        Association end (median of the last 5 association points) and Equilibrium flag, as
+        returned by association_equilibria. Curves whose Equilibrium flag is 'warn', or whose
+        concentration is not positive, are not used.
+    smax_id : array-like
+        Smax group of each curve, in the same order.
+    limit : float
+        Saturation ratio from which a group is flagged as 'saturated'.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per Smax group, with the columns:
+
+        - Smax group: the Smax ID of the group.
+        - Lowest concentration [µM] and Highest concentration [µM]: the concentrations that
+          were compared. NaN if not evaluated.
+        - Saturation ratio: plateau of the lowest concentration divided by the plateau of the
+          highest one. NaN if not evaluated.
+        - Flag: 'saturated' if the saturation ratio is at least limit, 'pass' if it is not,
+          and 'not_evaluated' if fewer than two concentrations are used or the plateau of the
+          highest one is not positive.
+    """
+    smax_id = np.asarray(smax_id)
+    used = ((curves['Equilibrium flag'] != 'warn') & (curves['Concentration [µM]'] > 0)).to_numpy()
+
+    rows = []
+    for group in pd.unique(smax_id):
+        plateaus = curves[used & (smax_id == group)].groupby('Concentration [µM]')['Association end'].median()
+        low = high = ratio = np.nan
+        flag = 'not_evaluated'
+        if len(plateaus) >= 2 and plateaus.iloc[-1] > 0:
+            low, high = plateaus.index[0], plateaus.index[-1]
+            ratio = plateaus.iloc[0] / plateaus.iloc[-1]
+            flag = 'saturated' if ratio >= limit else 'pass'
+        rows.append((group, low, high, ratio, flag))
+
+    return pd.DataFrame(rows, columns=['Smax group', 'Lowest concentration [µM]', 'Highest concentration [µM]',
+                                       'Saturation ratio', 'Flag'])
