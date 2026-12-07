@@ -213,6 +213,63 @@ def test_steady_state_plots_with_curves_left_out():
 
 
 # A saved fit is scored with its own curves, whatever a later fit leaves out
+def single_cycle(k_on, k_off, concentrations, smax=1.0, noise=0.02, seed=0):
+    """One-to-one single-cycle kinetics at 1 point/s: 120 s injections, 120 s gaps, a 600 s
+    final dissociation, and each injection starting on the signal left by the earlier ones."""
+    rng = np.random.default_rng(seed)
+    curves = {"time_assoc": [], "assoc": [], "time_disso": [], "disso": []}
+    level, start = 0.0, 0.0
+    for i, conc in enumerate(concentrations):
+        rate, plateau = k_on * conc + k_off, smax * k_on * conc / (k_on * conc + k_off)
+        time_assoc = np.arange(start, start + 120.0)
+        assoc = plateau + (level - plateau) * np.exp(-rate * (time_assoc - start))
+        level = plateau + (level - plateau) * np.exp(-rate * 120)
+        gap = 600.0 if i == len(concentrations) - 1 else 120.0
+        time_disso = np.arange(start + 120, start + 120 + gap)
+        disso = level * np.exp(-k_off * (time_disso - start - 120))
+        level *= np.exp(-k_off * gap)
+        for key, time, signal in (("assoc", time_assoc, assoc), ("disso", time_disso, disso)):
+            curves["time_" + key].append(time)
+            curves[key].append(signal + rng.normal(0, noise, len(time)))
+        start += 120 + gap
+    fit = KineticsFitter(curves["time_assoc"], curves["assoc"], list(concentrations), curves["time_disso"],
+                         curves["disso"], name_lst=["x"], is_single_cycle=True)
+    fit.get_steady_state()
+    return fit
+
+
+# K_D 10 nM: only the last injection has enough signal, and it starts close to half of its end
+# because of the signal left by the earlier ones. Counted from zero, it reached half within a few
+# points; its rise takes tens of points, or is too small to be evaluated.
+@pytest.mark.parametrize("seed", range(5))
+def test_single_cycle_points_to_half_from_the_injection_start(seed):
+    fit = single_cycle(0.1, 1e-3, [0.0011, 0.0033, 0.01, 0.03, 0.09], seed=seed)
+    result = analyzer(x=fit).classify_fittings()["x"]
+    curves = result["curves"]
+    assert (curves["Equilibrium flag"] == "not_evaluated").iloc[:3].all()
+    assert np.median(fit.assoc_lst[-1][:5]) > 0.4 * curves["Association end"].iloc[-1]
+    points = curves["Points to half"].iloc[-1]
+    assert np.isnan(points) or points > 20
+    assert result["flags"][1] == "kinetics_possible"
+
+
+def test_single_cycle_fast_association_is_still_blocked():
+    # Saturated within a point: the first injection rises from the baseline, the others barely
+    # add to it, so only the first one is timed, and the dissociation loses less than half
+    result = analyzer(x=single_cycle(1.0, 1e-3, [5, 15, 50, 150, 500])).classify_fittings()["x"]
+    points = result["curves"]["Points to half"]
+    assert points.iloc[0] < 3 and points.iloc[1:].isna().all()
+    assert result["reasons"]["kinetics"] == "the association is too fast"
+
+
+def test_single_cycle_rise_below_the_noise_is_not_evaluated():
+    # The last injection barely adds to the signal left by a saturating one
+    result = analyzer(x=single_cycle(0.1, 1e-4, [0.5, 1.0, 2.0, 4.0, 8.0])).classify_fittings()["x"]
+    curves = result["curves"]
+    assert curves["Equilibrium flag"].iloc[-1] != "not_evaluated"
+    assert np.isnan(curves["Points to half"].iloc[-1])
+
+
 def test_saved_fit_keeps_its_score_after_refitting_other_curves():
     fit = simulate(**MIXED)
     kinetics = analyzer(x=fit)
