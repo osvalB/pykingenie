@@ -89,6 +89,19 @@ def test_association_signal_threshold(smax, flags, reason):
     assert result["reasons"].get("kinetics") == reason
 
 
+# Added with AI assistance.
+def test_mck_dissociation_dose_inversion_blocks_kinetics():
+    fit = simulate(k_off=0.05, concentrations=[0.05, 0.5, 1.0])
+    fit.disso_lst = [np.full_like(trace, response) for trace, response in zip(fit.disso_lst, (0, 60, 50))]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.classify_fittings()['x']
+
+    assert result['flags'] == ['steady_state_possible', 'kinetics_blocked']
+    assert result['reasons'] == {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
+
+
 def test_data_without_dissociation_or_with_few_points():
     association_only = simulate(**MEDIUM)
     association_only.disso_lst = association_only.time_disso_lst = None
