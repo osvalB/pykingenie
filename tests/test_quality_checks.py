@@ -8,7 +8,7 @@ from scipy.stats import median_abs_deviation
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.kingenie_surface import KinGenieCsv
-from pykingenie.utils.quality_checks import dissociation_baseline_flags, successive_noise
+from pykingenie.utils.quality_checks import dissociation_baseline_flags, has_weak_association, successive_noise
 
 TIME = np.arange(8.0)
 STEP = np.array([0, 0, 0, 10, 10, 10, 10, 10.0])
@@ -65,6 +65,43 @@ def test_below_baseline_needs_a_tenth_of_the_association_end(percent, flag):
     fit = fitter([[0, 1], [0, 100, 100]], [noise - 50, noise - percent])
     fit.dissociation_baselines = [(0, True), (0, True)]
     assert dissociation_baseline_flags(fit) == ['not_evaluated', flag]
+
+
+@pytest.mark.parametrize('interval', [0.5, 2.0], ids=['lag-misses-noise', 'no-lag-pairs'])
+@pytest.mark.parametrize('rise, weak', [(1.0, True), (10.0, False)])
+def test_weak_association_uses_successive_noise(interval, rise, weak):
+    samples = np.arange(101)
+    time = interval * samples
+    # At 0.5 s intervals, pairs a second apart have the same noise value.
+    # At 2 s intervals, there are no observed pairs close enough to the lag.
+    response = np.where(samples >= 50, rise, 0.0) + 0.1 * (-1.0) ** samples
+    fit = fitter([response], time_assoc=[time])
+
+    assert has_weak_association(fit, min_signal_to_noise=25) is weak
+
+
+def test_weak_association_ignores_zero_dose():
+    strong = np.r_[np.zeros(30), np.ones(70)]
+    flat = np.zeros(100)
+    fit = fitter([strong, flat])
+    fit.lig_conc_lst = [0.0, 1.0]
+
+    assert has_weak_association(fit, min_signal_to_noise=25)
+    fit.lig_conc_lst = [0.0, 0.0]
+    assert not has_weak_association(fit, min_signal_to_noise=25)
+
+
+@pytest.mark.parametrize('time', [
+    np.arange(9.0),
+    np.r_[np.arange(11.0), 10.0],
+    np.r_[np.arange(11.0), np.nan],
+    np.r_[np.arange(11.0), 100.0],
+], ids=['short-trace', 'repeated-time', 'missing-time', 'late-window-gap'])
+def test_weak_association_skips_datasets_with_unusable_traces(time):
+    fit = fitter([np.zeros(100), np.zeros(len(time))],
+                 time_assoc=[np.arange(100.0), time])
+
+    assert not has_weak_association(fit, min_signal_to_noise=25)
 
 
 # ---------------------------------------------------------------- inter-step jump
