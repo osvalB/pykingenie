@@ -1,11 +1,14 @@
 """Classification of the surface data before fitting, and the fits it allows."""
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils import plotting_xy
+from pykingenie.utils.quality_checks import has_rising_dissociation
 from pykingenie.utils.plotting import plot_steady_state
 
 
@@ -92,6 +95,31 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
 
 
+# Added with AI assistance.
+@pytest.mark.parametrize("smax, flags, reason", [
+    (8.0, ["steady_state_blocked", "kinetics_blocked"], "the highest concentration has too little association signal"),
+    (9.0, ["steady_state_possible", "kinetics_possible"], None),
+])
+def test_association_signal_threshold(smax, flags, reason):
+    # The highest concentration is about 28 or 31 times the noise, respectively.
+    result = analyzer(x=simulate(**MEDIUM, smax=smax)).classify_fittings()["x"]
+    assert result["flags"] == flags
+    assert result["reasons"].get("kinetics") == reason
+
+
+# Added with AI assistance.
+def test_mck_dissociation_dose_inversion_blocks_kinetics():
+    fit = simulate(k_off=0.05, concentrations=[0.05, 0.5, 1.0])
+    fit.disso_lst = [np.full_like(trace, response) for trace, response in zip(fit.disso_lst, (0, 60, 50))]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.classify_fittings()['x']
+
+    assert result['flags'] == ['steady_state_possible', 'kinetics_blocked']
+    assert result['reasons'] == {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
+
+
 def test_data_without_dissociation_or_with_few_points():
     association_only = simulate(**MEDIUM)
     association_only.disso_lst = association_only.time_disso_lst = None
@@ -105,12 +133,12 @@ def test_data_without_dissociation_or_with_few_points():
 
 # The slope is relative to the final signal and the duration. The wiggle is the noise.
 @pytest.mark.parametrize("slope, wiggle, flag", [
-    (0.0, 0.2, "pass"),   # already on the plateau at the first point
+    (0.0, 0.15, "pass"),  # already on the plateau at the first point
     (0.4, 0.0, "pass"),
     (0.6, 0.0, "warn"),
     (-0.6, 0.0, "warn"),
-    (0.6, 0.2, "pass"),   # above the limit by less than the noise error
-    (0.8, 0.2, "warn"),
+    (0.57, 0.15, "pass"),  # above the limit by less than the noise error
+    (0.8, 0.15, "warn"),
 ])
 def test_equilibrium_flag(slope, wiggle, flag):
     time = np.arange(0, 121.0)
@@ -150,6 +178,46 @@ def test_force_fits_everything():
         kinetics.submit_steady_state_fitting(force=True)
         assert kinetics.submit_kinetics_fitting(force=True) == ([fit], [])
     assert not [w for w in record if "skipped" in str(w.message)]
+
+
+@pytest.mark.parametrize("dose_index, ramp, noise, blocked", [
+    (2, 0.30, 0.0, True),
+    (0, 0.30, 0.0, False),  # Rise at a lower dose.
+    (2, 0.00, 0.0, False),
+    (2, 0.12, 0.0, False),  # Median rise below 10% of the association end.
+    (2, 0.30, 0.10, False),  # Median rise below five times the noise.
+])
+def test_rising_dissociation_multi_cycle(dose_index, ramp, noise, blocked):
+    fit = simulate(0.01, [0.5, 1.5, 5.0])
+    end = np.median(fit.assoc_lst[dose_index][-5:])
+    n = len(fit.disso_lst[dose_index])
+    trend = ramp * np.linspace(0, 1, n)
+    wiggle = np.random.default_rng(45).normal(0, noise, n)
+    fit.disso_lst[dose_index] = end * (1 + trend + wiggle)
+
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["flags"][1] == ("kinetics_blocked" if blocked else "kinetics_possible")
+    if blocked:
+        assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
+
+
+RAMP_TIME = np.arange(100.0)
+
+
+@pytest.mark.parametrize("time_assoc, time_disso, disso, rises", [
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 100)], True),
+    ([[]], [RAMP_TIME], [np.linspace(0, 10, 100)], False),  # No association start time.
+    ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 99)], False),  # Time and signal differ in length.
+    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], False),  # Missing value.
+    ([[0.0]], [np.arange(6.0)], [np.linspace(0, 10, 6)], False),  # Too few samples per window.
+])
+def test_rising_dissociation_skips_unusable_curves(time_assoc, time_disso, disso, rises):
+    """A rising single-cycle curve is flagged, unless its data cannot be evaluated."""
+
+    fit = SimpleNamespace(is_single_cycle=True, time_assoc_lst=time_assoc,
+                          time_disso_lst=time_disso, disso_lst=disso)
+    checks = pd.DataFrame({"Equilibrium flag": ["reached"], "Association end": [10.0]})
+    assert has_rising_dissociation(fit, checks) is rises
 
 
 # The lowest concentrations of a slower binder are still rising.
@@ -336,3 +404,62 @@ def test_saturation_per_smax_group():
     result = combined(fits[1])
     assert list(result["saturation"]["Flag"]) == ["saturated", "not_evaluated"]
     assert "upper limit" in result["reasons"]["steady_state"]
+
+
+def fitted(**changes):
+    """Analyzer with the kinetic fit of one simulated dataset, named x."""
+    kinetics = analyzer(x=simulate(**{**MEDIUM, **changes}))
+    kinetics.submit_steady_state_fitting(force=True)   # gives the starting Kd
+    kinetics.submit_kinetics_fitting(force=True)
+    return kinetics
+
+
+# The fitted association of some of the five curves is moved by a percentage of the signal.
+@pytest.mark.parametrize("curves, percent, flag, reason", [
+    (0, 0, "pass", None),
+    (2, 20, "pass", None),   # weak curves can have a high error in a good fit
+    (3, 7, "warn", "at least 5%"),
+    (3, 20, "fail", "above 10%"),
+])
+def test_fit_flag_from_the_fit_error(curves, percent, flag, reason):
+    kinetics = fitted()
+    fit = kinetics.fittings["x"]
+    for i in range(curves):
+        fit.signal_assoc_fit[i] = fit.signal_assoc_fit[i] + percent / 100 * np.ptp(fit.signal_assoc_fit[i])
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert [reason in text for text in result["reasons"]] == ([True] if reason else [])
+
+
+# k_off at its lower bound is an upper limit if nothing dissociates, and a failed fit otherwise.
+@pytest.mark.parametrize("k_off, parameter, bound, flag", [
+    (0.05, "Smax", "Upper bound", "warn"),
+    (0.05, "k_off", "Lower bound", "fail"),
+    (1e-4, "k_off", "Lower bound", "warn"),
+    (1e-4, "k_off", "Upper bound", "fail"),
+])
+def test_fit_flag_from_the_bounds(k_off, parameter, bound, flag):
+    kinetics = fitted(k_off=k_off)
+    bounds = kinetics.fittings["x"].fit_params_kinetics_bounds
+    rows = bounds["Parameter"].str.startswith(parameter)
+    bounds.loc[rows, bound] = bounds.loc[rows, "Value"]
+    result = kinetics.classify_kinetics_fits()["x"]
+    assert result["flag"] == flag
+    assert result["reasons"][0] == f"at a fitting bound: {parameter}"
+
+
+def test_fit_flag_without_enough_signal():
+    result = fitted(smax=3.0).classify_kinetics_fits()["x"]
+    assert result["flag"] == "warn"
+    assert "the fit error could not be evaluated" in result["reasons"]
+
+
+def test_fit_flag_without_dissociation_or_fit():
+    slow = fitted(k_off=1e-4).classify_kinetics_fits()["x"]
+    assert slow["flag"] == "warn" and "upper limits" in slow["reasons"][0]
+
+    kinetics = analyzer(x=simulate(**MEDIUM), not_fitted=simulate(**MEDIUM))
+    assert kinetics.classify_kinetics_fits() == {}
+    kinetics.submit_steady_state_fitting()
+    kinetics.fittings["x"].fit_one_site_association()
+    assert list(kinetics.classify_kinetics_fits()) == ["x"]

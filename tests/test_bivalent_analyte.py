@@ -326,8 +326,8 @@ def test_submit_kinetics_fitting_bivalent_analyte_routing():
     fitter = _fitter()
     ka = KineticsAnalyzer()
     ka.add_fitting(fitter, 'bivalent')
-    ka.submit_kinetics_fitting(fitting_model='bivalent_analyte',
-                               fitting_region='association_dissociation',
-                               shared_smax=True)
+    # The simulated dissociation curves cross within the dose-order tolerance.
+    fitted, skipped = ka.submit_kinetics_fitting(fitting_model='bivalent_analyte', shared_smax=True)
+    assert (fitted, skipped) == ([fitter], [])
     assert fitter.model == 'bivalent_analyte_association_and_dissociation'
     _assert_recovered(fitter)

@@ -360,6 +360,90 @@ def points_before(reached):
     return pairs[0] if len(pairs) else np.nan
 
 
+# Added with AI assistance.
+def dissociation_dose_order(fit):
+    """
+    Compare the early dissociation of the highest concentration with a lower one.
+
+    The lower one is the highest concentration that is at most half of the highest one.
+    Only multi-cycle data are compared. The time of each curve is counted from its first
+    dissociation point. Both concentrations are compared on a uniform time grid over the first
+    half of the time they share. With replicates of a concentration, the median of their
+    signals is used at each time.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the curves to check. It does not need to be fitted.
+
+    Returns
+    -------
+    dict
+        With the keys:
+
+        - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
+          the other one, by more than 5% of it, in the median over the compared time. 'pass' if
+          it is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if no
+          positive concentration is at most half of the highest one, or if one of the two has no
+          usable curve (at least two points, all of them finite, with increasing times).
+        - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+        - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
+        - 'window_end_seconds': end of the compared time, in seconds.
+        - 'median_response_difference': median over the compared time of the signal of the
+          highest concentration minus the signal of the other one, without the 5% margin.
+
+        Values that were not calculated are None.
+    """
+    result = {
+        'flag': 'not_evaluated',
+        'highest_concentration_micromolar': None,
+        'comparison_concentration_micromolar': None,
+        'window_end_seconds': None,
+        'median_response_difference': None,
+    }
+    if fit.is_single_cycle or fit.disso_lst is None or fit.time_disso_lst is None:
+        return result
+
+    concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
+    doses = np.unique(concentrations[np.isfinite(concentrations) & (concentrations > 0)])
+    if len(doses) < 2:
+        return result
+    higher = doses[-1]
+    result['highest_concentration_micromolar'] = float(higher)
+    lower_doses = doses[doses <= higher / 2]
+    if len(lower_doses) == 0:
+        return result
+    lower = lower_doses[-1]
+    result['comparison_concentration_micromolar'] = float(lower)
+
+    traces = {lower: [], higher: []}
+    for dose, time, response in zip(concentrations, fit.time_disso_lst, fit.disso_lst):
+        if dose not in traces:
+            continue
+        time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
+        if time.ndim != 1 or time.shape != response.shape or len(time) < 2:
+            continue
+        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+            continue
+        traces[dose].append((time - time[0], response))
+    if not all(traces.values()):
+        return result
+
+    all_times = [time for group in traces.values() for time, _ in group]
+    window_end = min(time[-1] for time in all_times) / 2
+    npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
+    grid = np.linspace(0, window_end, max(2, npoints))
+    lower_response, higher_response = [
+        np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
+        for dose in (lower, higher)
+    ]
+    comparison_limit = lower_response - 0.05 * np.abs(lower_response)
+    inverted = np.median(higher_response - comparison_limit) < 0
+    result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
+                  median_response_difference=float(np.median(higher_response - lower_response)))
+    return result
+
+
 def dissociation_decays(fit, min_points, min_signal_to_noise):
     """
     Measure how many points each curve takes to lose half of its signal, and flag it.
@@ -417,6 +501,51 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Dissociation end',
                                        'Noise', 'Points above half', 'Flag'])
+
+
+def has_rising_dissociation(fit, association_checks):
+    """Detect a sustained rise during dissociation before any fitting.
+
+    Use the highest concentration in multi-cycle data and the final injection
+    in single-cycle data. If several curves share that dose or start time, any
+    one can trigger the check. A curve needs an evaluable association and at
+    least three samples in each comparison window. A rise from the 5–20% time
+    window to the 75–95% window must be at least five times dissociation noise
+    and at least 10% of the end-of-association response.
+    """
+    if fit.time_disso_lst is None or fit.disso_lst is None:
+        return False
+
+    if fit.is_single_cycle:
+        starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
+        if not np.isfinite(starts).any():
+            return False
+        selected = starts == np.max(starts[np.isfinite(starts)])
+    else:
+        doses = association_checks['Concentration [µM]']
+        selected = doses == doses.max()
+
+    evaluable = selected & (association_checks['Equilibrium flag'] != 'not_evaluated')
+    for i in np.flatnonzero(evaluable):
+        time = np.asarray(fit.time_disso_lst[i], dtype=float)
+        signal = np.asarray(fit.disso_lst[i], dtype=float)
+        if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
+            continue
+        if not (np.isfinite(time).all() and np.isfinite(signal).all() and (np.diff(time) > 0).all()):
+            continue
+
+        fraction = (time - time[0]) / (time[-1] - time[0])
+        early = signal[(fraction >= 0.05) & (fraction <= 0.20)]
+        late = signal[(fraction >= 0.75) & (fraction <= 0.95)]
+        if len(early) < 3 or len(late) < 3:
+            continue
+
+        rise = np.median(late) - np.median(early)
+        end = association_checks['Association end'].iloc[i]
+        if rise >= 5 * successive_noise(signal) and rise >= 0.10 * end:
+            return True
+
+    return False
 
 
 def association_equilibria(fit, min_signal_to_noise, max_slope):
