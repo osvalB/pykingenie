@@ -10,7 +10,8 @@ from .fitter_solution import KineticsFitterSolution
 
 from .utils.processing import get_plotting_df
 from .utils.quality_checks import (
-    association_equilibria, dissociation_decays, flagged_curves, inter_step_jumps, kinetics_fit_errors,
+    association_equilibria, dissociation_decays, flagged_curves, inter_step_jumps,
+    kinetics_fit_errors, plateau_saturation,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -714,7 +715,13 @@ class KineticsAnalyzer:
                 group. The limit is permissive, to keep the data that can be fitted: for 1:1
                 binding, it is about 80% of the equilibrium signal. A slow phase after a fast
                 one can be missed.
-              - 'steady_state_blocked': the data do not allow a steady-state fit.
+              - 'steady_state_blocked': the data do not allow a steady-state fit. This is also
+                the case if all the curves are close to saturation, because the Kd can then only
+                be an upper limit. That is when the plateau of the lowest concentration is at
+                least 95% of the plateau of the highest one, among the curves of the
+                steady-state fit, in every Smax group that can be evaluated (see the
+                'saturation' entry). The Kd is not estimated. Data with two binding sites pass
+                if one of the sites saturates within the concentrations.
               - 'kinetics_possible': the data allow a kinetic fit.
               - 'kinetics_blocked': the binding is too fast for a kinetic fit. Either the
                 highest concentration decays too fast to determine k_off (see the 'Decay
@@ -730,6 +737,11 @@ class KineticsAnalyzer:
               equilibrium, which are left out of the steady-state fit.
             - 'reasons': dict with the reason why each fit is not allowed, keyed by
               'steady_state' and 'kinetics'. Empty if both are allowed.
+            - 'saturation': DataFrame with one row per Smax group and the columns Smax group,
+              Lowest concentration [µM], Highest concentration [µM], Saturation ratio (plateau
+              of the lowest concentration divided by the plateau of the highest one) and Flag
+              ('saturated' if the ratio is at least 0.95, 'pass' if it is not, or 'not_evaluated'
+              if fewer than two concentrations can be compared).
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Association end (median of the last 5 points),
               Association noise, Normalised slope (slope of the last 20% of the association,
@@ -754,6 +766,7 @@ class KineticsAnalyzer:
             excluded = df['Equilibrium flag'] == 'warn'
             levelled = df.loc[df['Equilibrium flag'] == 'pass', 'Concentration [µM]'].nunique()
             smax_id = np.asarray(fit.smax_id)
+            saturation = plateau_saturation(df, smax_id, limit=0.95)
 
             reasons = {}
             if (top['Equilibrium flag'] == 'not_evaluated').all():
@@ -764,6 +777,9 @@ class KineticsAnalyzer:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
                 elif excluded.any() and (levelled < 3 or set(smax_id) != set(smax_id[~excluded])):
                     reasons['steady_state'] = 'too few curves level off in the association'
+                elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
+                    reasons['steady_state'] = ('all the curves are close to saturation, '
+                                               'so the Kd can only be an upper limit')
                 evaluated = df['Equilibrium flag'] != 'not_evaluated'
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
                 loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
@@ -775,7 +791,8 @@ class KineticsAnalyzer:
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
             results[name] = {'flags': flags, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
-                             'reasons': reasons, 'curves': df}
+                             'reasons': reasons, 'saturation': saturation,
+                             'curves': df}
 
         return results
 
