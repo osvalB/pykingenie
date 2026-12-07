@@ -716,8 +716,8 @@ class KineticsAnalyzer:
 
         It is compared with the highest concentration that is at most half of it, over the
         first half of the dissociation time they share. The signal of the highest one may be up
-        to 5% lower. Near saturation both signals are almost the same, so drift or a different
-        Smax can still be enough to warn.
+        to 12% lower, so that a sensor with up to 12% less Smax than the other one does not
+        warn, even near saturation, where both signals are almost the same.
 
         Returns
         -------
@@ -725,7 +725,7 @@ class KineticsAnalyzer:
             One entry per surface fitting, keyed by fitting name, with:
 
             - 'flag': 'warn' if the signal of the highest concentration is lower by more than
-              that 5%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle, if
+              that 12%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle, if
               no positive concentration is at most half of the highest one, or if one of the two
               has no usable dissociation.
             - 'highest_concentration_micromolar': highest analyte concentration, in µM.
@@ -733,7 +733,7 @@ class KineticsAnalyzer:
             - 'window_end_seconds': end of the compared time, in seconds from the first
               dissociation point.
             - 'median_response_difference': median over that time of the signal of the highest
-              concentration minus the signal of the other one, without the 5% margin.
+              concentration minus the signal of the other one, without the 12% margin.
 
             Values that were not calculated are None.
         """
@@ -826,8 +826,11 @@ class KineticsAnalyzer:
               half of its signal, fewer than 5 dissociation points pass before half of the
               loss, and no slow phase is left, 'pass' if not, or
               'not_evaluated' if too little signal is lost or there are too few points).
-              Below-baseline flag ('fail' below a recorded baseline, 'warn' below a
-              provisional reference, 'pass' within tolerance, or 'not_evaluated').
+              Below-baseline flag ('fail' if the late dissociation of the highest
+              concentration, or of the final injection in single-cycle data, is below a
+              recorded baseline by at least 10 times the noise and 10% of its association
+              end, 'warn' for such a drop below a provisional reference, 'pass' within
+              tolerance, or 'not_evaluated').
         """
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()

@@ -42,6 +42,31 @@ def test_below_baseline_threshold_at_highest_dose(drop, flag):
     assert dissociation_baseline_flags(fit) == ['not_evaluated', flag]
 
 
+@pytest.mark.parametrize('percent, flag', [(5, 'pass'), (15, 'fail')])
+def test_below_baseline_needs_a_tenth_of_the_association_end(percent, flag):
+    """
+    Check that a drop far above the noise counts only from 10% of the association end.
+
+    The data are very clean (noise 0.01 for an association end of 100), so a drop of
+    5 is 500 times the noise. It stays 'pass' because it is only 5% of the association
+    end, while a drop of 15 fails. The lower curve is not the highest dose and is not
+    evaluated.
+
+    Parameters
+    ----------
+    percent : int
+        Drop of the late dissociation below the recorded baseline, in % of the
+        association end.
+    flag : str
+        Expected flag of the highest dose.
+    """
+    noise = np.random.default_rng(2).normal(0, 0.01, 101)
+    noise -= np.median(noise[75:96])
+    fit = fitter([[0, 1], [0, 100, 100]], [noise - 50, noise - percent])
+    fit.dissociation_baselines = [(0, True), (0, True)]
+    assert dissociation_baseline_flags(fit) == ['not_evaluated', flag]
+
+
 # ---------------------------------------------------------------- inter-step jump
 
 # Too few points to estimate the noise: only jumps within the relative cutoff pass.
@@ -286,8 +311,8 @@ def test_fast_decay_thresholds():
 # Added with AI assistance.
 @pytest.mark.parametrize('doses, single_cycle, highest_early, expected', [
     ([0.1, 0.5, 1.0], False, 1.0, 'warn'),
-    ([0.1, 0.5, 1.0], False, 1.89, 'warn'),
-    ([0.1, 0.5, 1.0], False, 1.9, 'pass'),
+    ([0.1, 0.5, 1.0], False, 1.75, 'warn'),  # 12.5% below 2.0
+    ([0.1, 0.5, 1.0], False, 1.77, 'pass'),  # 11.5% below 2.0
     ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
     ([0.6, 0.5, 1.0], False, 1.0, 'warn'),   # 0.6 is too close, so 0.5 is compared
     ([0.6, 0.7, 1.0], False, 1.0, 'not_evaluated'),
@@ -313,7 +338,7 @@ def test_dissociation_dose_order(doses, single_cycle, highest_early, expected):
 # Added with AI assistance.
 def test_dissociation_dose_order_uses_median_margin():
     lower = np.full(11, 100.0)
-    higher = np.array([94.0] * 4 + [100.0] * 7)
+    higher = np.array([87.0] * 4 + [100.0] * 7)
     fit = fitter([lower, lower], [lower, higher])
     fit.lig_conc_lst = [1.0, 2.0]
 
