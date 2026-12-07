@@ -8,6 +8,7 @@ from scipy.stats import median_abs_deviation
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.kingenie_surface import KinGenieCsv
+from pykingenie.utils.quality_checks import dissociation_baseline_flags, successive_noise
 
 TIME = np.arange(8.0)
 STEP = np.array([0, 0, 0, 10, 10, 10, 10, 10.0])
@@ -28,6 +29,17 @@ def fitter(assoc, disso=None, time_assoc=None, time_disso=None, trim_time=0):
         time_disso = time_disso or [100.0 + np.arange(len(y)) for y in disso]
     return KineticsFitter(time_assoc or [np.arange(len(y), dtype=float) for y in assoc], assoc,
                           [0.1 * (i + 1) for i in range(len(assoc))], time_disso, disso, trim_time=trim_time)
+
+
+@pytest.mark.parametrize('drop, flag', [(9.9, 'pass'), (10.1, 'fail')])
+def test_below_baseline_threshold_at_highest_dose(drop, flag):
+    time = np.arange(101, dtype=float)
+    noise = np.random.default_rng(1).normal(0, 1, len(time))
+    noise -= np.median(noise[75:96])
+    sigma = successive_noise(noise)
+    fit = fitter([[0, 1], [0, 2]], [noise - 25 * sigma, noise - drop * sigma])
+    fit.dissociation_baselines = [(0, True), (0, True)]
+    assert dissociation_baseline_flags(fit) == ['not_evaluated', flag]
 
 
 # ---------------------------------------------------------------- inter-step jump

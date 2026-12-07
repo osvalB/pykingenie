@@ -144,6 +144,45 @@ def test_rising_dissociation_checks_the_final_injection(tmp_path, step, ramp, bl
         assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
 
 
+@pytest.mark.parametrize("dip_step, recorded, excluded, expected", [
+    (None, True, None, 'pass'),
+    (-1, True, 1, 'fail'),
+    (-1, False, None, 'warn'),
+    (-3, True, 5, 'not_evaluated'),
+])
+def test_below_baseline_checks_only_the_final_dissociation(tmp_path, dip_step, recorded, excluded, expected):
+    experiment = read(write_export(tmp_path / "sck.txt"))
+    # A nonzero baseline verifies that the check uses the recorded response.
+    baseline = 4.0
+    signals = [response + baseline for response in experiment.ys[0]]
+    experiment.ys[0] = signals
+    if not recorded:
+        signals[0] = np.array([])
+        experiment.xs[0][0] = np.array([])
+    if dip_step is not None:
+        time = np.linspace(0, 1, len(signals[dip_step]))
+        end = signals[dip_step - 1][-1]
+        signals[dip_step] = end + (baseline - 1 - end) * np.minimum(time / .6, 1)
+    else:
+        assert signals[-1][-1] < signals[-2][0]
+        assert signals[-1][-1] > baseline
+
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    selection = analyzer.combined_ligand_conc_df.copy()
+    if excluded is not None:
+        selection.loc[selection.Analyte_location.astype(int) == excluded, 'Select'] = False
+    analyzer.generate_fittings(selection)
+
+    result = analyzer.classify_fittings()['low']
+    expected_flags = ['not_evaluated'] * (len(result['curves']) - 1) + [expected]
+    assert result['curves']['Below-baseline flag'].tolist() == expected_flags
+    assert result['flags'][1] == ('kinetics_blocked' if expected == 'fail' else 'kinetics_possible')
+    if expected == 'fail':
+        assert result['reasons']['kinetics'] == 'the signal falls below the recorded baseline during dissociation'
+
+
 @pytest.mark.parametrize(
     "kwargs,message",
     [
