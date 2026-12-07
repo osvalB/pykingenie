@@ -137,6 +137,27 @@ def test_force_fits_everything():
     assert not [w for w in record if "skipped" in str(w.message)]
 
 
+@pytest.mark.parametrize("dose_index, ramp, noise, blocked", [
+    (2, 0.30, 0.0, True),
+    (0, 0.30, 0.0, False),  # Rise at a lower dose.
+    (2, 0.00, 0.0, False),
+    (2, 0.12, 0.0, False),  # Median rise below 10% of the association end.
+    (2, 0.30, 0.10, False),  # Median rise below five times the noise.
+])
+def test_rising_dissociation_multi_cycle(dose_index, ramp, noise, blocked):
+    fit = simulate(0.01, [0.5, 1.5, 5.0])
+    end = np.median(fit.assoc_lst[dose_index][-5:])
+    n = len(fit.disso_lst[dose_index])
+    trend = ramp * np.linspace(0, 1, n)
+    wiggle = np.random.default_rng(45).normal(0, noise, n)
+    fit.disso_lst[dose_index] = end * (1 + trend + wiggle)
+
+    result = analyzer(x=fit).classify_fittings()["x"]
+    assert result["flags"][1] == ("kinetics_blocked" if blocked else "kinetics_possible")
+    if blocked:
+        assert result["reasons"]["kinetics"] == "the signal rises during dissociation"
+
+
 # The lowest concentrations of a slower binder are still rising.
 MIXED = {"k_off": 0.005, "concentrations": [0.02, 0.04, 0.4, 1.2, 4]}
 

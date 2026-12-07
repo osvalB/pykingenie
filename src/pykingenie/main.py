@@ -12,6 +12,7 @@ from .utils.processing import get_plotting_df
 from .utils.quality_checks import (
     association_equilibria, dissociation_decays, flagged_curves, inter_step_jumps, kinetics_fit_errors,
 )
+from .utils.quality_checks import has_rising_dissociation
 
 from .solution_exp import SolutionBasedExp
 
@@ -701,6 +702,11 @@ class KineticsAnalyzer:
         and dissociation hides a very fast decay: such data may be blocked after correcting
         the association, or sometimes allow kinetics after aligning the dissociation.
 
+        A sustained rise in the highest-dose dissociation (multi-cycle) or final-injection
+        dissociation (single-cycle) also blocks kinetics. The median response over 75–95%
+        of the dissociation must exceed the median over 5–20% by at least five times the
+        dissociation noise and 10% of the association end response.
+
         Returns
         -------
         dict of str to dict
@@ -716,8 +722,8 @@ class KineticsAnalyzer:
                 one can be missed.
               - 'steady_state_blocked': the data do not allow a steady-state fit.
               - 'kinetics_possible': the data allow a kinetic fit.
-              - 'kinetics_blocked': the binding is too fast for a kinetic fit. Either the
-                highest concentration decays too fast to determine k_off (see the 'Decay
+              - 'kinetics_blocked': the data do not allow a kinetic fit. The
+                highest concentration may decay too fast to determine k_off (see the 'Decay
                 flag' column), or all the curves with enough signal reach half of their
                 association end in fewer than 3 points (see the 'Points to half' column) and
                 the highest concentration does not lose half of its signal during the
@@ -771,6 +777,9 @@ class KineticsAnalyzer:
                     reasons['kinetics'] = 'the dissociation is too fast'
                 elif (df.loc[evaluated, 'Points to half'] < 3).all() and not loses_half:
                     reasons['kinetics'] = 'the association is too fast'
+
+            if 'kinetics' not in reasons and has_rising_dissociation(fit, df):
+                reasons['kinetics'] = 'the signal rises during dissociation'
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
