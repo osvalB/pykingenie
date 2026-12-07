@@ -12,16 +12,17 @@ from pykingenie.utils.quality_checks import has_rising_dissociation, successive_
 from pykingenie.utils.plotting import plot_steady_state
 
 
-def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False, aligned=False):
-    """One-to-one binding at 1 point/s, with noise, and an optional jump or alignment between steps."""
+def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False, aligned=False,
+             association_interval=1.0):
+    """One-to-one binding with noise, and an optional jump or alignment between steps."""
     rng = np.random.default_rng(0)
-    time_assoc, time_disso = np.arange(0, 120.5), np.arange(121, 361.0)
+    time_assoc, time_disso = np.arange(0, 120.5, association_interval), np.arange(121, 361.0)
     assoc, disso = [], []
     for conc in concentrations:
         rate = k_on * conc + k_off
         plateau = smax * k_on * conc / rate
         end = plateau * (1 - np.exp(-rate * 120.5))
-        assoc.append(plateau * (1 - np.exp(-rate * time_assoc)) + jump + rng.normal(0, 0.3, 121))
+        assoc.append(plateau * (1 - np.exp(-rate * time_assoc)) + jump + rng.normal(0, 0.3, len(time_assoc)))
         disso.append(end * np.exp(-k_off * (time_disso - 120.5)) + rng.normal(0, 0.3, 240))
         if aligned:
             disso[-1] += assoc[-1][-10:].mean() - disso[-1][:10].mean()
@@ -43,7 +44,7 @@ def analyzer(**fittings):
 SLOW = {"k_off": 1e-4, "concentrations": [0.01, 0.03, 0.1, 0.3, 1]}
 MEDIUM = {"k_off": 0.05, "concentrations": [0.05, 0.15, 0.5, 1.5, 5]}
 FAST = {"k_off": 1.0, "concentrations": [1, 3, 10, 30, 100]}
-WEAK_ASSOCIATION_REASON = "no concentration has an association rise of at least 25 times the noise"
+WEAK_ASSOCIATION_REASON = "the highest concentration has an association rise below 25 times the noise"
 
 
 @pytest.mark.parametrize("settings, flags", [
@@ -61,9 +62,9 @@ WEAK_ASSOCIATION_REASON = "no concentration has an association rise of at least 
     # All the curves are saturated within a few points, so k_on cannot be determined, and the
     # Kd (0.01 µM) is far below the concentrations, so the steady-state Kd is only an upper limit
     ({"k_off": 1e-3, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_blocked", "kinetics_blocked"]),
-    # One slow association is enough, and so is a dissociation that can be fitted
-    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_blocked", "kinetics_possible"]),
-    ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_possible"]),
+    # The highest dose saturates within the first five samples in both cases.
+    ({"k_off": 1e-3, "concentrations": [0.5, 15, 50, 150, 500]}, ["steady_state_blocked", "kinetics_blocked"]),
+    ({"k_off": 0.1, "concentrations": [5, 15, 50, 150, 500]}, ["steady_state_possible", "kinetics_blocked"]),
     # A jump is most of the signal lost by a slow dissociation
     ({**SLOW, "jump": 5.0}, ["steady_state_blocked", "kinetics_possible"]),
 ])
@@ -79,7 +80,7 @@ def test_flags(settings, flags):
     (2.0, 0.004, 4, "kinetics_possible"),  # The highest dose loses at least half its signal.
 ])
 def test_fast_association_cutoff(lowest_dose, k_off, points, flag):
-    fit = simulate(k_off, [lowest_dose, 6.0, 20.0])
+    fit = simulate(k_off, [lowest_dose, 6.0, 8.0])
     result = analyzer(x=fit).classify_fittings()["x"]
     assert result["curves"]["Points to half"].max() == points
     assert result["flags"][1] == flag
@@ -90,7 +91,9 @@ def test_fast_association_cutoff(lowest_dose, k_off, points, flag):
 # A fast site that loses most of the signal, plus a slow one or a constant offset
 @pytest.mark.parametrize("k_off, flag", [(0.005, "kinetics_possible"), (0.0, "kinetics_blocked")])
 def test_slow_phase_left_after_a_fast_one(k_off, flag):
-    fit, slow = (simulate(k, FAST["concentrations"], smax=smax) for k, smax in ((1.0, 70.0), (k_off, 30.0)))
+    # Keep fast association resolved while testing the effect of the slow dissociation phase.
+    fit, slow = (simulate(k, FAST["concentrations"], smax=smax, association_interval=0.05)
+                 for k, smax in ((1.0, 70.0), (k_off, 30.0)))
     fit.assoc_lst = [a + b for a, b in zip(fit.assoc_lst, slow.assoc_lst)]
     fit.disso_lst = [a + b for a, b in zip(fit.disso_lst, slow.disso_lst)]
     assert analyzer(x=fit).classify_fittings()["x"]["flags"][1] == flag
@@ -110,18 +113,19 @@ def test_association_signal_threshold(smax, flags, reason):
     assert result["reasons"].get("kinetics") == reason
 
 
-@pytest.mark.parametrize("lower_dose_rise, expected", [
-    (0.15, "kinetics_blocked"),
-    (0.35, "kinetics_possible"),
+@pytest.mark.parametrize("lower_dose_rise, highest_dose_rise, expected", [
+    (0.15, 0.20, "kinetics_blocked"),
+    (0.35, 0.20, "kinetics_blocked"),
+    (0.15, 0.35, "kinetics_possible"),
 ])
-def test_weak_association_uses_one_second_noise_at_each_dose(lower_dose_rise, expected):
+def test_weak_association_uses_one_second_noise_at_highest_dose(lower_dose_rise, highest_dose_rise, expected):
     # Slowly varying noise gives small differences between adjacent samples even when
     # the points about one second apart differ enough to make the rise hard to resolve.
     n = np.arange(600)
     time = 0.2 * n + 0.025 * np.sin(n)
     noise = 0.012 * np.sin(2 * np.pi * time / 4)
     assoc = [baseline + height * (-np.expm1(-time / 15)) + noise
-             for baseline, height in [(0.3, lower_dose_rise), (0.6, 0.20)]]
+             for baseline, height in [(0.3, lower_dose_rise), (0.6, highest_dose_rise)]]
     elapsed = np.arange(0, 180, 0.2)
     disso = [np.median(trace[-5:]) * np.exp(-elapsed / 40) for trace in assoc]
     fit = KineticsFitter([time, time], assoc, [0.1, 1.0],
@@ -207,7 +211,7 @@ def test_only_allowed_fits_run():
 def test_fast_association_exception_requires_the_large_drop_to_pass_decay_qc(
     large_loss_noise, large_loss_flag, kinetics_flag
 ):
-    fit = simulate(0.001, [8.0, 20.0, 60.0, 60.0])
+    fit = simulate(0.001, [4.0, 6.0, 10.0, 10.0])
     rng = np.random.default_rng(21)
     # Only the first replicate of the top dose loses more than half its signal.
     for index, remaining, noise in ((1, 1 / 3, 0.2), (2, 1 / 3, large_loss_noise), (3, 0.75, 0.2)):

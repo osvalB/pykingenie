@@ -767,8 +767,9 @@ class KineticsAnalyzer:
         dissociation with the pre-first-injection baseline in single-cycle data.
         With a provisional first-sample reference, a below-baseline result warns.
 
-        Kinetics is also blocked when every positive-dose association rises by less than
-        25 times its noise. Rise is relative to the first five samples of the injection.
+        Kinetics is also blocked when every association at the highest positive dose
+        rises by less than 25 times its noise. Rise is relative to the first five samples
+        of the injection.
         The noise estimate includes differences over one second to capture fluctuations
         that successive points can miss.
 
@@ -884,7 +885,7 @@ class KineticsAnalyzer:
 
             if 'kinetics' not in reasons and has_weak_association(fit, _PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE):
                 reasons['kinetics'] = (
-                    f'no concentration has an association rise of at least '
+                    f'the highest concentration has an association rise below '
                     f'{_PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE} times the noise'
                 )
 

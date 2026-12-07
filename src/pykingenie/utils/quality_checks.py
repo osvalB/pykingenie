@@ -46,18 +46,24 @@ def _one_second_noise(time, signal):
 
 
 def has_weak_association(fit, min_signal_to_noise):
-    """Check whether every positive-dose association lacks a measurable rise.
+    """Check whether every association at the highest positive dose lacks a measurable rise.
 
     The rise is the median over 75–95% of the association time minus the median of
     the first five samples of that injection. Use the larger of successive-point
     noise and noise from samples about one second apart in the 5–95% time window.
     Match observed samples within 0.25 seconds of the target lag. With fewer
-    than ten pairs, use successive-point noise alone. An unusable positive-dose
-    trace leaves the dataset unevaluated by this check.
+    than ten pairs, use successive-point noise alone. One sufficiently strong
+    replicate at the highest dose clears the check. An unusable trace at that
+    dose leaves the dataset unevaluated by this check.
     """
+    concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
+    positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
+    if not len(positive):
+        return False
+    highest = positive.max()
     evaluated = False
-    for dose, time, response in zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst):
-        if not np.isfinite(dose) or dose <= 0:
+    for dose, time, response in zip(concentrations, fit.time_assoc_lst, fit.assoc_lst):
+        if dose != highest:
             continue
         time = np.asarray(time, dtype=float)
         response = np.asarray(response, dtype=float)

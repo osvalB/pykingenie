@@ -91,17 +91,30 @@ def test_weak_association_ignores_zero_dose():
     assert not has_weak_association(fit, min_signal_to_noise=25)
 
 
+def test_weak_association_uses_all_replicates_at_highest_dose():
+    strong = np.r_[np.zeros(30), np.ones(70)]
+    flat = np.zeros(100)
+    fit = fitter([flat, strong, flat])
+    fit.lig_conc_lst = [1.0, 1.0, 0.1]
+
+    assert not has_weak_association(fit, min_signal_to_noise=25)
+    fit.lig_conc_lst = [1.0, 0.1, 0.1]
+    assert has_weak_association(fit, min_signal_to_noise=25)
+
+
 @pytest.mark.parametrize('time', [
     np.arange(9.0),
     np.r_[np.arange(11.0), 10.0],
     np.r_[np.arange(11.0), np.nan],
     np.r_[np.arange(11.0), 100.0],
 ], ids=['short-trace', 'repeated-time', 'missing-time', 'late-window-gap'])
-def test_weak_association_skips_datasets_with_unusable_traces(time):
+def test_weak_association_skips_datasets_with_unusable_highest_dose(time):
     fit = fitter([np.zeros(100), np.zeros(len(time))],
                  time_assoc=[np.arange(100.0), time])
 
     assert not has_weak_association(fit, min_signal_to_noise=25)
+    fit.lig_conc_lst = [1.0, 0.1]
+    assert has_weak_association(fit, min_signal_to_noise=25)
 
 
 # ---------------------------------------------------------------- inter-step jump
