@@ -14,6 +14,7 @@ from .utils.fitting_surface import (
     fit_steady_state_two_site_heterogeneous_ligand,
     fit_two_site_assoc_and_disso,
     steady_state_one_site_asymmetric_ci95,
+    _steady_state_asymmetric_ci95,
     fit_one_site_association,
     fit_one_site_dissociation,
     fit_one_site_assoc_and_disso,
@@ -507,7 +508,8 @@ class KineticsFitter(KineticsFitterGeneral):
         
         This function fits the steady state signal to a one-site binding model
         to estimate the equilibrium dissociation constant (Kd) and maximum signal (Smax).
-        It also calculates the 95% confidence intervals for the Kd.
+        It also calculates the 95% confidence interval for Kd. An endpoint
+        is NaN if the profile reaches the fit bound before the threshold.
 
         Returns
         -------
@@ -573,14 +575,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.signal_ss_fit = fit_vals
 
-        n = np.sum([len(signal) for signal in self.signal_ss])
-        p = len(p0)
-
-        rss_desired = get_desired_rss(concat_signal_lst(self.signal_ss), concat_signal_lst(fit_vals), n, p)
-
         minKd, maxKd = steady_state_one_site_asymmetric_ci95(
-            self.Kd_ss, self.signal_ss, self.lig_conc_lst_per_id, p0[1:],
-            low_bounds[1:], high_bounds[1:], rss_desired)
+            self.Kd_ss, self.signal_ss, self.lig_conc_lst_per_id, fit[1:],
+            low_bounds[1:], high_bounds[1:],
+            kd_bounds=(low_bounds[0], high_bounds[0]))
 
         # Create a dataframe with the fitted parameters
         df_fit = pd.DataFrame({'Kd [µM]': self.Kd_ss,
@@ -635,7 +633,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
         The model is the weighted sum of two independent 1:1 interactions.
         Kd1, Kd2, and fraction_site1 are shared across all Smax groups; each
-        group has its own total Rmax.
+        group has its own total Rmax. Profile-RSS 95% confidence limits are
+        reported for Kd1 and Kd2.
 
         Returns
         -------
@@ -715,6 +714,11 @@ class KineticsFitter(KineticsFitterGeneral):
         else:
             names = [self.names[0] for _ in range(n_groups)]
 
+        intervals = _steady_state_asymmetric_ci95(
+            fit_steady_state_two_site_heterogeneous_ligand, self.signal_ss, self.lig_conc_lst_per_id,
+            fit, low_bounds, high_bounds, ('Kd1', 'Kd2'),
+            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
+        )
         self.fit_params_ss = pd.DataFrame(
             {
                 'Kd1 [µM]': [self.Kd1_ss] * n_groups,
@@ -722,6 +726,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 'fraction_site1': [self.fraction_site1_ss] * n_groups,
                 'Rmax': Rmax,
                 'Name': names,
+                **intervals,
             }
         )
         self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
@@ -742,6 +747,7 @@ class KineticsFitter(KineticsFitterGeneral):
         - Rmax_LPL : doubly-bound state
 
         Optionally, a shared cooperativity factor (sigma) can be fitted.
+        Profile-RSS 95% confidence limits are reported for Kd and fitted sigma.
 
         Parameters
         ----------
@@ -859,7 +865,12 @@ class KineticsFitter(KineticsFitterGeneral):
         if fit_sigma:
             df_fit['sigma'] = [self.sigma_ss] * n_groups
 
-        self.fit_params_ss = df_fit
+        profile_names = ('Kd', 'sigma') if fit_sigma else ('Kd',)
+        intervals = _steady_state_asymmetric_ci95(
+            fit_steady_state_two_site, self.signal_ss, self.lig_conc_lst_per_id,
+            fit, low_bounds, high_bounds, profile_names, fit_sigma=fit_sigma,
+        )
+        self.fit_params_ss = df_fit.assign(**intervals)
         self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
 
         return None

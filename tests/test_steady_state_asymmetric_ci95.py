@@ -1,0 +1,182 @@
+"""Regression tests for the one-site steady-state Kd confidence interval."""
+
+import numpy as np
+import pytest
+
+from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.utils.fitting_surface import (
+    _steady_state_asymmetric_ci95,
+    fit_steady_state_one_site,
+    fit_steady_state_two_site,
+    steady_state_one_site_asymmetric_ci95,
+)
+from pykingenie.utils.math import get_desired_rss
+from pykingenie.utils.signal_surface import (
+    steady_state_one_site,
+    steady_state_two_site,
+    steady_state_two_site_cooperative,
+    steady_state_two_site_heterogeneous_ligand,
+)
+
+
+@pytest.fixture
+def titration():
+    concentrations = np.geomspace(0.02, 15.0, 12)
+    noise = np.random.default_rng(12).normal(0.0, 0.08, concentrations.size)
+    signal = steady_state_one_site(concentrations, 5.0, 0.5) + noise
+    return concentrations, signal
+
+
+def fit_titration(concentrations, signal, *, smax_id=None, excluded=(), **options):
+    time = np.arange(16, dtype=float)
+    if smax_id is None:
+        smax_id = [0] * len(signal)
+    fitter = KineticsFitter(
+        [time] * len(signal), [np.full_like(time, value) for value in signal],
+        concentrations.tolist(), smax_id=smax_id,
+    )
+    fitter.steady_state_excluded = list(excluded)
+    fitter.fit_steady_state(**options)
+    return fitter
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-4], ids=["well-resolved", "low-kd"])
+def test_steady_state_kd_limits_scale_with_concentration(titration, scale):
+    concentrations, signal = titration
+    fitter = fit_titration(concentrations * scale, signal)
+
+    # Reference crossings of the profile RSS with Smax fitted within its bounds.
+    row = fitter.fit_params_ss.iloc[0]
+    expected = np.array([0.4569949173, 0.5535645939]) * scale
+    np.testing.assert_allclose([row["Kd_min95"], row["Kd_max95"]], expected, rtol=1e-5)
+
+
+def test_steady_state_kd_profile_references_fit_with_relaxed_smax(titration):
+    concentrations, signal = titration
+    lower, upper = [1e-4, 0.5], [100.0, 5.0]
+    fit, _, _ = fit_steady_state_one_site(
+        [signal], [concentrations], [0.5, 4.8], lower, upper,
+    )
+
+    limits = steady_state_one_site_asymmetric_ci95(
+        fit[0], [signal], [concentrations], fit[1:],
+        lower[1:], upper[1:], kd_bounds=(lower[0], upper[0]),
+    )
+
+    # Widening the Smax bound gives the same optimum and profile as the
+    # well-resolved titration and changes the full-fit RSS used by the F-test.
+    np.testing.assert_allclose(limits, [0.4569949173, 0.5535645939], rtol=1e-5)
+
+
+def test_steady_state_kd_profile_stops_at_upper_fit_bound(titration):
+    concentrations, signal = titration
+    lower, upper = [1e-4, 0.5], [0.52, 10.0]
+    fit, _, [prediction] = fit_steady_state_one_site(
+        [signal], [concentrations], [0.5, 4.8], lower, upper,
+    )
+    target = get_desired_rss(signal, prediction, signal.size, len(fit))
+
+    low_kd, high_kd = steady_state_one_site_asymmetric_ci95(
+        fit[0], [signal], [concentrations], fit[1:],
+        lower[1:], upper[1:], target, kd_bounds=(lower[0], upper[0]),
+    )
+
+    assert low_kd == pytest.approx(0.4569949173, rel=1e-5)
+    assert np.isnan(high_kd)
+
+
+def test_steady_state_saturation_has_no_lower_crossing():
+    concentrations = np.geomspace(1.0, 30.0, 10)
+    noise = np.random.default_rng(6).normal(0.0, 0.07, concentrations.size)
+    signal = steady_state_one_site(concentrations, 5.0, 0.012) + noise
+
+    fitter = fit_titration(concentrations, signal)
+    row = fitter.fit_params_ss.iloc[0]
+
+    assert np.isnan(row["Kd_min95"])
+    assert row["Kd_max95"] == pytest.approx(0.0589685904, rel=1e-5)
+
+
+def test_steady_state_zero_concentration_allows_zero_kd_bound(titration):
+    concentrations, signal = titration
+    fitter = fit_titration(np.r_[0.0, concentrations], np.r_[0.0, signal])
+
+    row = fitter.fit_params_ss.iloc[0]
+    assert fitter.low_bounds[0] == 0
+    assert 0 < row["Kd_min95"] < row["Kd [µM]"] < row["Kd_max95"]
+
+
+def two_group_titration(signal_model, amplitudes, shape, *, scale=1.0, excluded=(), **options):
+    concentrations = np.geomspace(0.008, 90.0, 30) * scale
+    rng = np.random.default_rng(92)
+    signals = [
+        signal_model(concentrations, *group, *shape) + rng.normal(0, 0.026, concentrations.size)
+        for group in amplitudes
+    ]
+    return fit_titration(
+        np.tile(concentrations, 2), np.concatenate(signals),
+        smax_id=np.repeat([0, 1], concentrations.size).tolist(), excluded=excluded, **options,
+    )
+
+
+def assert_shared_interval(fitter, name, expected):
+    interval = fitter.fit_params_ss[[f"{name}_min95", f"{name}_max95"]].to_numpy()
+    np.testing.assert_allclose(interval, [expected] * len(interval), rtol=1e-4)
+
+
+def test_two_site_noncooperative_profiles_kd():
+    fitter = two_group_titration(
+        steady_state_two_site, [(3.7, 7.2), (7.5, 10.2)], [0.48], model="two_site",
+    )
+
+    assert_shared_interval(fitter, "Kd", [0.46360028, 0.50252707])
+    assert "sigma_min95" not in fitter.fit_params_ss
+
+
+@pytest.mark.parametrize("scale", [1., 1e-4], ids=["regular-kd", "low-kd"])
+def test_two_site_cooperative_profiles_kd_and_sigma(scale):
+    fitter = two_group_titration(
+        steady_state_two_site_cooperative, [(3.7, 7.2), (7.5, 10.2)], [0.48 * scale, 0.24],
+        scale=scale, model="two_site", fit_sigma=True,
+    )
+
+    assert_shared_interval(fitter, "Kd", np.array([0.47164368, 0.49834051]) * scale)
+    assert_shared_interval(fitter, "sigma", [0.22604417, 0.24893520])
+
+
+def test_cooperative_profiles_relax_nuisance_sigma_but_keep_its_own_profile_bounds():
+    fitter = two_group_titration(
+        steady_state_two_site_cooperative, [(3.7, 7.2), (7.5, 10.2)], [0.48, 0.24],
+        model="two_site", fit_sigma=True,
+    )
+    lower, upper = fitter.low_bounds.copy(), fitter.high_bounds.copy()
+    lower[1], upper[1] = 0.236, 0.239
+
+    intervals = _steady_state_asymmetric_ci95(
+        fit_steady_state_two_site, fitter.signal_ss, fitter.lig_conc_lst_per_id,
+        fitter.params, lower, upper, ("Kd", "sigma"), fit_sigma=True,
+    )
+
+    np.testing.assert_allclose([intervals["Kd_min95"], intervals["Kd_max95"]],
+                               [0.47164368, 0.49834051], rtol=1e-4)
+    assert np.isnan(intervals["sigma_min95"]) and np.isnan(intervals["sigma_max95"])
+    assert (lower[1], upper[1]) == (0.236, 0.239)
+
+
+@pytest.mark.parametrize(
+    "excluded,expected_kd1,expected_kd2",
+    [
+        ((), [0.07765035, 0.08387217], [6.75261321, 7.30491964]),
+        ((4,), [0.07730169, 0.08357885], [6.74159204, 7.29210740]),
+    ],
+)
+def test_heterogeneous_ligand_profiles_each_kd(excluded, expected_kd1, expected_kd2):
+    fitter = two_group_titration(
+        steady_state_two_site_heterogeneous_ligand, [(5.8,), (7.2,)], [0.08, 7.0, 0.4],
+        excluded=excluded, model="two_site_heterogeneous_ligand",
+    )
+
+    assert_shared_interval(fitter, "Kd1", expected_kd1)
+    assert_shared_interval(fitter, "Kd2", expected_kd2)
+    if excluded:
+        assert np.isnan(fitter.signal_ss_fit[0][excluded[0] - 1])

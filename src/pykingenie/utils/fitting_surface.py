@@ -26,9 +26,9 @@ from .signal_surface import (
     solve_bivalent_analyte_dissociation,
 )
 
-from .math import get_rss
+from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale
+from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
 
 from .math import single_exponential
 
@@ -455,6 +455,9 @@ def fit_steady_state_two_site(
     fixed_Kd=False,
     Kd_value=None,
     fit_sigma=False,
+    *,
+    fixed_sigma=False,
+    sigma_value=None,
 ):
     """
     Fit a two-site steady-state binding model with optional cooperativity.
@@ -469,6 +472,7 @@ def fit_steady_state_two_site(
     - fixed_Kd=False, fit_sigma=True : [Kd, sigma, Rmax_PL_1, Rmax_LPL_1, ...]
     - fixed_Kd=True,  fit_sigma=False: [Rmax_PL_1, Rmax_LPL_1, ...]
     - fixed_Kd=True,  fit_sigma=True : [sigma, Rmax_PL_1, Rmax_LPL_1, ...]
+    - remove sigma from the vector when fit_sigma=True and fixed_sigma=True
 
     Parameters
     ----------
@@ -487,7 +491,11 @@ def fit_steady_state_two_site(
     Kd_value : float, optional
         Value to use when fixed_Kd=True.
     fit_sigma : bool, optional
-        If True, fit sigma as a shared parameter.
+        If True, use the cooperative model with a shared sigma.
+    fixed_sigma : bool, optional
+        Keep sigma fixed in the cooperative model.
+    sigma_value : float, optional
+        Value of sigma when fixed.
 
     Returns
     -------
@@ -508,13 +516,6 @@ def fit_steady_state_two_site(
     for _k, _n in enumerate(_lengths):
         _offsets[_k + 1] = _offsets[_k] + _n
 
-    # Number of leading shared parameters before per-trace Rmax pairs.
-    _start = 0
-    if not fixed_Kd:
-        _start += 1
-    if fit_sigma:
-        _start += 1
-
     def fit_fx(dummyVariable, *args):
         """Evaluate the two-site steady-state binding model for the optimizer."""
         _ = dummyVariable
@@ -526,8 +527,8 @@ def fit_steady_state_two_site(
 
         sigma = None
         if fit_sigma:
-            sigma = args[idx]
-            idx += 1
+            sigma = sigma_value if fixed_sigma else args[idx]
+            idx += not fixed_sigma
 
         out = np.empty(_total)
         for _k, C in enumerate(ligand_lst):
@@ -675,61 +676,176 @@ def fit_steady_state_two_site_heterogeneous_ligand(
 
 
 
+def _relaxed_steady_state_bounds(low_bounds, high_bounds, high_limits=np.inf):
+    """Widen numerical bounds fivefold within the model's physical limits."""
+    lower = np.array([expand_low_bound(bound, factor=5) for bound in low_bounds])
+    upper = np.minimum([expand_high_bound(bound, factor=5) for bound in high_bounds], high_limits)
+    return lower, upper
+
+
+def _steady_state_log_bounds(estimate, bounds):
+    lower, upper = bounds
+    # When zero is allowed, the log search can approach it to machine precision
+    # relative to the estimate without evaluating singular models at zero.
+    positive_floor = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
+    return np.log([lower if lower > 0 else positive_floor, upper])
+
+
+def _steady_state_profile_limits(rss_at, estimate, bounds, rss_desired):
+    """Find the first bracketed RSS threshold crossing on each side of a fit."""
+    limits = np.full(2, np.nan)
+    if not np.isfinite(rss_desired) or rss_desired <= 0:
+        return limits
+
+    log_estimate = np.log(estimate)
+
+    def rss_excess(log_value):
+        value = estimate if log_value == log_estimate else np.clip(np.exp(log_value), *bounds)
+        return rss_at(value) - rss_desired
+
+    best_excess = rss_excess(log_estimate)
+    if not np.isfinite(best_excess) or best_excess > 0:
+        return limits
+
+    for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
+        inner = log_estimate
+        # Step outward by at most a factor of two before refining the crossing.
+        n_steps = int(np.ceil(abs(bound - log_estimate) / np.log(2)))
+        for outer in np.linspace(log_estimate, bound, n_steps + 1)[1:]:
+            try:
+                if rss_excess(outer) >= 0:
+                    root = brentq(rss_excess, *sorted((inner, outer)))
+                    limits[side] = np.clip(np.exp(root), *bounds)
+                    break
+            except (RuntimeError, ValueError):
+                # Failed constrained refits cannot establish a confidence limit.
+                break
+            inner = outer
+
+    return limits
+
+
 def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, initial_parameters,
-                                          low_bounds, high_bounds, rss_desired):
+                                          low_bounds, high_bounds, rss_desired=None, *, kd_bounds=None):
     """
-    Calculate the asymmetric confidence interval for the steady-state signal.
-    
+    Calculate a profile-RSS 95% confidence interval for one-site steady-state Kd.
+
     Parameters
     ----------
     kd_estimated : float
-        Estimated Kd value.
+        Positive Kd from the full fit.
     signal_lst : list
-        List of signals to fit, each signal is a numpy array.
+        Observed steady-state signals for each Smax group.
     ligand_lst : list
-        List of ligand concentrations, each concentration is a numpy array.
+        Ligand concentrations for each Smax group.
     initial_parameters : list
-        Initial guess for the parameters (without the Kd!).
-    low_bounds : list
-        Lower bounds for the parameters (without the Kd!).
-    high_bounds : list
-        Upper bounds for the parameters (without the Kd!).
-    rss_desired : float
-        Maximum residual sum of squares.
+        Former starting values for Smax, retained for compatibility. The
+        optimum Smax at fixed Kd is calculated directly.
+    low_bounds, high_bounds : list
+        Final fit bounds for each Smax, excluding Kd. They are widened
+        fivefold for the profile.
+    rss_desired : float, optional
+        Residual sum of squares at the confidence threshold. By default,
+        compute the F-test threshold from the fit with widened Smax bounds.
+    kd_bounds : tuple of float, optional
+        Final fit bounds for Kd. The lower bound can be zero and the upper
+        bound must be finite. If omitted, use the historical search range
+        from kd_estimated / 50000 to kd_estimated * 50000.
 
     Returns
     -------
     np.ndarray
-        95% asymmetric confidence interval for the Kd value [lower_bound, upper_bound].
+        Lower and upper Kd limits, with NaN on any side where the search
+        reaches its bound before crossing the threshold.
     """
-    # Pre-concatenate the static reference signal once
-    _all_signal_ref = concat_signal_lst(signal_lst)
+    if kd_bounds is None:
+        kd_bounds = (kd_estimated / 5e4, kd_estimated * 5e4)
+    kd_lower, kd_upper = kd_bounds
+    if not (0 <= kd_lower <= kd_estimated <= kd_upper < np.inf and kd_estimated > 0):
+        raise ValueError("Kd bounds must be finite, nonnegative, and contain the positive estimate.")
 
-    def f_to_optimize(Kd):
-        """Measure the fit's RSS difference from the confidence-limit target."""
+    lower, upper = _relaxed_steady_state_bounds(low_bounds, high_bounds)
+    groups = [
+        (np.asarray(signal, dtype=float), np.asarray(conc, dtype=float), lo, hi)
+        for signal, conc, lo, hi in zip(signal_lst, ligand_lst, lower, upper, strict=True)
+    ]
 
-        _, _, fit_vals = fit_steady_state_one_site(signal_lst, ligand_lst,
-                                                  initial_parameters,
-                                                  low_bounds,
-                                                  high_bounds,
-                                                  fixed_Kd = True,
-                                                  Kd_value = Kd)
+    def rss_at(kd):
+        rss = 0.0
+        for signal, concentrations, lo, hi in groups:
+            # At fixed Kd, the signal is linear in each group's independent Smax.
+            basis = steady_state_one_site(concentrations, 1.0, kd)
+            basis_norm = np.dot(basis, basis)
+            if basis_norm == 0:
+                residual = signal
+            else:
+                smax = np.clip(np.dot(basis, signal) / basis_norm, lo, hi)
+                residual = signal - smax * basis
+            rss += np.dot(residual, residual)
+        return rss
 
-        rss = get_rss(_all_signal_ref, concat_signal_lst(fit_vals))
+    if rss_desired is None:
+        n_points = sum(map(len, signal_lst))
+        n_params = 1 + len(groups)
+        if n_points <= n_params:
+            return np.full(2, np.nan)
+        log_bounds = _steady_state_log_bounds(kd_estimated, kd_bounds)
+        baseline = minimize_scalar(lambda log_kd: rss_at(np.exp(log_kd)),
+                                   bounds=log_bounds, method='bounded', options={'xatol': 1e-11})
+        # Check the original estimate and the bounds too, since bounded
+        # minimization only evaluates points in the interior.
+        candidates = np.clip(np.exp([baseline.x, *log_bounds]), *kd_bounds)
+        kd_estimated = min([kd_estimated, *candidates], key=rss_at)
+        rss_desired = rss_p(rss_at(kd_estimated), n_points, n_params, 0.05)
 
-        return np.abs(rss - rss_desired)
+    return _steady_state_profile_limits(rss_at, kd_estimated, kd_bounds, rss_desired)
 
-    boundsMin = np.array([kd_estimated/5e4,kd_estimated])
-    boundsMax = np.array([kd_estimated,kd_estimated*5e4])
 
-    kd_min95 = minimize_scalar(f_to_optimize, bounds=boundsMin,method='bounded')
-    kd_max95 = minimize_scalar(f_to_optimize, bounds=boundsMax,method='bounded')
+def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
+                                  profile_names, *, high_limits=np.inf, **fit_options):
+    """Profile the leading named parameters with the original model and relaxed nuisance bounds."""
+    observed = concat_signal_lst(signal_lst)
+    kwargs = dict(signal_lst=signal_lst, ligand_lst=ligand_lst, **fit_options)
+    intervals = {}
 
-    kd_min95, kd_max95 = kd_min95.x, kd_max95.x
+    for index, name in enumerate(profile_names):
+        limits = np.full(2, np.nan)
+        if observed.size > len(params):
+            bounds = (low_bounds[index], high_bounds[index])
+            lower, upper = _relaxed_steady_state_bounds(low_bounds, high_bounds, high_limits)
+            lower[index], upper[index] = bounds
 
-    ci95 = np.array([kd_min95, kd_max95])
+            try:
+                best, _, fitted = fit_model(initial_parameters=np.clip(params, lower, upper),
+                                            low_bounds=lower, high_bounds=upper, **kwargs)
+            except (RuntimeError, ValueError):
+                # Leave the fitted values available if the optional profile fails.
+                pass
+            else:
+                rss_best = get_rss(observed, concat_signal_lst(fitted))
+                target = rss_p(rss_best, observed.size, len(params), 0.05)
+                free = np.arange(len(params)) != index
+                free_lower, free_upper = lower[free], upper[free]
+                refits = {best[index]: (rss_best, best[free])}
 
-    return ci95
+                def rss_at(value):
+                    if value not in refits:
+                        nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
+                        fitted_params, _, predictions = fit_model(
+                            initial_parameters=np.clip(refits[nearest][1], free_lower, free_upper),
+                            low_bounds=free_lower, high_bounds=free_upper,
+                            **kwargs, **{f'fixed_{name}': True, f'{name}_value': value},
+                        )
+                        rss = get_rss(observed, concat_signal_lst(predictions))
+                        refits[value] = rss, fitted_params
+                    return refits[value][0]
+
+                limits = _steady_state_profile_limits(rss_at, best[index], bounds, target)
+
+        intervals[f'{name}_min95'], intervals[f'{name}_max95'] = limits
+
+    return intervals
+
 
 def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              initial_parameters, low_bounds, high_bounds,
