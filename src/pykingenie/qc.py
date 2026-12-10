@@ -43,57 +43,79 @@ class PreFitQCConfig:
     association_min_signal_to_noise : float
         Minimum association end divided by point-to-point noise for evaluating
         equilibrium, and minimum rise divided by noise for timing association.
+        Default is ``30.0``.
     equilibrium_max_slope : float
         Maximum absolute normalised association slope after its noise allowance.
+        Default is ``0.5``.
     steady_state_min_concentrations : int
         Minimum distinct concentrations that pass equilibrium when any curve
-        is excluded for failing to level off.
+        is excluded for failing to level off. Default is ``3``.
     steady_state_saturation_ratio : float
         Minimum ratio of lowest- to highest-dose plateaus for a group to be
-        saturated.
+        saturated. Default is ``0.95`` (95%).
     fast_association_min_points : int
         If every timed association reaches half its response in fewer points,
-        block kinetics unless the dissociation exception applies.
+        block kinetics unless the dissociation exception applies. Default is ``5``.
     fast_association_exception_loss_fraction : float
         Minimum fraction of the association end lost by a highest-dose trace
         that passes fast-dissociation QC for the fast-association exception.
+        Default is ``0.5`` (50%).
     fast_dissociation_min_points : int
         Minimum points before half the observed loss for a decay to clear the
         timing cutoff. The slow-phase check starts after four times this count.
+        Default is ``5``.
     fast_dissociation_min_signal_to_noise : float
         Minimum loss divided by dissociation noise for evaluating fast decay.
+        Default is ``30.0``.
     fast_dissociation_min_loss_fraction : float
         Minimum fraction of the association end lost for a fast decay to warn.
+        Default is ``0.5`` (50%).
     fast_dissociation_slow_phase_loss_fraction : float
         Minimum late loss as a fraction of the association end that clears
-        a fast decay because a slow phase remains.
+        a fast decay because a slow phase remains. Default is ``0.1`` (10%).
     dose_order_min_concentration_ratio : float
         Minimum ratio of highest to comparison dose. Must be greater than 1.
+        Default is ``2.0``.
     dose_order_window_fraction : float
         Fraction of the shortest usable dissociation duration to compare.
+        Default is ``0.5`` (50%).
     dose_order_response_tolerance : float
         Tolerated deficit as a fraction of the absolute lower-dose response.
-    rising_dissociation_early_window, rising_dissociation_late_window : tuple
-        Time windows for the early and late medians used to measure a rise.
+        Default is ``0.12`` (12%).
+    rising_dissociation_early_window : tuple of float
+        Time window for the early dissociation median used to measure a rise.
+        Default is ``(0.05, 0.20)`` (5%–20% of the phase).
+    rising_dissociation_late_window : tuple of float
+        Time window for the late dissociation median used to measure a rise.
+        Default is ``(0.75, 0.95)`` (75%–95% of the phase).
     rising_dissociation_noise_multiplier : float
-        Minimum rise as a multiple of dissociation noise.
+        Minimum rise as a multiple of dissociation noise. Default is ``5.0``.
     rising_dissociation_response_fraction : float
-        Minimum rise as a fraction of the association end.
-    below_baseline_window : tuple
+        Minimum rise as a fraction of the association end. Default is ``0.10`` (10%).
+    below_baseline_window : tuple of float
         Late dissociation time window used to check for a drop below baseline.
+        Default is ``(0.75, 0.95)`` (75%–95% of the phase).
     below_baseline_noise_multiplier : float
         Minimum drop below baseline as a multiple of dissociation noise.
+        Default is ``10.0``.
     below_baseline_response_fraction : float
         Minimum drop as a fraction of the association end above baseline.
+        Default is ``0.10`` (10%).
     weak_association_min_signal_to_noise : float
         Minimum rise divided by noise for a highest-dose association to clear
-        the weak association gate.
-    weak_association_rise_window, weak_association_noise_window : tuple
-        Association time windows for the late rise median and lagged noise.
+        the weak association gate. Default is ``25.0``.
+    weak_association_rise_window : tuple of float
+        Association time window for the late response median used to measure the rise.
+        Default is ``(0.75, 0.95)`` (75%–95% of the phase).
+    weak_association_noise_window : tuple of float
+        Association time window from which to select pairs for lagged noise.
+        Default is ``(0.05, 0.95)`` (5%–95% of the phase).
     weak_association_noise_lag_seconds : float
         Target time between observed samples used to estimate lagged noise.
+        Default is ``1.0`` second.
     weak_association_noise_lag_tolerance_seconds : float
         Maximum distance from the target lag for an observed pair to count.
+        Default is ``0.25`` seconds.
     """
 
     association_min_signal_to_noise: float = 30.0
@@ -159,24 +181,25 @@ class PostFitQCConfig:
     bounds_relative_tolerance : float
         Relative distance from a fitted parameter to its bound, as a fraction
         of the absolute bound. Applies to both kinetics and steady-state
-        parameter-bound diagnostics.
+        parameter-bound diagnostics. Default is ``0.01`` (1%).
     rmse_warn_threshold_percent : float
-        Phase nRMSE at or above which the phase warns.
+        Phase nRMSE at or above which the phase warns. Default is ``5.0`` percent.
     rmse_fail_threshold_percent : float or None
         Phase nRMSE strictly above which the phase fails. ``None`` enables
-        warnings only for this check.
+        warnings only for this check. Default is ``10.0`` percent.
     rmse_min_response : float
         A phase is unscored if its association response span is at or below this
-        value, in response units.
+        value, in response units. Default is ``0.0``.
     rmse_min_signal_to_noise : float
         A phase is unscored if the association span divided by phase residual
         noise is below this cutoff. Set to 0 to skip the noise requirement.
+        Default is ``20.0``.
     rmse_min_flagged_curve_fraction : float
         Minimum fraction of scored curves that must fail for the fit to fail on
-        nRMSE, or warn or fail for it to warn on nRMSE.
+        nRMSE, or warn or fail for it to warn on nRMSE. Default is ``0.5`` (50%).
     dissociation_fraction_threshold : float
         The highest dose must lose more than this fraction of its dissociation
-        start signal to clear the upper-limit warning.
+        start signal to clear the upper-limit warning. Default is ``0.05`` (5%).
     """
 
     bounds_relative_tolerance: float = 0.01
