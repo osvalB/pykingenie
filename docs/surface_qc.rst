@@ -13,13 +13,11 @@ two-site models, heterogeneous ligand, and bivalent analyte.
 What counts as a curve
 ----------------------
 
-**One SCK run with eight selected positive-concentration injections has eight
-QC curves.** The injections share a continuous time axis on the same sensor.
-Each injection contributes its own association trace and its paired dissociation,
-if present. In MCK, each selected association and its paired dissociation also
-count as one curve. Repeated injections at the same concentration count
-separately. A phase is the association or dissociation of one curve. Curve and
-trace numbers in QC tables start at 1 and follow the order stored on the fitter.
+**In both MCK and SCK, one association and its paired dissociation count as
+one curve.** An association without a dissociation also counts as one curve.
+Injections or replicates at the same concentration count separately. A phase
+is the association or dissociation of one curve. Curve and trace numbers in QC
+tables start at 1 and follow the order stored on the fitter.
 
 ``generate_fittings()`` groups the selected rows by sample, keeps only positive
 concentrations, and orders the curves by association start time. It creates no
@@ -361,10 +359,7 @@ Dataset RMSE decision
 Count a curve once if at least one phase is scored. Its worst scored phase
 sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
 If both phases are unscored, the curve is excluded from the denominator.
-Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``. In an
-SCK run with eight selected injections, ``N = 8`` and ``T = 4`` if all eight
-have at least one scored phase. If only three injections are scored, ``N = 3``
-and ``T = 2``.
+Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``.
 
 .. list-table::
    :header-rows: 1
