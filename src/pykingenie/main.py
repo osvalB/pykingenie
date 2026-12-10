@@ -1,6 +1,7 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
 from dataclasses import replace
+from typing import Literal
 import warnings
 
 import pandas as pd
@@ -21,9 +22,17 @@ from .solution_exp import SolutionBasedExp
 
 
 # Added with AI assistance.
-def _updated_qc_config(config, expected_type, changes):
-    if not isinstance(config, expected_type):
-        raise TypeError(f"config must be a {expected_type.__name__}")
+def _updated_qc_config(current, config, default, changes):
+    if config is False and changes:
+        raise ValueError("Pass False alone to disable QC")
+    if config is None:
+        config = default if current is False and changes else current
+    if config is False:
+        return False
+    if config is True:
+        config = default
+    if not isinstance(config, type(default)):
+        raise TypeError(f"config must be a {type(default).__name__} or a boolean")
     return replace(config, **changes) if changes else config
 
 
@@ -34,16 +43,19 @@ class KineticsAnalyzer:
     _prefit_qc = _DEFAULT_PREFIT_QC
     _postfit_qc = _DEFAULT_POSTFIT_QC
 
-    def __init__(self, *, prefit_qc: PreFitQCConfig | None = None, postfit_qc: PostFitQCConfig | None = None):
+    def __init__(self, *, prefit_qc: PreFitQCConfig | bool | None = True,
+                 postfit_qc: PostFitQCConfig | bool | None = True):
         """
         Initialize the KineticsAnalyzer instance.
 
         Parameters
         ----------
-        prefit_qc : PreFitQCConfig, optional
-            Surface pre-fit settings. Omit to use the defaults.
-        postfit_qc : PostFitQCConfig, optional
-            Surface post-fit settings. Omit to use the defaults.
+        prefit_qc : PreFitQCConfig or bool, optional
+            Surface pre-fit settings. Omit or pass True to use the default
+            settings. Pass False to disable pre-fit QC.
+        postfit_qc : PostFitQCConfig or bool, optional
+            Surface post-fit settings. Omit or pass True to run post-fit QC
+            with the default settings. Pass False to disable post-fit QC.
 
         Attributes
         ----------
@@ -60,43 +72,59 @@ class KineticsAnalyzer:
         self.experiment_names = []
         self.fittings         = {}
         self.fittings_names   = []
+        self._postfit_qc_results = {}
         self.set_prefit_qc(prefit_qc)
         self.set_postfit_qc(postfit_qc)
 
     @property
-    def prefit_qc(self) -> PreFitQCConfig:
-        """Current surface pre-fit QC settings."""
+    def prefit_qc(self) -> PreFitQCConfig | Literal[False]:
+        """Current surface pre-fit settings, or False when disabled."""
         return self._prefit_qc
 
     @property
-    def postfit_qc(self) -> PostFitQCConfig:
-        """Current surface post-fit QC settings."""
+    def postfit_qc(self) -> PostFitQCConfig | Literal[False]:
+        """Current surface post-fit settings, or False when disabled."""
         return self._postfit_qc
 
+    @property
+    def postfit_qc_results(self) -> dict:
+        """Post-fit QC verdicts by fitting name from the latest kinetic submission.
+
+        The dictionary is empty until a submission runs post-fit QC. Changing
+        the post-fit settings clears previous verdicts. Use
+        ``classify_kinetics_fits()`` to evaluate existing active fits.
+        """
+        return getattr(self, '_postfit_qc_results', {})
+
     # Added with AI assistance.
-    def set_prefit_qc(self, config: PreFitQCConfig | None = None, **changes) -> PreFitQCConfig:
+    def set_prefit_qc(self, config: PreFitQCConfig | bool | None = None,
+                      **changes) -> PreFitQCConfig | Literal[False]:
         """Set and return the pre-fit QC configuration for this analyzer.
 
         Pass a ``PreFitQCConfig`` to replace the configuration, or pass field
-        values as keyword arguments to update the current configuration. With
-        both, apply the overrides to the supplied configuration. Pass
-        ``PreFitQCConfig()`` to restore the defaults.
+        values as keyword arguments to update it. Pass ``False`` alone to
+        disable QC or ``True`` to enable it with defaults. Field overrides
+        apply to the supplied configuration, or to the defaults when enabling
+        QC from a disabled state.
         """
-        current = self.prefit_qc if config is None else config
-        self._prefit_qc = _updated_qc_config(current, PreFitQCConfig, changes)
+        self._prefit_qc = _updated_qc_config(self.prefit_qc, config, _DEFAULT_PREFIT_QC, changes)
         return self._prefit_qc
 
     # Added with AI assistance.
-    def set_postfit_qc(self, config: PostFitQCConfig | None = None, **changes) -> PostFitQCConfig:
+    def set_postfit_qc(self, config: PostFitQCConfig | bool | None = None,
+                       **changes) -> PostFitQCConfig | Literal[False]:
         """Set and return the post-fit QC configuration for this analyzer.
 
         Pass a ``PostFitQCConfig`` to replace the configuration, or pass field
-        values as keyword arguments to update the current configuration. With
-        both, apply the overrides to the supplied configuration. Pass
-        ``PostFitQCConfig()`` to restore the defaults.
+        values as keyword arguments to update it. Pass ``False`` alone to
+        disable QC or ``True`` to enable it with defaults. Field overrides
+        apply to the supplied configuration, or to the defaults when enabling
+        QC from a disabled state. Changing the settings clears stored verdicts.
         """
-        current = self.postfit_qc if config is None else config
-        self._postfit_qc = _updated_qc_config(current, PostFitQCConfig, changes)
+        updated = _updated_qc_config(self.postfit_qc, config, _DEFAULT_POSTFIT_QC, changes)
+        if updated != self.postfit_qc:
+            self._postfit_qc_results = {}
+        self._postfit_qc = updated
         return self._postfit_qc
 
     def delete_experiment(self, experiment_names):
@@ -235,6 +263,7 @@ class KineticsAnalyzer:
         """
         self.fittings       = {}
         self.fittings_names = []
+        self._postfit_qc_results = {}
 
         return None
 
@@ -252,6 +281,7 @@ class KineticsAnalyzer:
         if fitting_name in self.fittings_names:
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
+            self.postfit_qc_results.pop(fitting_name, None)
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
         return None
@@ -639,7 +669,7 @@ class KineticsAnalyzer:
 
         return messages
 
-    def check_dissociation_fraction(self, threshold=None):
+    def check_dissociation_fraction(self, threshold=None, *, _fitting_names=None):
         """
         Check that the highest concentration of each surface fitting dissociates measurably.
 
@@ -676,12 +706,14 @@ class KineticsAnalyzer:
             If threshold is not between 0 and 1.
         """
         if threshold is None:
-            threshold = self.postfit_qc.dissociation_fraction_threshold
+            config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+            threshold = config.dissociation_fraction_threshold
         if not 0 < threshold < 1:
             raise ValueError("threshold must be a fraction between 0 and 1, got " + repr(threshold))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             df = self.fittings[name].get_dissociated_fractions()
@@ -743,7 +775,7 @@ class KineticsAnalyzer:
         ValueError
             If min_points is less than 1 or min_signal_to_noise is not positive.
         """
-        config = self.prefit_qc
+        config = self.prefit_qc or _DEFAULT_PREFIT_QC
         if min_points is None:
             min_points = config.fast_dissociation_min_points
         if min_signal_to_noise is None:
@@ -796,7 +828,8 @@ class KineticsAnalyzer:
 
             Values that were not calculated are None.
         """
-        return {name: dissociation_dose_order(fit, self.prefit_qc)
+        config = self.prefit_qc or _DEFAULT_PREFIT_QC
+        return {name: dissociation_dose_order(fit, config)
                 for name, fit in self.fittings.items() if isinstance(fit, KineticsFitter)}
 
     def classify_fittings(self):
@@ -807,6 +840,7 @@ class KineticsAnalyzer:
         submit_steady_state_fitting and submit_kinetics_fitting use it to skip the
         fittings that do not allow the requested fit. See ``PreFitQCConfig``
         and ``set_prefit_qc()`` to change the default thresholds below.
+        Returns an empty dictionary when pre-fit QC is disabled.
 
         The fast-association exception requires a highest-dose trace that both
         loses at least half of its signal and passes the fast-dissociation check.
@@ -899,6 +933,8 @@ class KineticsAnalyzer:
               tolerance, or 'not_evaluated').
         """
         config = self.prefit_qc
+        if config is False:
+            return {}
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()
 
@@ -1006,7 +1042,7 @@ class KineticsAnalyzer:
             Only used when fitting_model='two_to_one'. If True, fit a shared
             cooperativity factor (sigma). Default is False.
         force : bool, optional
-            Fit all the fittings and curves, whatever their classification. Default is False.
+            Bypass pre-fit QC and curve exclusions for this submission. Default is False.
 
         Returns
         -------
@@ -1019,7 +1055,7 @@ class KineticsAnalyzer:
         if fitting_model not in ['one_to_one', 'two_to_one'] + heterogeneous_ligand_models:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        classification = {} if force else self.classify_fittings()
+        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
@@ -1102,8 +1138,11 @@ class KineticsAnalyzer:
         """
         Fit models to surface-based kinetics data.
 
-        Fittings that classify_fittings flags as 'kinetics_blocked' are not fitted. They
-        are returned as failed, with a warning.
+        Fittings that pre-fit QC flags as 'kinetics_blocked' are skipped and
+        returned as failed, with a warning. After each successful surface fit,
+        post-fit QC records a verdict in ``postfit_qc_results``. The successful
+        and failed lists describe fitting outcomes regardless of post-fit verdicts.
+        Each QC stage can be disabled independently on the analyzer.
 
         Parameters
         ----------
@@ -1138,8 +1177,8 @@ class KineticsAnalyzer:
             still be computed later with ``fit_single_exponentials()``. Ignored by
             the other models. Default is True.
         force : bool, optional
-            Fit all the fittings, whatever their classification. Useful for data with a
-            fast and a slow dissociation, which can be flagged as too fast. Default is False.
+            Bypass pre-fit QC for this submission. Post-fit QC still runs when
+            enabled. Default is False.
 
         Returns
         -------
@@ -1156,8 +1195,10 @@ class KineticsAnalyzer:
 
         successful_fits = []
         failed_fits = []
+        self._postfit_qc_results = {}
 
-        not_allowed = set() if force else self._fittings_not_allowed(self.classify_fittings(), 'kinetics')
+        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
+        not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         for name, kf in self.fittings.items():
 
             if name in not_allowed:
@@ -1202,11 +1243,19 @@ class KineticsAnalyzer:
                     kf.fit_bivalent_analyte_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0)
 
                 kf.create_fitting_bounds_table()
-                successful_fits.append(kf)
-
-            except Exception as e:
-
+            except Exception:
                 failed_fits.append(kf)
+                continue
+
+            successful_fits.append(kf)
+            if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
+                try:
+                    verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
+                except Exception as error:
+                    verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+                if verdict is None:
+                    verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
+                self._postfit_qc_results[name] = verdict
 
         return successful_fits, failed_fits
 
@@ -1344,7 +1393,7 @@ class KineticsAnalyzer:
 
         return matrices
 
-    def check_parameter_bounds(self, kind='kinetics', threshold=None):
+    def check_parameter_bounds(self, kind='kinetics', threshold=None, *, _fitting_names=None):
         """
         Flag surface fits whose parameters ended up at a fitting bound.
 
@@ -1385,12 +1434,14 @@ class KineticsAnalyzer:
         if kind not in attributes:
             raise ValueError("kind must be 'kinetics' or 'steady_state', got " + repr(kind))
         if threshold is None:
-            threshold = self.postfit_qc.bounds_relative_tolerance
+            config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+            threshold = config.bounds_relative_tolerance
         if not 0 < threshold < np.inf:
             raise ValueError("threshold must be a positive number, got " + repr(threshold))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             bounds = getattr(self.fittings[name], attributes[kind], None)
             if bounds is None:
                 continue
@@ -1485,7 +1536,7 @@ class KineticsAnalyzer:
         return results
 
     def check_kinetics_fit_rmse(self, threshold_percent=None, min_response=None,
-                                fail_threshold_percent=..., min_signal_to_noise=None):
+                                fail_threshold_percent=..., min_signal_to_noise=None, *, _fitting_names=None):
         """
         Check the residual error of the active kinetics fit, per trace and fitted step.
 
@@ -1537,7 +1588,7 @@ class KineticsAnalyzer:
             negative, if fail_threshold_percent is below threshold_percent, or if any of
             them is not finite.
         """
-        config = self.postfit_qc
+        config = self.postfit_qc or _DEFAULT_POSTFIT_QC
         if threshold_percent is None:
             threshold_percent = config.rmse_warn_threshold_percent
         if fail_threshold_percent is ...:
@@ -1557,7 +1608,8 @@ class KineticsAnalyzer:
             raise ValueError("min_signal_to_noise must be finite and nonnegative, got " + repr(min_signal_to_noise))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             traces = kinetics_fit_errors(
@@ -1574,17 +1626,24 @@ class KineticsAnalyzer:
 
         return results
 
-    def classify_kinetics_fits(self):
+    def classify_kinetics_fits(self, *, fitting_names=None):
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
         Combines check_parameter_bounds, check_kinetics_fit_rmse and
         check_dissociation_fraction using this analyzer's ``postfit_qc``
-        configuration. Run it after submit_kinetics_fitting. The verdicts
-        below describe the default limits.
+        configuration. ``submit_kinetics_fitting()`` invokes it automatically
+        for each successful surface fit. Call it directly to evaluate active
+        fits. It returns an empty dictionary when post-fit QC is disabled.
+        The verdicts below describe the default limits.
 
         A 'pass' does not guarantee that the binding model is correct. A wrong model can
         fit the data well, for example a one-to-one model fitted to two binding phases.
+
+        Parameters
+        ----------
+        fitting_names : iterable of str, optional
+            Names to classify. Omit to classify all active kinetic fits.
 
         Returns
         -------
@@ -1607,16 +1666,16 @@ class KineticsAnalyzer:
               for 'pass'.
         """
         config = self.postfit_qc
+        if config is False:
+            return {}
         fail_threshold = config.rmse_fail_threshold_percent
         flagged_fraction = config.rmse_min_flagged_curve_fraction
         flagged_amount = 'half' if flagged_fraction == 0.5 else f'{flagged_fraction * 100:g}%'
-        bounds = self.check_parameter_bounds()
-        fractions = self.check_dissociation_fraction()
+        bounds = self.check_parameter_bounds(_fitting_names=fitting_names)
+        fractions = self.check_dissociation_fraction(_fitting_names=bounds)
 
         results = {}
-        for name, errors in self.check_kinetics_fit_rmse().items():
-            if name not in bounds:
-                continue
+        for name, errors in self.check_kinetics_fit_rmse(_fitting_names=bounds).items():
             fail, warn = [], []
             upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
 

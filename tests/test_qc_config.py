@@ -259,3 +259,143 @@ def test_configured_rmse_noise_cutoff_can_be_overridden_for_a_diagnostic():
     assert analyzer.classify_kinetics_fits()['sample']['reasons'] == ['the fit error could not be evaluated']
     assert analyzer.check_kinetics_fit_rmse(min_signal_to_noise=0)['sample']['flag'] == 'pass'
     assert analyzer.postfit_qc.rmse_min_signal_to_noise == 1000
+
+
+def simulated_submission(fit, monkeypatch):
+    """Let the submitter evaluate the fit's supplied predictions and bounds."""
+    model = Mock()
+    monkeypatch.setattr(fit, 'fit_one_site_assoc_and_disso', model)
+    monkeypatch.setattr(fit, 'create_fitting_bounds_table', Mock())
+    return model
+
+
+@pytest.mark.parametrize('single_cycle', [False, True])
+def test_postfit_qc_runs_by_default_and_keeps_converged_failures(single_cycle, monkeypatch):
+    fit = fitted_example([12], single_cycle=single_cycle)
+    analyzer = with_fit(fit)
+    model = simulated_submission(fit, monkeypatch)
+    assert analyzer.postfit_qc_results == {}
+
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([fit], [])
+    assert analyzer.postfit_qc_results == {
+        'sample': {'flag': 'fail', 'reasons': ['fit error above 10% in at least half of the curves']},
+    }
+    assert analyzer.classify_kinetics_fits() == analyzer.postfit_qc_results
+
+    model.side_effect = RuntimeError('optimizer stopped')
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([], [fit])
+    assert analyzer.postfit_qc_results == {}
+
+
+def test_prefit_can_be_disabled_for_both_surface_submissions(monkeypatch):
+    fit = fitted_example([0])
+    fit.assoc_lst = [np.zeros_like(TIME)]
+    analyzer = with_fit(fit, prefit_qc=False)
+    assert analyzer.prefit_qc is False
+    assert analyzer.classify_fittings() == {}
+    assert 'sample' in analyzer.check_fast_decay()
+    assert 'sample' in analyzer.check_dose_order_inversion()
+
+    prefit = Mock(side_effect=AssertionError('pre-fit QC is disabled'))
+    monkeypatch.setattr(analyzer, 'classify_fittings', prefit)
+    steady_state = Mock()
+    monkeypatch.setattr(fit, 'fit_steady_state_one_site', steady_state)
+    model = simulated_submission(fit, monkeypatch)
+
+    analyzer.submit_steady_state_fitting()
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([fit], [])
+    assert analyzer.postfit_qc_results['sample']['flag'] == 'warn'
+    model.assert_called_once()
+    steady_state.assert_called_once()
+    prefit.assert_not_called()
+
+
+def test_postfit_can_be_disabled_independently_of_prefit(monkeypatch):
+    fit = fitted_example([12])
+    analyzer = with_fit(fit, postfit_qc=False)
+    assert analyzer.postfit_qc is False
+    assert analyzer.classify_kinetics_fits() == {}
+    assert analyzer.check_kinetics_fit_rmse()['sample']['flag'] == 'fail'
+    assert analyzer.check_dissociation_fraction()['sample']['flag'] == 'pass'
+    assert analyzer.check_parameter_bounds()['sample']['flag'] == 'pass'
+
+    model = simulated_submission(fit, monkeypatch)
+    postfit = Mock(side_effect=AssertionError('post-fit QC is disabled'))
+    monkeypatch.setattr(analyzer, 'classify_kinetics_fits', postfit)
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([fit], [])
+    assert analyzer.postfit_qc_results == {}
+
+    analyzer.set_prefit_qc(fast_association_min_points=7)
+    with pytest.warns(UserWarning, match='association is too fast'):
+        assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([], [fit])
+    model.assert_called_once()
+    postfit.assert_not_called()
+
+
+def test_prefit_force_still_runs_postfit_and_skips_previous_fits(monkeypatch):
+    current = fitted_example([12])
+    previous = fitted_example([0])
+    analyzer = with_fit(current, prefit_qc=PreFitQCConfig(fast_association_min_points=7))
+    analyzer.add_fitting(previous, 'previous')
+    simulated_submission(current, monkeypatch)
+    simulated_submission(previous, monkeypatch).side_effect = RuntimeError('optimizer stopped')
+
+    assert analyzer.submit_kinetics_fitting(force=True, compute_k_obs=False) == ([current], [previous])
+    assert set(analyzer.postfit_qc_results) == {'sample'}
+    assert analyzer.postfit_qc_results['sample']['flag'] == 'fail'
+    assert analyzer.classify_kinetics_fits(fitting_names=['previous']) == {
+        'previous': {'flag': 'pass', 'reasons': []},
+    }
+
+
+def test_unavailable_postfit_qc_warns_and_keeps_fits(monkeypatch):
+    no_bounds = surface_fit([ASSOCIATION], [np.linspace(100, 85, len(TIME))])
+    error = fitted_example([0])
+    good = fitted_example([0])
+    analyzer = with_fit(no_bounds)
+    analyzer.add_fitting(error, 'error')
+    analyzer.add_fitting(good, 'good')
+    classify = analyzer.classify_kinetics_fits
+
+    def evaluate(fitting_names):
+        if fitting_names == ('error',):
+            raise ValueError('bad prediction window')
+        return classify(fitting_names=fitting_names)
+
+    monkeypatch.setattr(analyzer, 'classify_kinetics_fits', evaluate)
+    for fit in (no_bounds, error, good):
+        simulated_submission(fit, monkeypatch)
+
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([no_bounds, error, good], [])
+    verdicts = analyzer.postfit_qc_results
+    assert verdicts['sample'] == {
+        'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds'],
+    }
+    assert verdicts['error'] == {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated: bad prediction window']}
+    assert verdicts['good'] == {'flag': 'pass', 'reasons': []}
+
+
+def test_qc_setters_disable_reenable_and_clear_previous_verdicts(monkeypatch):
+    fit = fitted_example([0])
+    analyzer = with_fit(fit, prefit_qc=True, postfit_qc=True)
+    simulated_submission(fit, monkeypatch)
+    analyzer.submit_kinetics_fitting(compute_k_obs=False)
+    assert analyzer.postfit_qc_results['sample']['flag'] == 'pass'
+    assert analyzer.set_prefit_qc(False) is False
+    assert analyzer.set_prefit_qc() is False
+    assert analyzer.set_prefit_qc(fast_association_min_points=4).fast_association_min_points == 4
+    assert analyzer.set_prefit_qc(True) == PreFitQCConfig()
+
+    with pytest.raises(ValueError, match='False alone'):
+        analyzer.set_postfit_qc(False, rmse_min_response=1)
+    assert analyzer.postfit_qc_results
+    assert analyzer.set_postfit_qc(False) is False
+    assert analyzer.postfit_qc_results == {}
+    assert analyzer.set_postfit_qc(True, rmse_min_response=1).rmse_min_response == 1
+    analyzer.submit_kinetics_fitting(compute_k_obs=False)
+    assert analyzer.postfit_qc_results
+    analyzer.add_fitting(fit, 'sample')
+    assert analyzer.postfit_qc_results == {}
+    analyzer.submit_kinetics_fitting(compute_k_obs=False)
+    analyzer.init_fittings()
+    assert analyzer.postfit_qc_results == {}

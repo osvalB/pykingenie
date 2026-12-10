@@ -64,6 +64,10 @@ The default fit is 1:1. Use `fitting_model` to select mass transport, induced fi
 
 ### Configure surface QC
 
+Both QC stages run by default. Pre-fit QC checks eligibility before surface fitting. Each successful kinetic fit gets a separate verdict and reasons in `analysis.postfit_qc_results`, keyed by fitting name. A fit that converges stays in the successful-fit list even if its QC verdict is `fail`.
+
+Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
+
 Adjust the thresholds on an analyzer before submitting fits or classifying results.
 
 ```python
@@ -71,7 +75,7 @@ analysis.set_prefit_qc(weak_association_min_signal_to_noise=30, dose_order_respo
 analysis.set_postfit_qc(rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
 ```
 
-Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. [QC configuration fields](src/pykingenie/qc.py)
+Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. Standalone diagnostics are available with their defaults when a QC stage is disabled. [QC configuration fields](src/pykingenie/qc.py)
 
 ## Fit a solution experiment
 
