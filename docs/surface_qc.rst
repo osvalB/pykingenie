@@ -13,16 +13,24 @@ two-site models, heterogeneous ligand, and bivalent analyte.
 What counts as a curve
 ----------------------
 
-A curve is one selected association trace at one concentration and its paired
-dissociation, if present. One SCK injection is one curve. Replicates at the same
-concentration are separate curves. A phase is the association or dissociation of
-one curve. Curve and trace numbers in QC tables start at 1 and follow the order
-stored on the fitter.
+**One SCK run with eight selected positive-concentration injections has eight
+QC curves.** The injections share a continuous time axis on the same sensor.
+Each injection contributes its own association trace and its paired dissociation,
+if present. In MCK, each selected association and its paired dissociation also
+count as one curve. Repeated injections at the same concentration count
+separately. A phase is the association or dissociation of one curve. Curve and
+trace numbers in QC tables start at 1 and follow the order stored on the fitter.
 
 ``generate_fittings()`` groups the selected rows by sample, keeps only positive
 concentrations, and orders the curves by association start time. It creates no
-fitter for a sample with zero qualifying curves. For all QC decisions, the mode
-is the fitter's ``is_single_cycle`` value.
+fitter for a sample with zero qualifying curves.
+
+How the fitter selects MCK or SCK rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The fitter's ``is_single_cycle`` flag selects which rules apply to the existing
+set of curves. A generated fitter sets the flag using the curve selection and
+the association start times.
 
 .. list-table::
    :header-rows: 1
@@ -30,8 +38,8 @@ is the fitter's ``is_single_cycle`` value.
 
    * - Input
      - Mode used by QC
-   * - Generated fitter with one selected curve
-     - SCK, including an experiment acquired as MCK.
+   * - Generated fitter with exactly one qualifying curve in the selection
+     - SCK rules for that curve, including a curve from an MCK experiment.
    * - Generated fitter with two or more selected curves and any association
        start time strictly greater than 1 second
      - SCK.
@@ -266,11 +274,12 @@ or are skipped, the result is ``kinetics_possible``.
 One-curve and missing-phase cases
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* **One generated curve.** Steady-state is blocked. Kinetic QC uses the
-  single curve as the highest dose and as the final SCK injection. Its
-  points to half are measured from its first association sample. Dose order
-  is skipped. Each applicable highest-dose or final-injection rule can
-  block on that curve alone.
+* **Exactly one curve selected for a generated fitter.** The fitter applies
+  SCK rules and blocks steady-state fitting. Kinetic QC checks the selected
+  curve as both the highest dose and the latest selected injection. Points to
+  half are measured from the first association sample. Dose order is skipped.
+  Each applicable highest-dose or final-injection rule can block on that curve
+  alone.
 * **One directly constructed MCK curve.** The steady-state cases are given
   above. Kinetic QC uses zero as the association timing start level. The
   only curve is the highest dose. Dose order is skipped because there is
@@ -352,7 +361,10 @@ Dataset RMSE decision
 Count a curve once if at least one phase is scored. Its worst scored phase
 sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
 If both phases are unscored, the curve is excluded from the denominator.
-Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``.
+Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``. In an
+SCK run with eight selected injections, ``N = 8`` and ``T = 4`` if all eight
+have at least one scored phase. If only three injections are scored, ``N = 3``
+and ``T = 2``.
 
 .. list-table::
    :header-rows: 1
