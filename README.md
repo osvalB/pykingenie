@@ -62,6 +62,17 @@ After the kinetic fit, `analysis.classify_kinetics_fits()` flags each dataset as
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
+### Configure surface QC
+
+Adjust the thresholds on an analyzer before submitting fits or classifying results.
+
+```python
+analysis.set_prefit_qc(weak_association_min_signal_to_noise=30, dose_order_response_tolerance=0.15)
+analysis.set_postfit_qc(rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
+```
+
+Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. [QC configuration fields](src/pykingenie/qc.py)
+
 ## Fit a solution experiment
 
 ```python
