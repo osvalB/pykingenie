@@ -32,6 +32,11 @@ def fitting_data_fingerprint(fitter):
                 _hash_array(digest, trace)
         else:
             _hash_array(digest, value)
+    # Preserve the original fingerprint format for inputs without explicit cycles.
+    cycle_id = getattr(fitter, 'cycle_id', None)
+    if cycle_id is not None:
+        digest.update(b'cycle_id')
+        digest.update(repr(tuple(cycle_id)).encode('utf-8'))
     return digest.hexdigest()
 
 

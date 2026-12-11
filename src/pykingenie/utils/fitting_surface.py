@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from .processing import concat_signal_lst, detect_time_list_continuos
+from .processing import association_state_flags, concat_signal_lst
 
 from .signal_surface import (
     steady_state_one_site,
@@ -26,9 +26,9 @@ from .signal_surface import (
     solve_bivalent_analyte_dissociation,
 )
 
-from .math import get_rss
+from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale
+from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
 
 from .math import single_exponential
 
@@ -172,7 +172,7 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     return s0s
 
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                        assoc_mask_lst=None):
+                                        assoc_mask_lst=None, *, cycle_id=None):
     """
     Guess the initial signal only for the association traces that need it.
 
@@ -193,14 +193,19 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         Boolean array per association trace, True for the points to use (see
         trim_masks). Default uses every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
         Initial signal guess for each association trace, None where it is not used.
     """
     # This function is AI generated.
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
-    needed = [i for i, continuos in enumerate(continuos_time) if not continuos]
+    starts_empty, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
+    needed = np.flatnonzero(~(starts_empty | chained)).tolist()
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -455,9 +460,11 @@ def fit_steady_state_two_site(
     fixed_Kd=False,
     Kd_value=None,
     fit_sigma=False,
+    *,
+    fixed_sigma=False,
+    sigma_value=None,
 ):
-    """
-    Fit a two-site steady-state binding model with optional cooperativity.
+    """Fit a two-site steady-state binding model with optional cooperativity.
 
     Model parameters are one shared Kd and, for each trace, two response terms:
     Rmax_PL (singly-bound state) and Rmax_LPL (doubly-bound state).
@@ -469,6 +476,7 @@ def fit_steady_state_two_site(
     - fixed_Kd=False, fit_sigma=True : [Kd, sigma, Rmax_PL_1, Rmax_LPL_1, ...]
     - fixed_Kd=True,  fit_sigma=False: [Rmax_PL_1, Rmax_LPL_1, ...]
     - fixed_Kd=True,  fit_sigma=True : [sigma, Rmax_PL_1, Rmax_LPL_1, ...]
+    - remove sigma from the vector when fit_sigma=True and fixed_sigma=True
 
     Parameters
     ----------
@@ -487,14 +495,19 @@ def fit_steady_state_two_site(
     Kd_value : float, optional
         Value to use when fixed_Kd=True.
     fit_sigma : bool, optional
-        If True, fit sigma as a shared parameter.
+        If True, use the cooperative model with a shared sigma.
+    fixed_sigma : bool, optional
+        Keep sigma fixed in the cooperative model.
+    sigma_value : float, optional
+        Value of sigma when fixed.
 
     Returns
     -------
-    list
-        Fitted parameters.
-    np.ndarray
-        Covariance matrix of the fitted parameters.
+    numpy.ndarray
+        Fitted parameters in the order described above, with fixed values
+        omitted.
+    numpy.ndarray
+        Covariance matrix in the same parameter order.
     list
         Fitted values for each trace, same dimensions as signal_lst.
     """
@@ -508,15 +521,21 @@ def fit_steady_state_two_site(
     for _k, _n in enumerate(_lengths):
         _offsets[_k + 1] = _offsets[_k] + _n
 
-    # Number of leading shared parameters before per-trace Rmax pairs.
-    _start = 0
-    if not fixed_Kd:
-        _start += 1
-    if fit_sigma:
-        _start += 1
-
     def fit_fx(dummyVariable, *args):
-        """Evaluate the two-site steady-state binding model for the optimizer."""
+        """Evaluate the two-site steady-state model for the optimizer.
+
+        Parameters
+        ----------
+        dummyVariable : object
+            Unused independent variable required by the curve-fitting interface.
+        *args : float
+            Free shape parameters followed by each trace's two response amplitudes.
+
+        Returns
+        -------
+        numpy.ndarray
+            Predicted responses concatenated in the order of the input traces.
+        """
         _ = dummyVariable
 
         idx = 0
@@ -526,8 +545,8 @@ def fit_steady_state_two_site(
 
         sigma = None
         if fit_sigma:
-            sigma = args[idx]
-            idx += 1
+            sigma = sigma_value if fixed_sigma else args[idx]
+            idx += not fixed_sigma
 
         out = np.empty(_total)
         for _k, C in enumerate(ligand_lst):
@@ -675,61 +694,362 @@ def fit_steady_state_two_site_heterogeneous_ligand(
 
 
 
-def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, initial_parameters,
-                                          low_bounds, high_bounds, rss_desired):
+# At most three attempts, relative to the final fit bounds.
+_STEADY_STATE_AMPLITUDE_FACTORS = (5, 50, 1000)
+
+
+def _relaxed_steady_state_bounds(low_bounds, high_bounds, *, amplitude_start,
+                                 amplitude_factor, high_limits=np.inf):
+    """Widen nuisance bounds for one profile attempt.
+
+    Parameters
+    ----------
+    low_bounds, high_bounds : array_like
+        Final lower and upper fit bounds in parameter order.
+    amplitude_start : int
+        Index of the first response amplitude. Earlier parameters use a factor
+        of five.
+    amplitude_factor : int
+        Widening factor for response amplitudes, relative to their final bounds.
+    high_limits : float or array_like, optional
+        Physical upper limits applied after widening. Defaults to infinity.
+
+    Returns
+    -------
+    lower, upper : numpy.ndarray
+        Widened bounds in the same parameter order.
     """
-    Calculate the asymmetric confidence interval for the steady-state signal.
-    
+    factors = np.full(len(low_bounds), 5)
+    factors[amplitude_start:] = amplitude_factor
+    lower = np.array([expand_low_bound(bound, factor) for bound, factor in zip(low_bounds, factors)])
+    upper = np.minimum([expand_high_bound(bound, factor) for bound, factor in zip(high_bounds, factors)],
+                       high_limits)
+    return lower, upper
+
+
+def _steady_state_log_bounds(estimate, bounds):
+    """Convert a positive parameter search range to log scale.
+
+    Parameters
+    ----------
+    estimate : float
+        Positive fitted value.
+    bounds : tuple of float
+        Lower and upper bounds in the parameter's original units.
+
+    Returns
+    -------
+    numpy.ndarray
+        Logarithms of the two search endpoints. A zero lower bound is replaced
+        with a small positive floor relative to the estimate.
+    """
+    lower, upper = bounds
+    # When zero is allowed, the log search can approach it to machine precision
+    # relative to the estimate without evaluating singular models at zero.
+    positive_floor = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
+    return np.log([lower if lower > 0 else positive_floor, upper])
+
+
+def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
+    """Find the first usable RSS threshold crossing on each side.
+
+    Parameters
+    ----------
+    profile_at : callable
+        Accepts a parameter value and returns its refitted RSS and a Boolean
+        indicating whether any response amplitude is at a bound.
+    estimate : float
+        Positive reference estimate for that parameter.
+    bounds : tuple of float
+        Lower and upper search bounds in the parameter's original units.
+    rss_desired : float
+        Target residual sum of squares for the confidence endpoints.
+
+    Returns
+    -------
+    limits : numpy.ndarray
+        Lower and upper endpoints. A side without a usable crossing is NaN.
+    amplitude_blocked : bool
+        Whether a response amplitude bound prevented a usable crossing or
+        restricted the reference fit.
+    """
+    limits = np.full(2, np.nan)
+    if not np.isfinite(rss_desired) or rss_desired <= 0:
+        return limits, False
+
+    log_estimate = np.log(estimate)
+
+    def trial(log_value):
+        """Evaluate a trial value against the RSS threshold.
+
+        Parameters
+        ----------
+        log_value : float
+            Logarithm of the trial parameter value.
+
+        Returns
+        -------
+        excess : float
+            Refitted RSS minus the threshold.
+        amplitude_at_bound : bool
+            Whether a response amplitude reached a bound at this trial.
+        """
+        value = estimate if log_value == log_estimate else np.clip(np.exp(log_value), *bounds)
+        rss, amplitude_at_bound = profile_at(value)
+        return rss - rss_desired, amplitude_at_bound
+
+    best_excess, reference_at_bound = trial(log_estimate)
+    if not np.isfinite(best_excess) or best_excess > 0:
+        return limits, False
+    if reference_at_bound:
+        return limits, True
+
+    amplitude_blocked = False
+    for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
+        inner = log_estimate
+        # Step outward by at most a factor of two before refining the crossing.
+        n_steps = int(np.ceil(abs(bound - log_estimate) / np.log(2)))
+        for outer in np.linspace(log_estimate, bound, n_steps + 1)[1:]:
+            try:
+                excess, amplitude_at_bound = trial(outer)
+                if excess >= 0:
+                    root = brentq(lambda value: trial(value)[0], *sorted((inner, outer)))
+                    # A bracket endpoint can be beyond both the crossing and
+                    # the amplitude bound. Check the amplitude at the root.
+                    _, amplitude_at_bound = trial(root)
+                    if not amplitude_at_bound:
+                        limits[side] = np.clip(np.exp(root), *bounds)
+                    amplitude_blocked |= amplitude_at_bound
+                    break
+                if amplitude_at_bound:
+                    amplitude_blocked = True
+                    break
+            except (RuntimeError, ValueError):
+                # Failed constrained refits cannot establish a confidence limit.
+                break
+            inner = outer
+
+    return limits, amplitude_blocked
+
+
+def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, initial_parameters,
+                                          low_bounds, high_bounds, rss_desired=None, *, kd_bounds=None):
+    """
+    Calculate a profile-RSS 95% confidence interval for one-site steady-state Kd.
+
     Parameters
     ----------
     kd_estimated : float
-        Estimated Kd value.
+        Positive Kd from the full fit.
     signal_lst : list
-        List of signals to fit, each signal is a numpy array.
+        Observed steady-state signals for each Smax group.
     ligand_lst : list
-        List of ligand concentrations, each concentration is a numpy array.
+        Ligand concentrations for each Smax group.
     initial_parameters : list
-        Initial guess for the parameters (without the Kd!).
-    low_bounds : list
-        Lower bounds for the parameters (without the Kd!).
-    high_bounds : list
-        Upper bounds for the parameters (without the Kd!).
-    rss_desired : float
-        Maximum residual sum of squares.
+        Former starting values for Smax, retained for compatibility. The
+        optimum Smax at fixed Kd is calculated directly.
+    low_bounds, high_bounds : list
+        Final fit bounds for each Smax, excluding Kd. Profile refits widen
+        these bounds by factors of 5, 50, and at most 1000 as needed.
+    rss_desired : float, optional
+        Residual sum of squares at the confidence threshold. By default,
+        compute the F-test threshold from the fit with widened Smax bounds.
+    kd_bounds : tuple of float, optional
+        Final fit bounds for Kd. The lower bound can be zero and the upper
+        bound must be finite. If omitted, use the historical search range
+        from kd_estimated / 50000 to kd_estimated * 50000.
 
     Returns
     -------
     np.ndarray
-        95% asymmetric confidence interval for the Kd value [lower_bound, upper_bound].
+        Lower and upper Kd limits, with NaN on any side where a Kd or Smax
+        bound prevents an RSS threshold crossing.
     """
-    # Pre-concatenate the static reference signal once
-    _all_signal_ref = concat_signal_lst(signal_lst)
+    if kd_bounds is None:
+        kd_bounds = (kd_estimated / 5e4, kd_estimated * 5e4)
+    kd_lower, kd_upper = kd_bounds
+    if not (0 <= kd_lower <= kd_estimated <= kd_upper < np.inf and kd_estimated > 0):
+        raise ValueError("Kd bounds must be finite, nonnegative, and contain the positive estimate.")
 
-    def f_to_optimize(Kd):
-        """Measure the fit's RSS difference from the confidence-limit target."""
+    groups = [(np.asarray(signal, dtype=float), np.asarray(conc, dtype=float))
+              for signal, conc in zip(signal_lst, ligand_lst, strict=True)]
+    n_points = sum(map(len, signal_lst))
+    n_params = 1 + len(groups)
+    if rss_desired is None and n_points <= n_params:
+        return np.full(2, np.nan)
 
-        _, _, fit_vals = fit_steady_state_one_site(signal_lst, ligand_lst,
-                                                  initial_parameters,
-                                                  low_bounds,
-                                                  high_bounds,
-                                                  fixed_Kd = True,
-                                                  Kd_value = Kd)
+    for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+        lower, upper = _relaxed_steady_state_bounds(
+            low_bounds, high_bounds, amplitude_start=0, amplitude_factor=amplitude_factor,
+        )
 
-        rss = get_rss(_all_signal_ref, concat_signal_lst(fit_vals))
+        def profile_at(kd):
+            """Fit each response amplitude at fixed Kd.
 
-        return np.abs(rss - rss_desired)
+            Parameters
+            ----------
+            kd : float
+                Positive dissociation constant in the input concentration units.
 
-    boundsMin = np.array([kd_estimated/5e4,kd_estimated])
-    boundsMax = np.array([kd_estimated,kd_estimated*5e4])
+            Returns
+            -------
+            rss : float
+                Total residual sum of squares across response groups.
+            amplitude_at_bound : bool
+                Whether the optimal amplitude reaches or would exceed a bound.
+            """
+            rss = 0.0
+            amplitude_at_bound = False
+            for (signal, concentrations), lo, hi in zip(groups, lower, upper, strict=True):
+                # At fixed Kd, each group's Smax is a linear fit.
+                basis = steady_state_one_site(concentrations, 1.0, kd)
+                basis_norm = np.dot(basis, basis)
+                if basis_norm == 0:
+                    residual = signal
+                else:
+                    unconstrained_smax = np.dot(basis, signal) / basis_norm
+                    smax = np.clip(unconstrained_smax, lo, hi)
+                    residual = signal - smax * basis
+                    amplitude_at_bound |= unconstrained_smax <= lo or unconstrained_smax >= hi
+                rss += np.dot(residual, residual)
+            return rss, amplitude_at_bound
 
-    kd_min95 = minimize_scalar(f_to_optimize, bounds=boundsMin,method='bounded')
-    kd_max95 = minimize_scalar(f_to_optimize, bounds=boundsMax,method='bounded')
+        rss_target = rss_desired
+        if rss_target is None:
+            def rss_at(kd):
+                """Evaluate the bounded amplitude fit at a fixed Kd.
 
-    kd_min95, kd_max95 = kd_min95.x, kd_max95.x
+                Parameters
+                ----------
+                kd : float
+                    Trial dissociation constant in the input concentration units.
 
-    ci95 = np.array([kd_min95, kd_max95])
+                Returns
+                -------
+                float
+                    Residual sum of squares with the amplitudes refitted.
+                """
+                return profile_at(kd)[0]
 
-    return ci95
+            log_bounds = _steady_state_log_bounds(kd_estimated, kd_bounds)
+            baseline = minimize_scalar(lambda log_kd: rss_at(np.exp(log_kd)),
+                                       bounds=log_bounds, method='bounded', options={'xatol': 1e-11})
+            # Check the original estimate and the bounds too, since bounded
+            # minimization only evaluates points in the interior.
+            candidates = np.clip(np.exp([baseline.x, *log_bounds]), *kd_bounds)
+            kd_estimated = min([kd_estimated, *candidates], key=rss_at)
+            rss_target = rss_p(rss_at(kd_estimated), n_points, n_params, 0.05)
+
+        limits, amplitude_blocked = _steady_state_profile_limits(
+            profile_at, kd_estimated, kd_bounds, rss_target,
+        )
+        if not amplitude_blocked:
+            break
+
+    return limits
+
+
+def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
+                                  profile_names, *, amplitude_start, high_limits=np.inf,
+                                  **fit_options):
+    """Compute 95% RSS-profile intervals with relaxed nuisance bounds.
+
+    Parameters
+    ----------
+    fit_model : callable
+        Fits the full or constrained model and returns parameters, covariance,
+        and predicted responses. It accepts fixed-parameter flags and values
+        for each name in profile_names.
+    signal_lst, ligand_lst : list of numpy.ndarray
+        Observed steady-state responses and their concentrations by group.
+    params, low_bounds, high_bounds : array_like
+        Final fit values and bounds in the model's parameter order.
+    profile_names : sequence of str
+        Names of the leading parameters to profile, in parameter-vector order.
+    amplitude_start : int
+        Zero-based index of the first response amplitude in the full vector.
+    high_limits : float or array_like, optional
+        Physical upper limits on widened nuisance bounds. Defaults to infinity.
+    **fit_options : dict
+        Extra arguments forwarded to the model fitter.
+
+    Returns
+    -------
+    dict of str to float
+        Lower and upper endpoints under the keys ``<name>_min95`` and
+        ``<name>_max95``. A side without a usable crossing is NaN.
+    """
+    observed = concat_signal_lst(signal_lst)
+    kwargs = dict(signal_lst=signal_lst, ligand_lst=ligand_lst, **fit_options)
+    intervals = {}
+
+    for index, name in enumerate(profile_names):
+        limits = np.full(2, np.nan)
+        if observed.size > len(params):
+            bounds = (low_bounds[index], high_bounds[index])
+            free = np.arange(len(params)) != index
+            # Removing the profiled parameter shifts the trailing amplitude block.
+            amplitudes = slice(amplitude_start - 1, None)
+            start = params
+            for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+                lower, upper = _relaxed_steady_state_bounds(
+                    low_bounds, high_bounds, amplitude_start=amplitude_start,
+                    amplitude_factor=amplitude_factor, high_limits=high_limits,
+                )
+                lower[index], upper[index] = bounds
+
+                try:
+                    best, _, fitted = fit_model(initial_parameters=np.clip(start, lower, upper),
+                                                low_bounds=lower, high_bounds=upper, **kwargs)
+                except (RuntimeError, ValueError):
+                    # An optional reference refit must not discard the fit.
+                    break
+
+                rss_best = get_rss(observed, concat_signal_lst(fitted))
+                target = rss_p(rss_best, observed.size, len(params), 0.05)
+                free_lower, free_upper = lower[free], upper[free]
+                refits = {best[index]: (rss_best, best[free])}
+
+                def profile_at(value):
+                    """Refit the nuisance parameters at a fixed profile value.
+
+                    Parameters
+                    ----------
+                    value : float
+                        Trial value in the profiled parameter's original units.
+
+                    Returns
+                    -------
+                    rss : float
+                        Residual sum of squares of the constrained refit.
+                    amplitude_at_bound : bool
+                        Whether any refitted amplitude is at a bound.
+                    """
+                    if value not in refits:
+                        nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
+                        fitted_params, _, predictions = fit_model(
+                            initial_parameters=np.clip(refits[nearest][1], free_lower, free_upper),
+                            low_bounds=free_lower, high_bounds=free_upper,
+                            **kwargs, **{f'fixed_{name}': True, f'{name}_value': value},
+                        )
+                        rss = get_rss(observed, concat_signal_lst(predictions))
+                        refits[value] = rss, fitted_params
+                    rss, fitted_params = refits[value]
+                    # The numerical solver can stop just inside an active bound.
+                    response = fitted_params[amplitudes]
+                    at_lower = np.isclose(response, free_lower[amplitudes], rtol=1e-6, atol=1e-12)
+                    at_upper = np.isclose(response, free_upper[amplitudes], rtol=1e-6, atol=1e-12)
+                    return rss, bool(np.any(at_lower | at_upper))
+
+                limits, amplitude_blocked = _steady_state_profile_limits(profile_at, best[index], bounds, target)
+                if not amplitude_blocked:
+                    break
+                start = best
+
+        intervals[f'{name}_min95'], intervals[f'{name}_max95'] = limits
+
+    return intervals
+
 
 def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              initial_parameters, low_bounds, high_bounds,
@@ -738,7 +1058,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              fixed_t0=True,
                              fixed_Kd=False, Kd_value=None,
                              fixed_koff=False, koff_value=None,
-                             mask_lst=None):
+                             mask_lst=None, *, disso_time_lst=None, cycle_id=None, guess_s0_at=None):
     """
     Global fit to a list of association traces - one-to-one binding model.
 
@@ -774,6 +1094,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         Boolean array per trace, True for the points to fit (see trim_masks).
         The model is still evaluated at every point. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+    disso_time_lst : sequence of array_like, optional
+        Dissociation times on the same clock as association. Supply these with
+        cycle IDs to propagate binding state while fitting only association.
+    guess_s0_at : int, optional
+        Estimate the starting signal at this trace if a previous injection
+        was omitted.
+
     Returns
     -------
     list
@@ -787,6 +1118,22 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
 
     # Start each trace at time zero, as the joint fit does. t0 then shifts the
     # start of the association from the first time point, not from absolute zero.
+    chained = [False] * len(time_lst)
+    s0_guesses = [0.0] * len(time_lst)
+    if cycle_id is not None:
+        if disso_time_lst is None:
+            raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
+        starts_empty, chained = association_state_flags(time_lst, disso_time_lst, cycle_id)
+        s0_guesses = initial_signal_guesses_where_needed(
+            time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst, cycle_id=cycle_id)
+        if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
+            trace = slice(guess_s0_at, guess_s0_at + 1)
+            mask = None if mask_lst is None else mask_lst[trace]
+            s0_guesses[guess_s0_at], = guess_initial_signal(
+                time_lst[trace], signal_lst[trace], mask_lst=mask)
+        for i, empty in enumerate(starts_empty):
+            if empty and i != guess_s0_at:
+                s0_guesses[i] = 0.0
     time_lst = [np.array(t) - np.min(t) for t in time_lst]
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
@@ -807,11 +1154,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         t0 = args[2 - sum([fixed_Kd, fixed_koff])] if not fixed_t0 else 0
 
         out = np.empty(_total)
+        prev_disso_end = 0.0
         for i in range(_n_traces):
             t            = time_lst[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            out[_offsets[i]:_offsets[i + 1]] = one_site_association_analytical(t,0,s_max,Koff,Kd,analyte_conc,t0)
+            s0 = prev_disso_end if chained[i] and i != guess_s0_at else s0_guesses[i]
+            predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
+            out[_offsets[i]:_offsets[i + 1]] = predicted
+            if cycle_id is not None:
+                duration = disso_time_lst[i][-1] - disso_time_lst[i][0]
+                prev_disso_end = predicted[-1] * np.exp(-Koff * duration)
         return out
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
@@ -954,7 +1307,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_Kd=False, Kd_value=None,
                                  fixed_koff=False, koff_value=None,
                                  s0_guesses=None,
-                                 assoc_mask_lst=None, disso_mask_lst=None):
+                                 assoc_mask_lst=None, disso_mask_lst=None,
+                                 *, cycle_id=None, guess_s0_at=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one binding model.
     
@@ -1001,6 +1355,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+    guess_s0_at : int, optional
+        Estimate the starting signal from the observations at this injection.
+        Used when a preceding injection is omitted during leave-one-out.
+
     Returns
     -------
     list
@@ -1012,8 +1374,6 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
     """
-    # Set a flag for the association that was done after a dissociation step
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1027,14 +1387,21 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc,disso_time_lst)
+    starts_empty, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     # Edited with AI assistance: the guess is used only for traces that are not
     # continuous in time, and can be passed in when the same data is refitted many
     # times (the confidence intervals refit it about a hundred times).
     if s0_guesses is None:
         s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                         assoc_mask_lst=assoc_mask_lst)
+                                                         assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
+    if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
+        s0_guesses = list(s0_guesses)
+        trace = slice(guess_s0_at, guess_s0_at + 1)
+        mask = None if assoc_mask_lst is None else assoc_mask_lst[trace]
+        s0_guesses[guess_s0_at], = guess_initial_signal(
+            assoc_time_lst[trace], assoc_signal_lst[trace], mask_lst=mask)
+
     s0s = s0_guesses
 
     # Pre-compute slice boundaries for output array
@@ -1083,12 +1450,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if np.logical_or(i == 0, initial_signal_at_zero[i]) and continuos_time[i]:
-                s0, chained = 0, False
-            elif continuos_time[i]:
-                s0, chained = prev_disso_end, True
+            if i == guess_s0_at:
+                s0, carries_state = s0s[i], False
+            elif starts_empty[i]:
+                s0, carries_state = 0.0, False
+            elif chained[i]:
+                s0, carries_state = prev_disso_end, True
             else:
-                s0, chained = s0s[i], False
+                s0, carries_state = s0s[i], False
 
             # Same arithmetic as one_site_association_analytical and
             # one_site_dissociation_analytical
@@ -1105,7 +1474,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             out[_d_offsets[i]:_d_offsets[i + 1]] = y_disso
 
             prev_disso_end = y_disso[-1]
-            terms.append((tau, rate, s_eq, s0, chained, decay, s0_d, decay_d, s_max))
+            terms.append((tau, rate, s_eq, s0, carries_state, decay, s0_d, decay_d, s_max))
 
         _last.update(args=args, out=out, terms=terms)
         return out, terms
@@ -1123,7 +1492,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         jac = np.zeros((_total, len(args)))
         prev_disso_grad = None
 
-        for i, (tau, rate, s_eq, s0, chained, decay, s0_d, decay_d, s_max) in enumerate(terms):
+        for i, (tau, rate, s_eq, s0, carries_state, decay, s0_d, decay_d, s_max) in enumerate(terms):
             analyte_conc = analyte_conc_lst[i]
             i_t0   = start + smax_idx[i] if not fixed_t0 else None
             i_smax = start + smax_idx[i] + n_t0s if shared_smax else start + i + n_t0s
@@ -1132,7 +1501,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
             # Association: d/dp [s_eq + (s0 - s_eq) * exp(-rate * (t - t0))]
             block = jac[rows_a]
-            if chained:
+            if carries_state:
                 np.multiply(decay[:, None], prev_disso_grad, out=block)
             amplitude = (s0 - s_eq) * decay
             block[:, i_smax] += (1 - decay) * (analyte_conc / (analyte_conc + Kd))
@@ -1189,7 +1558,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  fit_sigma=False,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, cycle_id=None,
+                                 fixed_sigma=False, sigma_value=None):
     """
     Global fit to association and dissociation traces - two-site binding model.
 
@@ -1202,6 +1572,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
       [Kd, koff, (t0...), (Rmax_PL, Rmax_LPL)...]
     - fixed_Kd=False, fixed_koff=False, fit_sigma=True:
       [Kd, koff, sigma, (t0...), (Rmax_PL, Rmax_LPL)...]
+
+    Omit any fixed parameter from the input vector and its bounds.
 
     Parameters
     ----------
@@ -1237,6 +1609,10 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         Value of koff to use if fixed_koff is True.
     fit_sigma : bool, optional
         If True, fit sigma as a shared parameter for cooperativity, default is False.
+    fixed_sigma : bool, optional
+        Use the cooperative model with sigma fixed to ``sigma_value``.
+    sigma_value : float, optional
+        Positive value of sigma when ``fixed_sigma`` is True.
     fit_initial_state_at : int, optional
         Association index at which to fit a new starting state. Appends the
         fraction of bound ligand and the fraction of that ligand that is doubly bound.
@@ -1245,6 +1621,11 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
+
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
 
     Returns
     -------
@@ -1262,8 +1643,11 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
 
-    # Set a flag for associations that start from near-zero time.
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
+    if fixed_sigma and (sigma_value is None or not np.isfinite(sigma_value) or sigma_value <= 0):
+        raise ValueError("A fixed sigma must be finite and positive.")
+    cooperative = fit_sigma or fixed_sigma
+    free_sigma = fit_sigma and not fixed_sigma
+    sigma_default = sigma_value if fixed_sigma else 1.0
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1286,7 +1670,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, 0.5)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
+    _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     # Pre-compute slice boundaries for output array
     _a_lengths = [len(t) for t in time_lst_assoc]
@@ -1318,8 +1702,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         if not fixed_koff:
             idx += 1
 
-        sigma = args[idx] if fit_sigma else 1.0
-        if fit_sigma:
+        sigma = args[idx] if free_sigma else sigma_default
+        if free_sigma:
             idx += 1
 
         t0_vals = None
@@ -1353,12 +1737,12 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                 occupied, double_fraction = args[-2:]
                 fpl0 = occupied * (1 - double_fraction)
                 flpl0 = occupied * double_fraction
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 fpl0, flpl0 = prev_fpl_end, prev_flpl_end
             else:
                 fpl0, flpl0 = 0.0, 0.0
 
-            if fit_sigma:
+            if cooperative:
                 y_assoc = solve_two_site_cooperative_association(
                     t_assoc_rel, analyte_conc, k_off / Kd, k_off, sigma,
                     Rmax_PL=rmax_pl, Rmax_LPL=rmax_lpl,
@@ -1377,7 +1761,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             fpl0_d = y_assoc[-1, 1] / rmax_pl if np.abs(rmax_pl) > 1e-15 else 0.0
             flpl0_d = y_assoc[-1, 2] / rmax_lpl if np.abs(rmax_lpl) > 1e-15 else 0.0
 
-            if fit_sigma:
+            if cooperative:
                 y_disso = solve_two_site_cooperative_dissociation(
                     t_dissoc, k_off, sigma,
                     Rmax_PL=rmax_pl, Rmax_LPL=rmax_lpl,
@@ -1426,6 +1810,90 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
+def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values):
+    """Fit within the original box and the additional constraint Kd1 <= Kd2."""
+    initial, lower, upper = [
+        np.array(values, dtype=float, copy=True) for values in (initial, low_bounds, high_bounds)
+    ]
+    first, second = kd_indices
+    first_value, second_value = kd_values
+    if first is None and second is None:
+        if first_value > second_value:
+            raise ValueError("Fixed affinities must satisfy Kd1 <= Kd2.")
+    elif first is None:
+        lower[second] = max(lower[second], first_value)
+    elif second is None:
+        upper[first] = min(upper[first], second_value)
+    else:
+        upper[first] = min(upper[first], upper[second])
+        lower[second] = max(lower[second], lower[first])
+
+    if np.any(lower > upper):
+        raise ValueError("The saved bounds cannot satisfy Kd1 <= Kd2.")
+
+    def optimize(evaluate):
+        start = np.clip(initial, lower, upper)
+        free = lower < upper
+        if free.all():
+            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper))
+
+        # A fixed profile value can force the other Kd to a single feasible value.
+        def evaluate_free(x, *args):
+            params = start.copy()
+            params[free] = args
+            return evaluate(x, *params)
+
+        fitted, cov = curve_fit_log_scale(
+            evaluate_free, 1, signal, start[free], bounds=(lower[free], upper[free]),
+        )
+        start[free] = fitted
+        expanded_cov = np.zeros((len(start), len(start)))
+        expanded_cov[np.ix_(free, free)] = cov
+        return start, expanded_cov
+
+    if first is None or second is None or upper[first] <= lower[second]:
+        return optimize(model)
+
+    # A fraction along the available log Kd2 range enforces ordering while
+    # allowing the reference and nuisance refits to explore the full feasible box.
+    min_second = lower[second]
+    log_upper_second = np.log(upper[second])
+
+    def log_floor(kd1):
+        return np.log(max(kd1, min_second, np.finfo(float).tiny))
+
+    def physical(params):
+        values = np.asarray(params).copy()
+        log_lower = log_floor(values[first])
+        log_span = log_upper_second - log_lower
+        values[second] = np.clip(
+            np.exp(log_lower + values[second] * log_span),
+            max(values[first], min_second), physical_upper_second,
+        )
+        return values
+
+    def ordered_model(x, *params):
+        return model(x, *physical(params))
+
+    physical_upper_second = upper[second]
+    initial[first] = np.clip(initial[first], lower[first], upper[first])
+    start_floor = log_floor(initial[first])
+    start_kd2 = np.clip(initial[second], np.exp(start_floor), physical_upper_second)
+    start_span = log_upper_second - start_floor
+    initial[second] = (np.log(start_kd2) - start_floor) / start_span if start_span > 0 else 0.0
+    lower[second], upper[second] = 0.0, 1.0
+    fitted, cov = optimize(ordered_model)
+    params = physical(fitted)
+
+    if np.isfinite(cov).all():
+        jacobian = np.eye(len(params))
+        jacobian[second, second] = params[second] * (log_upper_second - log_floor(params[first]))
+        if params[first] > min_second:
+            jacobian[second, first] = params[second] * (1 - fitted[second]) / params[first]
+        cov = jacobian @ cov @ jacobian.T
+    return params, cov
+
+
 def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     assoc_signal_lst,
     assoc_time_lst,
@@ -1450,7 +1918,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     fraction_site1_value=None,
     assoc_mask_lst=None,
     disso_mask_lst=None,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None, order_kd=False,
 ):
     """
     Global fit to association and dissociation traces for a 2:1 heterogeneous ligand model.
@@ -1515,10 +1983,17 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         Association index at which to fit a new starting state. Appends an
         initial occupancy fraction for each ligand population.
 
+    order_kd : bool, optional
+        Require Kd1 <= Kd2 while retaining the supplied parameter bounds.
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
+
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
 
     Returns
     -------
@@ -1534,7 +2009,6 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
 
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1556,7 +2030,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, occupied)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
+    _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     _a_lengths = [len(t) for t in time_lst_assoc]
     _d_lengths = [len(t) for t in time_lst_disso]
@@ -1626,7 +2100,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
                 occupied1, occupied2 = args[-2:]
                 s1_0 = occupied1 * Rmax * fraction_site1
                 s2_0 = occupied2 * Rmax * (1 - fraction_site1)
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 s1_0, s2_0 = prev_s1_end, prev_s2_end
             else:
                 s1_0, s2_0 = 0.0, 0.0
@@ -1669,13 +2143,23 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst]))
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(
-        fit_fx_points,
-        1,
-        signal_points,
-        p0=initial_parameters,
-        bounds=(low_bounds, high_bounds),
-    )
+    if order_kd:
+        kd_indices = (
+            None if fixed_Kd1 else 0,
+            None if fixed_Kd2 else int(not fixed_Kd1) + int(not fixed_koff1),
+        )
+        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
+            fit_fx_points, signal_points, initial_parameters, low_bounds, high_bounds,
+            kd_indices, (Kd1_value, Kd2_value),
+        )
+    else:
+        global_fit_params, cov = curve_fit_log_scale(
+            fit_fx_points,
+            1,
+            signal_points,
+            p0=initial_parameters,
+            bounds=(low_bounds, high_bounds),
+        )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -1704,7 +2188,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     max_nfev=None,
     fit_signal_ratio=False, signal_ratio_value=1.0,
     assoc_mask_lst=None, disso_mask_lst=None,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None,
 ):
     """
     Global fit to association and dissociation traces - one-to-one binding model with induced fit.
@@ -1772,6 +2256,11 @@ def fit_induced_fit_sites_assoc_and_disso(
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -1785,11 +2274,9 @@ def fit_induced_fit_sites_assoc_and_disso(
     """
     # Edited with AI assistance and reviewed by a human in PR #16: carry-over only for single-cycle steps, and t0 is passed to the model.
     # Edited with AI assistance: optional global signal ratio between the induced (ES) and intermediate (E·S) complex.
-    # Set a flag for the association that was done after a dissociation step
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     # Flag associations that follow directly after the previous dissociation
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     # Preprocess time
     time_lst_assoc = [np.asarray(t) for t in assoc_time_lst]
@@ -1857,7 +2344,7 @@ def fit_induced_fit_sites_assoc_and_disso(
                 occupied, induced_fraction = args[-2:]
                 sP1L = smax * occupied * (1 - induced_fraction)
                 sP2l = smax * occupied * induced_fraction
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 _, sP1L, sP2l = last
             else:
                 sP1L, sP2l = 0, 0
@@ -1915,10 +2402,13 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
                                  fixed_koff=False, koff_value=None,
                                  start_candidates=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, cycle_id=None,
+                                 fixed_ktr_group=None, ktr_value=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one with mass transport limitation binding model.
-    
+
+    Omit fixed parameters from initial values, bounds, and any start candidates.
+
     Parameters
     ----------
     assoc_signal_lst : list
@@ -1951,6 +2441,10 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         If True, koff is fixed to koff_value, default is False.
     koff_value : float, optional
         Value of koff to use if fixed_koff is True.
+    fixed_ktr_group : int, optional
+        Zero-based Smax group whose transport coefficient is fixed.
+    ktr_value : float, optional
+        Finite positive transport coefficient for the fixed group.
     start_candidates : list of list, optional
         Other starting points, ordered like initial_parameters. The model is
         evaluated once at each; a second fit starts from the one with the
@@ -1964,6 +2458,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
+
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
 
     Returns
     -------
@@ -1983,22 +2482,29 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     time_lst_assoc = [np.array(t) for t in assoc_time_lst]
     time_lst_disso = [np.array(t) for t in disso_time_lst]
 
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     # Flag associations that follow directly after the previous dissociation
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
     start = 2 - sum([fixed_Kd, fixed_koff])
 
-    n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
-    n_ktr = len(np.unique(smax_idx))
+    n_groups = len(np.unique(smax_idx))
+    if fixed_ktr_group is not None:
+        if not isinstance(fixed_ktr_group, (int, np.integer)) or not 0 <= fixed_ktr_group < n_groups:
+            raise ValueError("A fixed Ktr must identify a valid Smax group.")
+        if ktr_value is None or not np.isfinite(ktr_value) or ktr_value <= 0:
+            raise ValueError("A fixed Ktr must be finite and positive.")
+
+    n_t0s = 0 if fixed_t0 else n_groups
+    ktr_start = start + n_t0s
+    smax_start = ktr_start + n_groups - (fixed_ktr_group is not None)
 
     if fit_initial_state_at is not None:
         trace = fit_initial_state_at
         group = smax_idx[trace] if shared_smax else trace
-        smax = initial_parameters[start + n_t0s + n_ktr + group]
+        smax = initial_parameters[smax_start + group]
         occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, smax)
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied)
@@ -2027,6 +2533,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         """Evaluate the one-site kinetic model including mass transport."""
         Kd   = Kd_value if fixed_Kd else args[0]
         Koff = koff_value if fixed_koff else args[1 - sum([fixed_Kd])]
+        ktr_by_group = args[ktr_start:smax_start]
+        if fixed_ktr_group is not None:
+            ktr_by_group = (
+                ktr_by_group[:fixed_ktr_group] + (ktr_value,) + ktr_by_group[fixed_ktr_group:]
+            )
 
         out = np.empty(_total)
         prev_disso_end = 0.0
@@ -2036,14 +2547,15 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             t_dissoc = time_lst_disso[i]
             analyte_conc = analyte_conc_lst[i]
 
-            t0     = args[start + smax_idx[i]] if not fixed_t0 else 0
-            k_tr   = args[start + smax_idx[i]] if fixed_t0 else args[start + n_t0s + smax_idx[i]]
-            s_max  = args[start+smax_idx[i]+n_t0s+n_ktr] if shared_smax else args[start + i + n_t0s + n_ktr]
+            group = smax_idx[i]
+            t0 = args[start + group] if not fixed_t0 else 0
+            k_tr = ktr_by_group[group]
+            s_max = args[smax_start + (group if shared_smax else i)]
 
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
             if i == fit_initial_state_at:
                 s0 = s_max * args[-1]
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 s0 = prev_disso_end
             else:
                 s0 = 0.0
@@ -2110,90 +2622,433 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
-def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors):
-    """
-    Lower and upper 95% confidence limits of one parameter, from the profile of the RSS.
+_KD_CI_FACTORS = (1.001, 1.003, 1.01, 1.03, 1.06, 1.1, 1.5, 2, 5, 10, 25, 50, 100)
+_KOFF_CI_FACTORS = (*_KD_CI_FACTORS[:3], 1.02, *_KD_CI_FACTORS[3:])
+_KINETIC_BOUND_FACTORS = (1, 5, 50, 1000)
 
-    Each limit is where the RSS of the global fit, with the parameter fixed, reaches
-    rss_desired. The parameter is moved away from the estimate by the test factors until
-    the RSS passes rss_desired, then the crossing inside that bracket is found with
-    brentq. Each refit starts from the refit at the nearest value already tried. The
-    estimate itself counts as below rss_desired, since it is the optimum.
 
-    If the RSS does not pass rss_desired within the test factors, the limit is searched
-    between 100 and 10,000 times the estimate (or 1/10,000 and 1/100 of it) by minimising
-    the distance to rss_desired, as before.
+def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+                            *, bounds=None, best_rss=None):
+    """Find RSS threshold crossings around a positive fitted parameter.
+
+    Refits start from the nuisance parameters of the nearest evaluated
+    trial, measured in log parameter space.
 
     Parameters
     ----------
     fit_fixed : callable
-        fit_fixed(value, start) refits with the parameter fixed at value, starting from
-        the other parameters start, and returns (rss, fitted parameters).
+        Function called as ``fit_fixed(value, start)`` to fix the profiled
+        parameter at a trial value and refit the remaining parameters. It
+        returns the residual sum of squares (RSS) and the refitted parameters.
     estimate : float
-        Fitted value of the parameter.
+        Fitted value of the profiled parameter.
     rss_desired : float
-        RSS at the confidence limits.
-    initial_parameters : list
-        Start of the first refit, without the fixed parameter.
-    test_factors : list of float
-        Increasing factors (above 1) applied to the estimate to bracket each limit.
+        RSS threshold for the interval.
+    initial_parameters : array_like
+        Starting values for the parameters that will be refitted.
+    test_factors : sequence of float
+        Increasing multipliers greater than one used to bracket the crossings.
+    bounds : tuple of float, optional
+        Lower and upper search bounds. Defaults to ``estimate / 1e4`` and
+        ``estimate * 1e4``.
+    best_rss : float, optional
+        RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
 
     Returns
     -------
-    float
-        Lower limit.
-    float
-        Upper limit.
+    lower, upper : float
+        Interval endpoints in the units of ``estimate``. A side without
+        a bracketed crossing is NaN.
     """
-    # This function is AI generated.
-    refits = {}  # value -> (rss, parameters)
+    limits, _ = _profile_kinetic_ci95(
+        fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+        bounds=bounds, best_rss=best_rss,
+    )
+    return limits
 
-    def rss_at(value):
-        if value not in refits:
-            if refits:
-                nearest = min(refits, key=lambda tried: abs(np.log(tried / value)))
-                start = refits[nearest][1]
-            else:
-                start = initial_parameters
-            refits[value] = fit_fixed(value, start)
-        return refits[value][0]
+
+class _KineticProfileBoundHit(Exception):
+    """Stop this profile attempt when a reference fit or trial touches a bound."""
+
+    def __init__(self, *, retry):
+        self.retry = retry
+
+
+def _kinetic_bound_touched(values, lower, upper):
+    """Detect an active bound, including a solver result just inside it."""
+    at_lower = (values <= lower) | np.isclose(values, lower, rtol=1e-6, atol=np.where(np.equal(lower, 0), 1e-12, 0))
+    at_upper = (values >= upper) | np.isclose(values, upper, rtol=1e-6, atol=np.where(np.equal(upper, 0), 1e-12, 0))
+    return bool(np.any(at_lower | at_upper))
+
+
+def _kinetic_retry_bounds(lower, upper, factor, high_limits=np.inf):
+    """Expand the supplied fit bounds without going beyond a physical limit."""
+    return (
+        np.array([expand_low_bound(value, factor) for value in lower]),
+        np.minimum([expand_high_bound(value, factor) for value in upper], high_limits),
+    )
+
+
+def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+                          *, bounds=None, best_rss=None, at_bound=None, linear=False):
+    """Find RSS threshold crossings around a fitted parameter.
+
+    Refits start from the nuisance parameters of the nearest evaluated
+    trial, measured on the chosen search scale.
+
+    Parameters
+    ----------
+    fit_fixed : callable
+        Function called as ``fit_fixed(value, start)`` to fix the profiled
+        parameter at a trial value and refit the remaining parameters. It
+        returns the residual sum of squares (RSS) and the refitted parameters.
+    estimate : float
+        Fitted value of the profiled parameter.
+    rss_desired : float
+        RSS threshold for the interval.
+    initial_parameters : array_like
+        Starting values for the parameters that will be refitted.
+    test_factors : sequence of float
+        Increasing multipliers greater than one used to bracket the crossings.
+    bounds : tuple of float, optional
+        Lower and upper search bounds. Defaults to ``estimate / 1e4`` and
+        ``estimate * 1e4``.
+    best_rss : float, optional
+        RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
+    at_bound : callable, optional
+        Receives the trial value and refitted nuisance parameters. Returns
+        True if a parameter has reached its bound.
+    linear : bool, optional
+        Search in the original parameter units, including zero or negative
+        values within the supplied bounds. Default is a positive log-scale search.
+
+    Returns
+    -------
+    limits : tuple of float
+        Lower and upper endpoints in the units of ``estimate``. A side is NaN
+        when the search fails to establish an unblocked threshold crossing.
+    retry : bool
+        Whether a nuisance bound invalidated the attempt and can be widened.
+        A hit on the profiled parameter invalidates both endpoints and ends
+        the search because its bounds remain fixed.
+    """
+    limits = (np.nan, np.nan)
+    if not (np.isfinite(estimate) and np.isfinite(rss_desired) and rss_desired > 0):
+        return limits, False
+
+    lower, upper = bounds if bounds is not None else (estimate / 1e4, estimate * 1e4)
+    if not np.isfinite(lower) or not lower <= estimate <= upper < np.inf:
+        return limits, False
+    if not linear and (lower < 0 or estimate <= 0):
+        return limits, False
+    if not linear and lower == 0:
+        # Approach a zero lower bound without evaluating a rate or Kd at zero.
+        lower = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
+
+    refits = {} if best_rss is None else {estimate: (best_rss, initial_parameters)}
 
     def excess(value):
-        excess = rss_at(value) - rss_desired
-        # The estimate is the optimum, so its RSS is below the target. A refit there can
-        # only exceed it by rounding, when the RSS is at rounding level (noise-free data).
-        return min(excess, -1e-12 * rss_desired) if value == estimate else excess
+        """Evaluate the profile RSS relative to its threshold.
 
-    def distance_to_target(scaled_value):
-        return np.abs(rss_at(scaled_value / 1e3) - rss_desired)
+        Parameters
+        ----------
+        value : float
+            Trial value of the profiled parameter, in its original units.
 
-    limits = []
-    for direction in (1, -1):  # upper limit, then lower limit
+        Returns
+        -------
+        float
+            RSS of the refit minus the threshold. Reuses a cached refit at the same
+            value if available.
 
-        # The inner end is the estimate or a value whose RSS is not above the target
-        bracket = None
+        Raises
+        ------
+        ValueError
+            If the refit returns a non-finite RSS.
+        """
+        if at_bound is not None and bounds is not None and _kinetic_bound_touched(value, *bounds):
+            raise _KineticProfileBoundHit(retry=False)
+        if value not in refits:
+            start = initial_parameters
+            if refits:
+                if linear:
+                    nearest = min(refits, key=lambda tried: abs(tried - value))
+                else:
+                    nearest = min(refits, key=lambda tried: abs(np.log(tried / value)))
+                start = refits[nearest][1]
+            rss, fitted = fit_fixed(value, start)
+            if not np.isfinite(rss):
+                raise ValueError("The profile refit returned a non-finite RSS.")
+            refits[value] = rss, fitted
+        rss, fitted = refits[value]
+        if at_bound is not None and at_bound(value, fitted):
+            raise _KineticProfileBoundHit(retry=True)
+        return rss - rss_desired
+
+    try:
+        center = excess(estimate)
+        if not np.isfinite(center) or center > 0:
+            return limits, False
+    except _KineticProfileBoundHit as hit:
+        return limits, hit.retry
+    except (RuntimeError, ValueError):
+        return limits, False
+
+    if not linear:
+        log_estimate = np.log(estimate)
+        log_steps = np.log(test_factors)
+    xtol = 1e-12 * (max(1.0, abs(estimate)) if linear else estimate)
+    endpoints = []
+    for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
-        for factor in test_factors:
-            outer = estimate * factor ** direction
-            if rss_at(outer) > rss_desired:
-                bracket = sorted((inner, outer))
+        limit = np.nan
+        if linear:
+            # Sample progressively farther from the estimate and include the exact bound.
+            fractions = np.geomspace(1e-4, 1.0, 13)
+            trials = np.r_[estimate + (bound - estimate) * np.sort(np.r_[fractions[:-1], 0.9, 0.99]), bound]
+        else:
+            distance = abs(np.log(bound) - log_estimate)
+            steps = np.minimum(log_steps, distance)
+            # Extend the search using log-spaced brackets, all the way to the bound.
+            extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
+            steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
+            steps = np.unique(np.r_[steps, distance * 0.9, distance * 0.99])
+            trials = (
+                bound if step == distance else np.exp(log_estimate + direction * step)
+                for step in steps
+            )
+        for trial in trials:
+            outer = np.clip(trial, lower, upper)
+            if outer == inner:
+                continue
+            try:
+                if excess(outer) >= 0:
+                    root = brentq(excess, *sorted((inner, outer)), xtol=xtol, rtol=1e-8)
+                    excess(root)
+                    limit = root
+                    break
+            except _KineticProfileBoundHit as hit:
+                return limits, hit.retry
+            except (RuntimeError, ValueError):
+                # An unsuccessful refit cannot establish a crossing on this side.
                 break
             inner = outer
+        endpoints.append(limit)
 
-        if bracket is not None:
-            limit = brentq(excess, *bracket, xtol=1e-12 * estimate, rtol=1e-8)
-        else:
-            # No crossing up to the last test factor: minimise the distance to rss_desired
-            # between 100 and 10,000 times the estimate (or the inverse), scaled by 1e3 as before
-            bracket = sorted((estimate * 1e2 ** direction, estimate * 1e4 ** direction))
-            result = minimize_scalar(distance_to_target, bounds=np.array(bracket) * 1e3, method='bounded')
-            limit = result.x / 1e3
+    return tuple(endpoints), False
 
-        limits.append(limit)
 
-    upper, lower = limits
+def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
+                  params, low_bounds, high_bounds, profile_indices, *,
+                  fixed_options=None, linear_profiles=(), reference_start=None,
+                  high_limits=np.inf, adapt_model=None):
+    """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
-    return lower, upper
+    Parameters
+    ----------
+    fit_model : callable
+        Fitter with the experimental data and fit settings already supplied.
+        Accepts starting values, bounds, and the flag and value for the
+        parameter to fix. Returns fitted parameters, covariance, and
+        predictions grouped by phase.
+    signal_groups, fitted_groups : sequence of sequences of array_like
+        Observed and fitted traces grouped by phase, in matching order.
+    mask_groups : sequence of sequences of array_like or None
+        One group per phase, with a boolean mask per trace or None to include
+        every point in that phase. Only included points count toward the RSS.
+    params, low_bounds, high_bounds : array_like
+        Reference parameters and the final lower and upper fit bounds.
+        A None reference leaves the requested endpoints unresolved.
+    profile_indices : dict of str to int
+        Names and indices of the fitted parameters to profile. Each name matches
+        the fixed-parameter options of ``fit_model`` unless overridden.
+    fixed_options : dict of str to callable, optional
+        Overrides for parameters with model-specific fixing options. Each
+        callable accepts a trial value and returns keyword arguments for the fitter.
+    linear_profiles : sequence of str, optional
+        Names of parameters to search in their original units. The other
+        parameters use the positive log-scale search.
+    reference_start : array_like, optional
+        Second starting point for reference refits with wider nuisance bounds.
+        Use the refit with lower RSS when both starting points succeed.
+    high_limits : float or array_like, optional
+        Physical upper limits on widened bounds. Defaults to infinity.
+    adapt_model : callable, optional
+        Receives the expansion factor and returns the fitter for that attempt
+        and an additional bound check for derived parameterizations.
+
+    Returns
+    -------
+    dict
+        Maps each requested parameter name to its lower and upper 95% RSS
+        profile endpoints. Unresolved endpoints are NaN.
+    """
+    intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
+    if params is None:
+        return intervals
+
+    mask = _concat_masks(mask_groups, signal_groups)
+    if mask is None:
+        mask = slice(None)
+
+    def vector(groups):
+        """Flatten phase groups and select the points used in the fit.
+
+        Parameters
+        ----------
+        groups : sequence of sequences of array_like
+            Observed or predicted traces in the same phase and trace order
+            as the fitted observations.
+
+        Returns
+        -------
+        numpy.ndarray
+            Concatenated values after applying the fit mask.
+        """
+        return concat_signal_lst([trace for group in groups for trace in group])[mask]
+
+    observed = vector(signal_groups)
+    if observed.size <= len(params):
+        return intervals
+
+    params, low_bounds, high_bounds = (
+        np.asarray(values, dtype=float) for values in (params, low_bounds, high_bounds)
+    )
+    original_rss = get_rss(observed, vector(fitted_groups))
+    fixed_options = fixed_options or {}
+    for name, index in profile_indices.items():
+        free = np.arange(len(params)) != index
+        bounds = (low_bounds[index], high_bounds[index])
+        reference = params
+        best_rss = original_rss
+        factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
+
+        for factor in _KINETIC_BOUND_FACTORS:
+            lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
+            lower[index], upper[index] = bounds
+            fit, extra_at_bound = (fit_model, None) if adapt_model is None else adapt_model(factor)
+
+            if factor != 1:
+                starts = (reference,) if reference_start is None else (reference, reference_start)
+                retry_rss = np.inf
+                for start in starts:
+                    try:
+                        candidate, _, *predictions = fit(
+                            initial_parameters=np.clip(start, lower, upper),
+                            low_bounds=lower, high_bounds=upper,
+                        )
+                    except (RuntimeError, ValueError):
+                        continue
+                    candidate_rss = get_rss(observed, vector(predictions))
+                    if candidate_rss < retry_rss:
+                        reference, retry_rss = candidate, candidate_rss
+                if not np.isfinite(retry_rss):
+                    continue
+                best_rss = retry_rss
+
+            free_lower, free_upper = lower[free], upper[free]
+
+            def fit_fixed(value, start):
+                """Refit the nuisance parameters for this trial value and bound set."""
+                if name in fixed_options:
+                    fixed = fixed_options[name](value)
+                else:
+                    fixed = {f'fixed_{name}': True, f'{name}_value': value}
+                refitted, _, *predictions = fit(
+                    initial_parameters=np.clip(start, free_lower, free_upper),
+                    low_bounds=free_lower, high_bounds=free_upper, **fixed,
+                )
+                return get_rss(observed, vector(predictions)), refitted
+
+            def bound_hit(value, nuisance):
+                """Check the fitted nuisance parameters in their original units."""
+                return _kinetic_bound_touched(nuisance, free_lower, free_upper) or (
+                    extra_at_bound is not None and extra_at_bound(np.insert(nuisance, index, value))
+                )
+
+            if bound_hit(reference[index], reference[free]):
+                continue
+            if _kinetic_bound_touched(reference[index], *bounds):
+                break
+            rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
+            limits, blocked = _profile_kinetic_ci95(
+                fit_fixed, reference[index], rss_target, reference[free], factors,
+                bounds=bounds, best_rss=best_rss, at_bound=bound_hit,
+                linear=name in linear_profiles,
+            )
+            if not blocked:
+                intervals[name] = limits
+                break
+
+    return intervals
+
+
+def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
+                      params, low_bounds, high_bounds, *, reference_start=None):
+    """Profile the derived second-arm Kd2 while respecting both rate bounds."""
+    ratio_params, ratio_lower, ratio_upper = (
+        np.array(values, dtype=float, copy=True) for values in (params, low_bounds, high_bounds)
+    )
+    kd2_lower, kd2_upper = ratio_lower[3], ratio_upper[3]
+    ratio_params[3] /= ratio_params[2]
+    ratio_lower[3] = kd2_lower / ratio_upper[2]
+    ratio_upper[3] = kd2_upper / ratio_lower[2]
+    if reference_start is not None:
+        reference_start = np.array(reference_start, dtype=float, copy=True)
+        reference_start[3] /= reference_start[2]
+
+    def adapt_ratio_model(factor):
+        lo = expand_low_bound(kd2_lower, factor)
+        hi = expand_high_bound(kd2_upper, factor)
+
+        def fit_ratio(initial_parameters, low_bounds, high_bounds, *, fixed_Kd2=False, Kd2_value=None):
+            # Coordinate 3 is the derived ratio in the profiler and kd2 in the full fit.
+            start, lower, upper = (
+                np.array(values, dtype=float, copy=True) for values in (initial_parameters, low_bounds, high_bounds)
+            )
+            if not fixed_Kd2:
+                lower[3], upper[3] = lo, hi
+                start[3] = np.clip(start[3] * start[2], lo, hi)
+                params, cov, *predictions = fit_model(start, lower, upper)
+                params[3] /= params[2]
+                return params, cov, *predictions
+
+            # The active kd2 bounds also constrain ka2 at a fixed Kd2.
+            lower[2] = max(lower[2], lo / Kd2_value)
+            upper[2] = min(upper[2], hi / Kd2_value)
+            return fit_model(np.clip(start, lower, upper), lower, upper, Kd2_value=Kd2_value)
+
+        def native_kd2_at_bound(parameters):
+            return _kinetic_bound_touched(parameters[2] * parameters[3], lo, hi)
+
+        return fit_ratio, native_kd2_at_bound
+
+    return _kinetic_ci95(
+        fit_model, signal_groups, fitted_groups, mask_groups,
+        ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
+        reference_start=reference_start, adapt_model=adapt_ratio_model,
+    )['Kd2']
+
+
+def _kinetic_ci95_fixed_threshold(fit_fixed, estimate, target, start, low_bounds, high_bounds, test_factors):
+    """Adapt nuisance bounds for callers that supply their own RSS threshold."""
+    for factor in _KINETIC_BOUND_FACTORS:
+        lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor)
+
+        def refit(value, initial):
+            return fit_fixed(value, initial, lower, upper)
+
+        def at_bound(value, nuisance):
+            return _kinetic_bound_touched(nuisance, lower, upper)
+
+        limits, blocked = _profile_kinetic_ci95(
+            refit, estimate, target, start, test_factors, at_bound=at_bound,
+        )
+        if not blocked:
+            return limits
+
+    return np.nan, np.nan
+
 
 def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -2203,10 +3058,9 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              shared_smax=False,
                                              fixed_t0=True,
                                              fixed_koff=False, koff_value=None,
-                                             assoc_mask_lst=None, disso_mask_lst=None):
-    """
-    Calculate the asymmetric confidence interval for the Kd value, given a desired RSS value.
-    
+                                             assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None):
+    """Calculate the Kd profile interval for a supplied RSS threshold.
+
     Parameters
     ----------
     kd_estimated : float
@@ -2217,18 +3071,18 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         List of association signals to fit, each signal is a numpy array.
     assoc_time_lst : list
         List of association time arrays.
-    analyte_conc_lst : list
-        List of analyte concentrations, each element is a numpy array.
+    analyte_conc_lst : array_like
+        One analyte concentration per association trace, in trace order.
     disso_signal_lst : list
         List of dissociation signals to fit, each signal is a numpy array.
     disso_time_lst : list
         List of dissociation time arrays.
     initial_parameters : list
-        Initial guess for the parameters, without the Kd value!
+        Starting values of the free parameters, excluding Kd and any fixed k_off.
     low_bounds : list
-        Lower bounds for the parameters, without the Kd value!
+        Lower bounds in the same order as ``initial_parameters``.
     high_bounds : list
-        Upper bounds for the parameters, without the Kd value!
+        Upper bounds in the same order as ``initial_parameters``.
     smax_idx : list, optional
         List of indices for the s_max parameters, used if shared_smax is True.
     shared_smax : bool, optional
@@ -2239,18 +3093,22 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         If True, koff is fixed to koff_value, default is False.
     koff_value : float, optional
         Value of koff to use if fixed_koff is True.
-        
+
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). Only these points count in the RSS. Default
         fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
-    float
-        Minimum Kd value for the 95% confidence interval.
-    float
-        Maximum Kd value for the 95% confidence interval.
+    lower, upper : float
+        Lower and upper profile endpoints. A side without an RSS crossing
+        is NaN.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2263,18 +3121,35 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst)
+                                                     assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
-    def fit_fixed_kd(Kd, start):
-        """Refit with Kd fixed, starting at start; return the RSS and the parameters."""
+    def fit_fixed_kd(Kd, start, lower, upper):
+        """Refit the joint association and dissociation model with Kd fixed.
+
+        Parameters
+        ----------
+        Kd : float
+            Trial Kd value in the same units as the estimate.
+        start : array_like
+            Starting values of the free parameters, clipped to their fit bounds.
+
+        Returns
+        -------
+        rss : float
+            Residual sum of squares over the retained association and
+            dissociation observations.
+        params : numpy.ndarray
+            Optimized parameters in fit order, excluding Kd and any fixed k_off.
+        """
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
-            np.clip(start, low_bounds, high_bounds), low_bounds, high_bounds,
+            np.clip(start, lower, upper), lower, upper,
             smax_idx=smax_idx,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
+            cycle_id=cycle_id,
             fixed_Kd=True, Kd_value=Kd,
             fixed_koff=fixed_koff, koff_value=koff_value,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
@@ -2283,8 +3158,8 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
-    return _asymmetric_ci95_limits(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
-                                   test_factors=[1.1, 1.5, 2, 5, 10, 25, 50, 100])
+    return _kinetic_ci95_fixed_threshold(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
+                                         low_bounds, high_bounds, _KD_CI_FACTORS)
 
 def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -2293,10 +3168,9 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              smax_idx=None,
                                              shared_smax=False,
                                              fixed_t0=True,
-                                             assoc_mask_lst=None, disso_mask_lst=None):
-    """
-    Calculate the asymmetric confidence interval for the koff value, given a desired RSS value.
-    
+                                             assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None):
+    """Calculate the k_off profile interval for a supplied RSS threshold.
+
     Parameters
     ----------
     koff_estimated : float
@@ -2307,36 +3181,40 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         List of association signals to fit, each signal is a numpy array.
     assoc_time_lst : list
         List of association time arrays.
-    analyte_conc_lst : list
-        List of analyte concentrations, each element is a numpy array.
+    analyte_conc_lst : array_like
+        One analyte concentration per association trace, in trace order.
     disso_signal_lst : list
         List of dissociation signals to fit, each signal is a numpy array.
     disso_time_lst : list
         List of dissociation time arrays.
     initial_parameters : list
-        Initial guess for the parameters, without the Kd value!
+        Starting values of the free parameters, including Kd and excluding k_off.
     low_bounds : list
-        Lower bounds for the parameters, without the Kd value!
+        Lower bounds in the same order as ``initial_parameters``.
     high_bounds : list
-        Upper bounds for the parameters, without the Kd value!
+        Upper bounds in the same order as ``initial_parameters``.
     smax_idx : list, optional
         List of indices for the s_max parameters, used if shared_smax is TRUE
     shared_smax : bool, optional
         If True, the s_max parameters are shared between traces
     fixed_t0 : bool, optional
         If True, t0 is fixed to 0, otherwise we fit it, default is True
-        
+
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). Only these points count in the RSS. Default
         fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
-    float
-        Minimum koff value for the 95% confidence interval.
-    float
-        Maximum koff value for the 95% confidence interval.
+    lower, upper : float
+        Lower and upper profile endpoints. A side without an RSS crossing
+        is NaN.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2349,18 +3227,35 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst)
+                                                     assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
-    def fit_fixed_koff(Koff, start):
-        """Refit with koff fixed, starting at start; return the RSS and the parameters."""
+    def fit_fixed_koff(Koff, start, lower, upper):
+        """Refit the joint association and dissociation model with k_off fixed.
+
+        Parameters
+        ----------
+        Koff : float
+            Trial k_off value in the same units as the estimate.
+        start : array_like
+            Starting values of the free parameters, clipped to their fit bounds.
+
+        Returns
+        -------
+        rss : float
+            Residual sum of squares over the retained association and
+            dissociation observations.
+        params : numpy.ndarray
+            Optimized parameters in fit order, excluding k_off.
+        """
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
-            np.clip(start, low_bounds, high_bounds), low_bounds, high_bounds,
+            np.clip(start, lower, upper), lower, upper,
             smax_idx=smax_idx,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
+            cycle_id=cycle_id,
             fixed_koff=True, koff_value=Koff,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
 
@@ -2368,8 +3263,8 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
-    return _asymmetric_ci95_limits(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
-                                   test_factors=[1.02, 1.1, 1.5, 2, 5, 10, 25, 50, 100])
+    return _kinetic_ci95_fixed_threshold(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
+                                         low_bounds, high_bounds, _KOFF_CI_FACTORS)
 
 
 def fit_bivalent_analyte_assoc_and_disso(
@@ -2383,7 +3278,9 @@ def fit_bivalent_analyte_assoc_and_disso(
     fixed_kd2=False, kd2_value=None,
     assoc_mask_lst=None, disso_mask_lst=None,
     rtol=1e-8, coarse=False,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None,
+    fixed_Kd1=False, Kd1_value=None, fixed_koff1=False, koff1_value=None,
+    Kd2_value=None,
 ):
     """
     Global fit to association and dissociation traces - bivalent analyte model.
@@ -2394,8 +3291,9 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     Parameter order when fitting:
     [Kd1, koff1, ka2, kd2, (t0...), Rmax_1, Rmax_2, ...]
-    ka2 and kd2 are left out when fixed, and t0 when fixed_t0 is True
-    (one t0 per Rmax group otherwise). When fit_initial_state_at is set, the
+    Omit fixed parameters, including kd2 when Kd2_value is supplied.
+    Omit t0 when fixed_t0 is True (one t0 per Rmax group otherwise).
+    When fit_initial_state_at is set, the
     fit appends the initial fraction of occupied ligand and the fraction of
     that occupancy due to doubly bound analyte.
 
@@ -2424,6 +3322,17 @@ def fit_bivalent_analyte_assoc_and_disso(
     fixed_t0 : bool, optional
         If True, t0 is fixed to 0, otherwise one t0 per Rmax group is fitted,
         default is True.
+    fixed_Kd1 : bool, optional
+        If True, Kd1 is fixed to Kd1_value.
+    Kd1_value : float, optional
+        Fixed first-arm dissociation constant in µM.
+    fixed_koff1 : bool, optional
+        If True, koff1 is fixed to koff1_value.
+    koff1_value : float, optional
+        Fixed first-arm dissociation rate in 1/s.
+    Kd2_value : float, optional
+        Fix the derived second-arm dissociation constant in signal units.
+        The model uses kd2 = ka2 * Kd2_value, taking precedence over kd2_value.
     fixed_ka2 : bool, optional
         If True, ka2 is fixed to ka2_value, default is False.
     ka2_value : float, optional
@@ -2449,6 +3358,11 @@ def fit_bivalent_analyte_assoc_and_disso(
         Initial guesses and bounds for the two additional fractions are
         supplied automatically.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -2466,15 +3380,15 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     # An association that starts after a dissociation of the same cycle (single
     # cycle kinetics) continues from the complexes left at its end
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     time_lst_assoc = [np.array(t, dtype=float) for t in assoc_time_lst]
     time_lst_disso = [np.array(t, dtype=float) for t in disso_time_lst]
 
     n_traces = len(time_lst_assoc)
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)
-    n_kinetic = 4 - fixed_ka2 - fixed_kd2
+    free_kd2 = not fixed_kd2 and Kd2_value is None
+    n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
     rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
 
     if fit_initial_state_at is not None:
@@ -2493,11 +3407,16 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     def fit_fx(dummyVariable, *args):
         """Evaluate the global bivalent analyte association and dissociation model."""
-        Kd1, koff1 = args[0], args[1]
-        idx = 2
+        Kd1 = Kd1_value if fixed_Kd1 else args[0]
+        idx = int(not fixed_Kd1)
+        koff1 = koff1_value if fixed_koff1 else args[idx]
+        idx += not fixed_koff1
         ka2 = ka2_value if fixed_ka2 else args[idx]
         idx += not fixed_ka2
-        kd2 = kd2_value if fixed_kd2 else args[idx]
+        if Kd2_value is not None:
+            kd2 = ka2 * Kd2_value
+        else:
+            kd2 = kd2_value if fixed_kd2 else args[idx]
 
         out = np.empty(_total)
         previous_end = (0.0, 0.0)
@@ -2512,7 +3431,7 @@ def fit_bivalent_analyte_assoc_and_disso(
                 occupied = Rmax * occupied_fraction
                 x1_0 = occupied * (1 - double_fraction)
                 x2_0 = occupied * double_fraction / 2
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 x1_0, x2_0 = previous_end
             else:
                 x1_0, x2_0 = 0.0, 0.0
