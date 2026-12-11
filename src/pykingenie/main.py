@@ -1182,7 +1182,10 @@ class KineticsAnalyzer:
             'one_to_one_if', 'two_to_one', 'two_to_one_heterogeneous_ligand',
             'heterogeneous_ligand', 'bivalent_analyte'. Default is 'one_to_one'.
         fitting_region : str, optional
-            Region to fit. Options: 'association_dissociation', 'association', 'dissociation'. Default is 'association_dissociation'.
+            Region to fit. 'association_dissociation' fits both phases and
+            is supported by all models. Only 'one_to_one' also supports
+            'association' and 'dissociation' on their own. Default is
+            'association_dissociation'.
         shared_smax : bool, optional
             Whether to share Smax values across curves. Default is False.
         fit_sigma : bool, optional
@@ -1215,6 +1218,12 @@ class KineticsAnalyzer:
         -------
         tuple of list
             The fitting objects that were fitted, and those that failed or were skipped.
+
+        Raises
+        ------
+        ValueError
+            If the model is unknown or does not support the region. The
+            request is validated before either QC stage runs.
         """
         heterogeneous_ligand_models = [
             'two_to_one_heterogeneous_ligand',
@@ -1222,7 +1231,16 @@ class KineticsAnalyzer:
         ]
         if fitting_model not in ['one_to_one', 'one_to_one_mtl', 'one_to_one_if', 'two_to_one',
                                  'bivalent_analyte'] + heterogeneous_ligand_models:
-            raise ValueError("Unknown fitting model: " + fitting_model)
+            raise ValueError(f"Unknown fitting model: {fitting_model}")
+
+        valid_regions = ('association_dissociation',)
+        if fitting_model == 'one_to_one':
+            valid_regions += ('association', 'dissociation')
+        if fitting_region not in valid_regions:
+            raise ValueError(
+                f"Unsupported fitting region {fitting_region!r} for model {fitting_model!r}. "
+                f"Choose from {', '.join(valid_regions)}."
+            )
 
         successful_fits = []
         failed_fits = []

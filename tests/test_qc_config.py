@@ -287,6 +287,56 @@ def test_postfit_qc_runs_by_default_and_keeps_converged_failures(single_cycle, m
     assert analyzer.postfit_qc_results == {}
 
 
+@pytest.mark.parametrize('model', [
+    'one_to_one_mtl', 'one_to_one_if', 'two_to_one', 'two_to_one_heterogeneous_ligand',
+    'heterogeneous_ligand', 'bivalent_analyte',
+])
+@pytest.mark.parametrize('region', ['association', 'dissociation'])
+def test_joint_only_models_reject_phase_only_requests(model, region):
+    analyzer = KineticsAnalyzer()
+    with pytest.raises(ValueError, match="Choose from association_dissociation") as error:
+        analyzer.submit_kinetics_fitting(fitting_model=model, fitting_region=region)
+    assert repr(model) in str(error.value)
+    assert repr(region) in str(error.value)
+
+
+def test_unknown_region_lists_all_standard_one_site_options():
+    analyzer = KineticsAnalyzer()
+    with pytest.raises(ValueError, match=(
+        "Unsupported fitting region 'association_dissocation' for model 'one_to_one'. "
+        "Choose from association_dissociation, association, dissociation"
+    )):
+        analyzer.submit_kinetics_fitting(fitting_region='association_dissocation')
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_invalid_region_preserves_previous_fit_and_qc(force, monkeypatch):
+    fit = fitted_example([0])
+    analyzer = with_fit(fit)
+    model = simulated_submission(fit, monkeypatch)
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([fit], [])
+    verdicts = analyzer.postfit_qc_results
+    assert verdicts['sample']['flag'] == 'pass'
+    bounds = fit.fit_params_kinetics_bounds
+    predictions = fit.signal_assoc_fit
+    fit.create_fitting_bounds_table.reset_mock()
+    prefit = Mock()
+    postfit = Mock()
+    monkeypatch.setattr(analyzer, 'classify_fittings', prefit)
+    monkeypatch.setattr(analyzer, 'classify_kinetics_fits', postfit)
+
+    with pytest.raises(ValueError, match="Unsupported fitting region 'dissociation' for model 'bivalent_analyte'"):
+        analyzer.submit_kinetics_fitting(fitting_model='bivalent_analyte', fitting_region='dissociation', force=force)
+
+    assert analyzer.postfit_qc_results is verdicts
+    assert fit.fit_params_kinetics_bounds is bounds
+    assert fit.signal_assoc_fit is predictions
+    model.assert_called_once()
+    fit.create_fitting_bounds_table.assert_not_called()
+    prefit.assert_not_called()
+    postfit.assert_not_called()
+
+
 def test_prefit_can_be_disabled_for_both_surface_submissions(monkeypatch):
     fit = fitted_example([0])
     fit.assoc_lst = [np.zeros_like(TIME)]
