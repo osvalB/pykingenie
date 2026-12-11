@@ -466,7 +466,7 @@ def re_fit(fit, cov, fit_vals, fit_fx, low_bounds, high_bounds, times, high_limi
 
     return fit, cov, fit_vals, low_bounds, high_bounds
 
-def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, times, **kwargs):
+def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, times, high_limits=None, **kwargs):
     """
     Re-fit data for two signals by evaluating the difference between fitted parameters and bounds.
     
@@ -492,6 +492,8 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
         Upper bounds for the parameters.
     times : int
         Number of times to re-fit the data.
+    high_limits : array_like, optional
+        Physical upper limits on parameters whose bounds can be expanded.
     **kwargs
         Additional arguments to pass to the fitting function.
         
@@ -527,6 +529,8 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
             # Relax bounds by a factor of 10 - only those that are too close to the upper bound
             high_bounds = [expand_high_bound(value, factor=10) if diff < 0.02 else value for value, diff in zip(high_bounds, difference_to_upper)]
             high_bounds = np.array(high_bounds)
+            if high_limits is not None:
+                high_bounds = np.minimum(high_bounds, high_limits)
 
         if c2:
 
