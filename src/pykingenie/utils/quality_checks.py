@@ -4,6 +4,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
 
+from ..qc import _DEFAULT_PREFIT_QC
+
 
 def successive_noise(signal):
     """
@@ -28,9 +30,45 @@ def successive_noise(signal):
     return float(median_abs_deviation(np.diff(signal), scale='normal') / np.sqrt(2))
 
 
-def _one_second_noise(time, signal):
-    """Estimate noise from pairs of observed samples roughly one second apart."""
-    target = time + 1.0
+# Added with AI assistance.
+def _in_time_window(fraction, window):
+    """Identify samples inside an inclusive elapsed-time window.
+
+    Parameters
+    ----------
+    fraction : numpy.ndarray
+        Elapsed phase-time fraction for each sample.
+    window : tuple of float
+        Start and end fractions of the window.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask with one entry per sample.
+    """
+    start, end = window
+    return (fraction >= start) & (fraction <= end)
+
+
+def _lagged_noise(time, signal, lag_seconds, tolerance_seconds):
+    """Estimate point noise from pairs of observations separated by a target lag.
+
+    Parameters
+    ----------
+    time, signal : numpy.ndarray
+        Increasing sample times in seconds and their corresponding responses.
+    lag_seconds : float
+        Target time separation between paired observations.
+    tolerance_seconds : float
+        Maximum absolute deviation from that separation.
+
+    Returns
+    -------
+    float or None
+        Estimated point noise in response units, or None with fewer than ten
+        matched pairs.
+    """
+    target = time + lag_seconds
     right = np.searchsorted(time, target)
     starts = np.flatnonzero(right < len(time))
     right = right[starts]
@@ -38,24 +76,42 @@ def _one_second_noise(time, signal):
     prefer_left = ((left > starts)
                    & (np.abs(time[left] - target[starts]) < np.abs(time[right] - target[starts])))
     ends = np.where(prefer_left, left, right)
-    matched = np.abs(time[ends] - target[starts]) <= 0.25
+    matched = np.abs(time[ends] - target[starts]) <= tolerance_seconds
     if np.count_nonzero(matched) < 10:
         return None
     differences = signal[ends[matched]] - signal[starts[matched]]
     return float(median_abs_deviation(differences, scale='normal') / np.sqrt(2))
 
 
-def has_weak_association(fit, min_signal_to_noise):
+def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFIT_QC):
     """Check whether every association at the highest positive dose lacks a measurable rise.
 
-    The rise is the median over 75–95% of the association time minus the median of
+    The rise is the median in the configured late window minus the median of
     the first five samples of that injection. Use the larger of successive-point
-    noise and noise from samples about one second apart in the 5–95% time window.
-    Match observed samples within 0.25 seconds of the target lag. With fewer
-    than ten pairs, use successive-point noise alone. One sufficiently strong
+    noise and lagged noise in the configured noise window. With fewer than ten
+    lagged pairs, use successive-point noise alone. One sufficiently strong
     replicate at the highest dose clears the check. An unusable trace at that
     dose leaves the dataset unevaluated by this check.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface traces and analyte concentrations to check.
+    min_signal_to_noise : float, optional
+        Minimum rise divided by noise for a replicate to clear the check.
+        Omit to use the configuration threshold.
+    config : PreFitQCConfig, optional
+        Settings for the signal-to-noise threshold, time windows, and lagged
+        noise estimate. Defaults to the standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when every evaluable highest-dose replicate has a weak rise.
+        False if one replicate clears the threshold or the dose is unevaluable.
     """
+    if min_signal_to_noise is None:
+        min_signal_to_noise = config.weak_association_min_signal_to_noise
     concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
     positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
     if not len(positive):
@@ -73,12 +129,15 @@ def has_weak_association(fit, min_signal_to_noise):
             return False
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        late = (fraction >= 0.75) & (fraction <= 0.95)
+        late = _in_time_window(fraction, config.weak_association_rise_window)
         if np.count_nonzero(late) < 3:
             return False
         rise = np.median(response[late]) - np.median(response[:5])
-        interior = (fraction >= 0.05) & (fraction <= 0.95)
-        lagged_noise = _one_second_noise(time[interior], response[interior])
+        interior = _in_time_window(fraction, config.weak_association_noise_window)
+        lagged_noise = _lagged_noise(
+            time[interior], response[interior], config.weak_association_noise_lag_seconds,
+            config.weak_association_noise_lag_tolerance_seconds,
+        )
         noise = successive_noise(response)
         if lagged_noise is not None:
             noise = max(noise, lagged_noise)
@@ -422,41 +481,36 @@ def points_before(reached):
 
 
 # Added with AI assistance.
-def dissociation_dose_order(fit):
-    """
-    Compare the early dissociation of the highest concentration with a lower one.
+def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
+    """Compare the early dissociation of the highest concentration with a lower one.
 
-    The lower one is the highest concentration that is at most half of the highest one.
-    Only multi-cycle data are compared. The time of each curve is counted from its first
-    dissociation point. Both concentrations are compared on a uniform time grid over the first
-    half of the time they share. With replicates of a concentration, the median of their
-    signals is used at each time.
-
-    In 1:1 binding the highest concentration has at least the signal per unit of Smax of
-    the lower one, so with the same Smax it is never lower. The 12% margin lets each
-    concentration come from a sensor with a different Smax: a sensor with up to 12% less
-    Smax does not warn, even when both concentrations are saturated.
+    Only multi-cycle data are compared. The lower dose is selected by the configured
+    minimum concentration ratio. Rebase each curve to its first dissociation point
+    and compare the two responses on a uniform grid over the configured fraction of
+    the shared duration. With replicates, take the median response at each time.
+    The response tolerance allows for different Smax values between sensors.
 
     Parameters
     ----------
     fit : KineticsFitter
         Surface fitting with the curves to check. It does not need to be fitted.
+    config : PreFitQCConfig, optional
+        Settings for dose spacing, the comparison window, and response
+        tolerance. Defaults to the standard pre-fit settings.
 
     Returns
     -------
     dict
         With the keys:
 
-        - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
-          the other one, by more than 12% of it, in the median over the compared time. 'pass' if
-          it is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if no
-          positive concentration is at most half of the highest one, or if one of the two has no
-          usable curve (at least two points, all of them finite, with increasing times).
+        - 'flag': 'warn' if the median difference exceeds the allowed deficit,
+          'pass' otherwise, or 'not_evaluated' when single-cycle, lacking a qualifying
+          lower dose, or missing usable dissociation at either comparison dose.
         - 'highest_concentration_micromolar': highest analyte concentration, in µM.
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
         - 'window_end_seconds': end of the compared time, in seconds.
         - 'median_response_difference': median over the compared time of the signal of the
-          highest concentration minus the signal of the other one, without the 12% margin.
+          highest concentration minus the signal of the other one, before applying the tolerance.
 
         Values that were not calculated are None.
     """
@@ -476,7 +530,7 @@ def dissociation_dose_order(fit):
         return result
     higher = doses[-1]
     result['highest_concentration_micromolar'] = float(higher)
-    lower_doses = doses[doses <= higher / 2]
+    lower_doses = doses[:-1][doses[:-1] <= higher / config.dose_order_min_concentration_ratio]
     if len(lower_doses) == 0:
         return result
     lower = lower_doses[-1]
@@ -496,23 +550,22 @@ def dissociation_dose_order(fit):
         return result
 
     all_times = [time for group in traces.values() for time, _ in group]
-    window_end = min(time[-1] for time in all_times) / 2
+    window_end = min(time[-1] for time in all_times) * config.dose_order_window_fraction
     npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
     grid = np.linspace(0, window_end, max(2, npoints))
     lower_response, higher_response = [
         np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
         for dose in (lower, higher)
     ]
-    comparison_limit = lower_response - 0.12 * np.abs(lower_response)
+    comparison_limit = lower_response - config.dose_order_response_tolerance * np.abs(lower_response)
     inverted = np.median(higher_response - comparison_limit) < 0
     result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))
     return result
 
 
-def dissociation_decays(fit, min_points, min_signal_to_noise):
-    """
-    Measure how many points each curve takes to lose half of its signal, and flag it.
+def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PREFIT_QC):
+    """Measure how many points each curve takes to lose half of its signal, and flag it.
 
     The signal lost is the difference between the end of the association and the end
     of the dissociation. Using the association means that a signal that is gone before
@@ -526,6 +579,9 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
         Dissociation points a curve must keep above half of the signal lost.
     min_signal_to_noise : float
         Curves that lose less than this multiple of the noise are not evaluated.
+    config : PreFitQCConfig, optional
+        Settings for the minimum decay and the slow-phase exception. Defaults
+        to the standard pre-fit settings.
 
     Returns
     -------
@@ -541,12 +597,13 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
           the signal lost, for two points in a row. Points left out by trim_time count
           as part of the dissociation. NaN if it never falls or was not evaluated.
         - Flag: 'warn' if there are fewer than min_points points above half and the
-          curve loses at least half of the association end, unless a slow phase is left
-          (after 4 * min_points points, the curve still loses at least 10% of the
-          association end). 'pass' otherwise, and 'not_evaluated' if the signal lost is
-          too small compared with the noise, or if there are fewer than 10 dissociation
-          points.
+          loss reaches the configured fraction of the association end, unless enough
+          slow decay remains after 4 * min_points points. 'pass' otherwise, and
+          'not_evaluated' if the loss is too small compared with the noise or there
+          are fewer than 10 dissociation points.
     """
+    slow_loss = config.fast_dissociation_slow_phase_loss_fraction
+    slow_loss_divisor = 1 / slow_loss if slow_loss else np.inf
     rows = []
     if fit.disso_lst is not None:
         for i, (conc, assoc, disso) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst, fit.disso_lst)):
@@ -559,9 +616,9 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                 if lost > 0 and lost >= min_signal_to_noise * noise:
                     points = points_before(disso < end + lost / 2)
                     # A jump between steps can be most of a small loss, so a small loss never warns
-                    fast = points < min_points and lost >= start / 2
+                    fast = points < min_points and lost >= start * config.fast_dissociation_min_loss_fraction
                     later = disso[4 * min_points:][:5]
-                    slow_phase = len(later) > 0 and np.median(later) - end >= start / 10
+                    slow_phase = len(later) > 0 and np.median(later) - end >= start / slow_loss_divisor
                     flag = 'warn' if fast and not slow_phase else 'pass'
             rows.append((i + 1, conc, start, end, noise, points, flag))
 
@@ -569,24 +626,46 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                                        'Noise', 'Points above half', 'Flag'])
 
 
-def has_rising_dissociation(fit, association_checks):
+def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
     """Detect a sustained rise during dissociation before any fitting.
 
     Use the highest concentration in multi-cycle data and the final injection
     in single-cycle data. If several curves share that dose or start time, any
     one can trigger the check. A curve needs an evaluable association and at
-    least three samples in each comparison window. A rise from the 5–20% time
-    window to the 75–95% window must be at least five times dissociation noise
-    and at least 10% of the end-of-association response.
+    least three samples in each comparison window. The rise between windows
+    must meet both the configured noise multiple and the configured fraction
+    of the end-of-association response.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the measured association and dissociation traces.
+    association_checks : pandas.DataFrame
+        Association diagnostics in trace order. Uses the equilibrium flag,
+        association end response, and, for multi-cycle data, concentration.
+    config : PreFitQCConfig, optional
+        Settings for the comparison windows and minimum rise. Defaults to the
+        standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when any selected, evaluable curve has a sustained rise that
+        meets both thresholds.
     """
     if fit.time_disso_lst is None or fit.disso_lst is None:
         return False
 
     if fit.is_single_cycle:
-        starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
-        if not np.isfinite(starts).any():
-            return False
-        selected = starts == np.max(starts[np.isfinite(starts)])
+        cycle_id = getattr(fit, 'cycle_id', None)
+        if cycle_id is None:
+            starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
+            if not np.isfinite(starts).any():
+                return False
+            selected = starts == np.max(starts[np.isfinite(starts)])
+        else:
+            last_by_cycle = {cycle: i for i, cycle in enumerate(cycle_id) if cycle is not None}
+            selected = np.isin(np.arange(len(cycle_id)), list(last_by_cycle.values()))
     else:
         doses = association_checks['Concentration [µM]']
         selected = doses == doses.max()
@@ -601,30 +680,29 @@ def has_rising_dissociation(fit, association_checks):
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        early = signal[(fraction >= 0.05) & (fraction <= 0.20)]
-        late = signal[(fraction >= 0.75) & (fraction <= 0.95)]
+        early = signal[_in_time_window(fraction, config.rising_dissociation_early_window)]
+        late = signal[_in_time_window(fraction, config.rising_dissociation_late_window)]
         if len(early) < 3 or len(late) < 3:
             continue
 
         rise = np.median(late) - np.median(early)
         end = association_checks['Association end'].iloc[i]
-        if rise >= 5 * successive_noise(signal) and rise >= 0.10 * end:
+        min_rise = config.rising_dissociation_response_fraction * end
+        if rise >= min_rise and rise >= config.rising_dissociation_noise_multiplier * successive_noise(signal):
             return True
 
     return False
 
 
-def dissociation_baseline_flags(fit):
+def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):
     """Flag late dissociation that falls clearly below its baseline.
 
     Use the highest dose in multi-cycle data and the final injection per cycle
-    in single-cycle data. The late dissociation is the median of the 75–95% time
-    window, and it needs at least three points. A drop counts when it is at least
-    ten times the dissociation noise and at least 10% of the association end of
-    the same curve, measured from that baseline (the median of its last five
-    association points). The 10% keeps a small drift in very clean data from
-    counting. A drop below a recorded baseline fails. A drop below a provisional
-    reference warns.
+    in single-cycle data. The late dissociation is the median of the configured
+    window, which needs at least three points. A drop must meet both the noise
+    multiple and the fraction of the association end measured from baseline.
+    A drop below a recorded baseline fails. A drop below a provisional reference
+    warns.
 
     Parameters
     ----------
@@ -633,6 +711,9 @@ def dissociation_baseline_flags(fit):
         ``dissociation_baselines`` attribute with one entry per curve: None, or
         a (baseline, recorded) pair where recorded is True for a recorded
         baseline and False for a provisional reference.
+    config : PreFitQCConfig, optional
+        Settings for the late window and the two minimum-drop thresholds.
+        Defaults to the standard pre-fit settings.
 
     Returns
     -------
@@ -659,7 +740,7 @@ def dissociation_baseline_flags(fit):
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        late = response[(fraction >= 0.75) & (fraction <= 0.95)]
+        late = response[_in_time_window(fraction, config.below_baseline_window)]
         if len(late) < 3:
             continue
         baseline, recorded = reference
@@ -668,7 +749,8 @@ def dissociation_baseline_flags(fit):
         drop = baseline - np.median(late)
         assoc = np.asarray(assoc, dtype=float)
         height = np.median(assoc[-5:]) - baseline if len(assoc) else np.nan
-        if drop > 0 and drop >= 10 * successive_noise(response) and drop >= 0.10 * height:
+        min_drop = config.below_baseline_response_fraction * height
+        if drop > 0 and drop >= min_drop and drop >= config.below_baseline_noise_multiplier * successive_noise(response):
             flags[i] = 'fail' if recorded else 'warn'
         elif recorded:
             flags[i] = 'pass'

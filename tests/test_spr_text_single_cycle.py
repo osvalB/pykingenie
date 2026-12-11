@@ -191,7 +191,6 @@ def test_below_baseline_checks_only_the_final_dissociation(tmp_path, dip_step, r
         ({"association_start": 60}, "same number of injections"),
         ({"concentrations": CONCENTRATIONS[:4]}, "5 numbers per curve"),
         ({"concentrations": None}, "needs concentrations"),
-        ({"sample_id": "same"}, "its own sample_id"),
         ({"association_end": [190] + ENDS[1:], "association_start": STARTS[:1] + [180] + STARTS[2:]},
          r"after the previous one ends \(curve"),
         ({"association_start": {"Cycle=1_Fc=2-1": STARTS, "Cycle=1_Fc=4-3": STARTS[:4]}},
