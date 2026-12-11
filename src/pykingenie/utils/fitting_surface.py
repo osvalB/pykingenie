@@ -2157,11 +2157,43 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
 
 def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
                           *, bounds=None, best_rss=None, amplitude_at_bound=None):
-    """Return the two RSS limits and whether an amplitude bound blocks either side.
+    """Find RSS threshold crossings around a positive fitted parameter.
 
-    Reuse nuisance parameters from the nearest evaluated trial as the next start.
-    A crossing is usable only if the fitted amplitudes have room to vary there.
-    With no explicit bounds, search up to a factor of 10,000 in either direction.
+    Refits start from the nuisance parameters of the nearest evaluated
+    trial, measured in log parameter space.
+
+    Parameters
+    ----------
+    fit_fixed : callable
+        Function called as ``fit_fixed(value, start)`` to fix the profiled
+        parameter at a trial value and refit the remaining parameters. It
+        returns the residual sum of squares (RSS) and the refitted parameters.
+    estimate : float
+        Fitted value of the profiled parameter.
+    rss_desired : float
+        RSS threshold for the interval.
+    initial_parameters : array_like
+        Starting values for the parameters that will be refitted.
+    test_factors : sequence of float
+        Increasing multipliers greater than one used to bracket the crossings.
+    bounds : tuple of float, optional
+        Lower and upper search bounds. Defaults to ``estimate / 1e4`` and
+        ``estimate * 1e4``.
+    best_rss : float, optional
+        RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
+    amplitude_at_bound : callable, optional
+        Function that receives the fitted nuisance parameters and returns
+        whether any response amplitude is at its current bound. Omit it to
+        search without checking amplitude bounds.
+
+    Returns
+    -------
+    limits : tuple of float
+        Lower and upper endpoints in the units of ``estimate``. A side is NaN
+        when the search fails to establish an unblocked threshold crossing.
+    amplitude_blocked : bool
+        Whether an amplitude bound interrupted the search before an endpoint
+        was found, or affected the reference fit or a threshold crossing.
     """
     limits = (np.nan, np.nan)
     if not (np.isfinite(estimate) and estimate > 0 and np.isfinite(rss_desired) and rss_desired > 0):
@@ -2207,6 +2239,19 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         return refits[value][0] - rss_desired
 
     def blocked_at(value):
+        """Check amplitude bounds for a cached profile trial.
+
+        Parameters
+        ----------
+        value : float
+            Profiled parameter value whose refit is already cached.
+
+        Returns
+        -------
+        bool
+            Whether the bound check is enabled and a refitted amplitude is at
+            its bound.
+        """
         return amplitude_at_bound is not None and amplitude_at_bound(refits[value][1])
 
     try:
@@ -2295,6 +2340,19 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         mask = slice(None)
 
     def vector(groups):
+        """Flatten phase groups and select the points used in the fit.
+
+        Parameters
+        ----------
+        groups : sequence of sequences of array_like
+            Observed or predicted traces in the same phase and trace order
+            as the fitted observations.
+
+        Returns
+        -------
+        numpy.ndarray
+            Concatenated values after applying the fit mask.
+        """
         return concat_signal_lst([trace for group in groups for trace in group])[mask]
 
     observed = vector(signal_groups)
@@ -2355,6 +2413,19 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                 return get_rss(observed, vector(predictions)), refitted
 
             def at_amplitude_bound(fitted):
+                """Check the refitted amplitudes against their current bounds.
+
+                Parameters
+                ----------
+                fitted : numpy.ndarray
+                    Refitted free parameters with the profiled parameter omitted.
+
+                Returns
+                -------
+                bool
+                    Whether any response amplitude is within the bound check's
+                    tolerances of its lower or upper bound.
+                """
                 response = fitted[free_amplitudes]
                 at_lower = np.isclose(response, free_lower[free_amplitudes], rtol=1e-6, atol=1e-12)
                 at_upper = np.isclose(response, free_upper[free_amplitudes], rtol=1e-6, atol=1e-12)
