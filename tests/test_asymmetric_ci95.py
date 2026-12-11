@@ -30,10 +30,40 @@ FACTORS = [1.1, 1.5, 2, 5, 10, 25, 50, 100]
 
 
 def _profile(rss_at_estimate=0.0):
-    """Synthetic profile RSS(v) = rss_at_estimate + ln(v / ESTIMATE)^2, recording each refit."""
+    """Build a synthetic RSS profile and record its refits.
+
+    Parameters
+    ----------
+    rss_at_estimate : float, optional
+        Baseline RSS at ``ESTIMATE``. Defaults to zero.
+
+    Returns
+    -------
+    fit_fixed : callable
+        Refit callback with an RSS that increases quadratically with log
+        distance from the estimate.
+    calls : list of tuple
+        Live log of each trial value and its starting parameters.
+    """
     calls = []
 
     def fit_fixed(value, start):
+        """Evaluate the synthetic profile and record the optimizer start.
+
+        Parameters
+        ----------
+        value : float
+            Positive trial value of the profiled parameter.
+        start : array_like
+            Initial nuisance parameters to copy into the call log.
+
+        Returns
+        -------
+        rss : float
+            Baseline RSS plus the squared log ratio of the trial to the estimate.
+        parameters : array_like
+            One-element list with the current trial value as a synthetic refit.
+        """
         calls.append((value, list(start)))
         return rss_at_estimate + np.log(value / ESTIMATE) ** 2, [value]
 
@@ -68,14 +98,50 @@ def test_limits_beyond_the_test_factors_use_the_wide_search():
 
 
 def test_flat_profile_returns_nan_for_both_limits():
+    """Check that an RSS below the threshold everywhere leaves both limits unresolved.
+    """
     def fit_fixed(value, start):
+        """Return a constant RSS for any trial.
+
+        Parameters
+        ----------
+        value : float
+            Trial value. Ignored by the flat profile.
+        start : array_like
+            Initial nuisance parameters.
+
+        Returns
+        -------
+        rss : float
+            Constant RSS of one.
+        parameters : array_like
+            Original nuisance parameters.
+        """
         return 1.0, start
 
     assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 2.0, [], FACTORS)).all()
 
 
 def test_missing_crossing_at_zero_bound_preserves_the_other_limit():
+    """Check that a flat lower profile never evaluates zero and leaves the upper crossing usable.
+    """
     def fit_fixed(value, start):
+        """Evaluate a profile that rises only above the estimate.
+
+        Parameters
+        ----------
+        value : float
+            Strictly positive trial value.
+        start : array_like
+            Initial nuisance parameters.
+
+        Returns
+        -------
+        rss : float
+            One below or at the estimate, rising with squared log distance above it.
+        parameters : array_like
+            Original nuisance parameters.
+        """
         assert value > 0
         return 1.0 + max(0, np.log(value / ESTIMATE)) ** 2, start
 
@@ -92,6 +158,17 @@ def test_missing_crossing_at_zero_bound_preserves_the_other_limit():
     (ESTIMATE, 1.0, (1.5 * ESTIMATE, 10 * ESTIMATE)),
 ], ids=["zero-estimate", "nonfinite-target", "estimate-outside-bounds"])
 def test_invalid_profile_arguments_return_nan_without_refitting(estimate, target, bounds):
+    """Check that invalid search inputs yield two NaN limits without refitting.
+
+    Parameters
+    ----------
+    estimate : float
+        Candidate fitted value for the profiled parameter.
+    target : float
+        Candidate RSS threshold.
+    bounds : tuple of float or None
+        Candidate lower and upper search bounds, or None for the defaults.
+    """
     fit_fixed, calls = _profile()
 
     limits = _asymmetric_ci95_limits(fit_fixed, estimate, target, [], FACTORS, bounds=bounds)
@@ -101,6 +178,8 @@ def test_invalid_profile_arguments_return_nan_without_refitting(estimate, target
 
 
 def test_crossing_beyond_a_fit_bound_is_unresolved():
+    """Check that the search stops at the upper fit bound when the crossing lies beyond it.
+    """
     fit_fixed, calls = _profile()
     lower, upper = _asymmetric_ci95_limits(
         fit_fixed, ESTIMATE, np.log(3.0) ** 2, [0.0], FACTORS, bounds=(0.1, 4.0),
@@ -111,6 +190,8 @@ def test_crossing_beyond_a_fit_bound_is_unresolved():
 
 
 def test_estimate_at_lower_fit_bound_has_only_an_upper_limit():
+    """Check that a fit at the lower bound has no lower interval endpoint.
+    """
     fit_fixed, calls = _profile()
 
     lower, upper = _asymmetric_ci95_limits(
@@ -123,11 +204,15 @@ def test_estimate_at_lower_fit_bound_has_only_an_upper_limit():
 
 
 def test_reference_above_target_does_not_bracket_a_crossing():
+    """Check that a reference RSS above the threshold leaves both endpoints unresolved.
+    """
     fit_fixed, _ = _profile(rss_at_estimate=1.0)
     assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 0.5, [0.0], FACTORS)).all()
 
 
 def test_nonfinite_reference_rss_returns_nan_for_both_limits():
+    """Check that a nonfinite reference RSS stops the search after the first refit.
+    """
     fit_fixed, calls = _profile(rss_at_estimate=np.nan)
 
     limits = _asymmetric_ci95_limits(fit_fixed, ESTIMATE, 1.0, [0.0], FACTORS)
@@ -137,7 +222,30 @@ def test_nonfinite_reference_rss_returns_nan_for_both_limits():
 
 
 def test_failed_refit_on_one_side_preserves_the_other_limit():
+    """Check that a failed lower refit still allows the upper crossing to be found.
+    """
     def fit_fixed(value, start):
+        """Simulate a refit failure on the lower side of the estimate.
+
+        Parameters
+        ----------
+        value : float
+            Trial value at or above the estimate for a successful refit.
+        start : array_like
+            Initial nuisance parameters.
+
+        Returns
+        -------
+        rss : float
+            Squared log distance from the estimate.
+        parameters : array_like
+            Original nuisance parameters.
+
+        Raises
+        ------
+        RuntimeError
+            If the trial is below the estimate.
+        """
         if value < ESTIMATE:
             raise RuntimeError("Lower-side refit failed to converge")
         return np.log(value / ESTIMATE) ** 2, start
@@ -156,7 +264,33 @@ def test_failed_refit_on_one_side_preserves_the_other_limit():
     (7.0, True),
 ], ids=["crossing-before-bound", "amplitude-at-crossing", "bound-before-crossing"])
 def test_profile_checks_amplitude_at_the_rss_crossing(target_factor, upper_unresolved):
+    """Check whether an amplitude bound makes the upper limit unresolved.
+
+    Parameters
+    ----------
+    target_factor : float
+        Ratio of the unconstrained upper crossing to the fitted estimate.
+    upper_unresolved : bool
+        Whether the upper profile is expected to reach an amplitude bound
+        before or at its crossing.
+    """
     def fit_fixed(value, start):
+        """Simulate a nuisance amplitude that reaches its bound at four times the estimate.
+
+        Parameters
+        ----------
+        value : float
+            Positive trial value.
+        start : array_like
+            Initial nuisance parameters. Ignored by this synthetic refit.
+
+        Returns
+        -------
+        rss : float
+            Squared log distance from the estimate.
+        parameters : array_like
+            One-element list containing the simulated amplitude-bound flag.
+        """
         return np.log(value / ESTIMATE) ** 2, [value >= 4 * ESTIMATE]
 
     (lower, upper), blocked = _profile_kinetic_ci95(
@@ -180,6 +314,17 @@ def test_profile_checks_amplitude_at_the_rss_crossing(target_factor, upper_unres
 def test_kinetic_profile_retries_only_amplitude_bounds(
     required_amplitude, failed_factors, expected_factors,
 ):
+    """Check the retry schedule, unchanged rate bounds, and final endpoints.
+
+    Parameters
+    ----------
+    required_amplitude : float
+        Amplitude needed for an unconstrained synthetic fit.
+    failed_factors : tuple of float
+        Bound expansion factors whose reference refits fail to converge.
+    expected_factors : list of float
+        Expected sequence of expansion factors attempted by the profiler.
+    """
     observed = np.zeros(12)
     original_fit = np.full_like(observed, np.sqrt(4.0 / observed.size))
     params = np.array([ESTIMATE, 0.0, 1.0])
@@ -188,6 +333,33 @@ def test_kinetic_profile_retries_only_amplitude_bounds(
     attempted = []
 
     def fit_model(initial_parameters, low_bounds, high_bounds, *, fixed_koff=False, koff_value=None):
+        """Simulate a fit with a capped response amplitude and record each retry.
+
+        Parameters
+        ----------
+        initial_parameters : array_like
+            Starting values supplied by the profiler. The synthetic fit ignores them.
+        low_bounds, high_bounds : numpy.ndarray
+            Bounds for the free parameters. Only the amplitude bounds may widen.
+        fixed_koff : bool, optional
+            Whether to evaluate a fixed k_off trial. Defaults to a reference refit.
+        koff_value : float, optional
+            Trial rate for a fixed k_off refit.
+
+        Returns
+        -------
+        fitted : numpy.ndarray
+            The free parameters in fit order, including the capped amplitude.
+        covariance : None
+            The synthetic fit supplies no covariance.
+        predictions : list of numpy.ndarray
+            A single trace whose residuals reproduce the synthetic RSS.
+
+        Raises
+        ------
+        RuntimeError
+            If the reference refit is configured to fail at this expansion factor.
+        """
         factor = high_bounds[-1]
         np.testing.assert_allclose(low_bounds[-1], lower[-1] / factor)
         if fixed_koff:
@@ -225,9 +397,18 @@ def test_kinetic_profile_retries_only_amplitude_bounds(
 
 
 def test_kinetic_profile_needs_residual_degrees_of_freedom():
+    """Check that the profiler skips refitting when observation and parameter counts match.
+    """
     observed = np.array([1.0, 2.0])
 
     def fit_model(*args, **kwargs):
+        """Fail the test if the profiler attempts a refit.
+
+        Parameters
+        ----------
+        *args, **kwargs : object
+            Any arguments from an unexpected call to the fitter.
+        """
         pytest.fail("A profile needs more observations than fitted parameters")
 
     limits = _one_site_kinetic_ci95(
@@ -305,6 +486,13 @@ def test_refit_at_each_limit_reaches_the_desired_rss(noisy_fit, parameter, monke
 
 @pytest.mark.parametrize("shared_smax", [False, True], ids=["per-trace", "shared"])
 def test_association_only_limits_use_fitted_points_and_smax_groups(shared_smax):
+    """Check the association-only endpoints against independently refitted RSS values.
+
+    Parameters
+    ----------
+    shared_smax : bool
+        Use one amplitude per Smax group when True and one per trace when False.
+    """
     rng = np.random.default_rng(81)
     elapsed = np.arange(0, 302, 2.0)
     time = [elapsed + 12 * i for i in range(len(CONCS))]
@@ -343,6 +531,8 @@ def test_association_only_limits_use_fitted_points_and_smax_groups(shared_smax):
 
 
 def test_dissociation_only_limit_uses_time_limit_and_trimming():
+    """Check that dissociation endpoints use the trimmed fit window and are saved with the fit.
+    """
     rng = np.random.default_rng(21)
     t_assoc = np.arange(0, 81, 2.0)
     elapsed = np.arange(0, 302, 2.0)
@@ -384,6 +574,8 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming():
 
 
 def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bound():
+    """Check that widening Smax for profiling recovers the interval while preserving the saved fit.
+    """
     rng = np.random.default_rng(81)
     time = np.arange(0, 302, 2.0)
     signals = [
@@ -393,6 +585,18 @@ def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bou
     ]
 
     def fit_with_amplitude_cap(cap):
+        """Fit the synthetic association traces with a shared amplitude and a specified cap.
+
+        Parameters
+        ----------
+        cap : float
+            Factor applied to the initial Smax guess to set its upper bound.
+
+        Returns
+        -------
+        KineticsFitter
+            Fitter with the completed association-only fit and its original bounds.
+        """
         fitter = KineticsFitter([time] * len(CONCS), signals, CONCS)
         fitter.get_steady_state()
         fitter.Kd_ss = KD

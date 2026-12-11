@@ -2467,8 +2467,8 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         List of association signals to fit, each signal is a numpy array.
     assoc_time_lst : list
         List of association time arrays.
-    analyte_conc_lst : list
-        List of analyte concentrations, each element is a numpy array.
+    analyte_conc_lst : array_like
+        One analyte concentration per association trace, in trace order.
     disso_signal_lst : list
         List of dissociation signals to fit, each signal is a numpy array.
     disso_time_lst : list
@@ -2497,10 +2497,9 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
 
     Returns
     -------
-    float
-        Minimum Kd value for the 95% confidence interval, or NaN without a crossing.
-    float
-        Maximum Kd value for the 95% confidence interval, or NaN without a crossing.
+    lower, upper : float
+        Lower and upper profile endpoints. A side without an RSS crossing
+        is NaN.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2516,7 +2515,23 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                                      assoc_mask_lst=assoc_mask_lst)
 
     def fit_fixed_kd(Kd, start):
-        """Refit with Kd fixed, starting at start; return the RSS and the parameters."""
+        """Refit the joint association and dissociation model with Kd fixed.
+
+        Parameters
+        ----------
+        Kd : float
+            Trial Kd value in the same units as the estimate.
+        start : array_like
+            Starting values of the free parameters, clipped to their fit bounds.
+
+        Returns
+        -------
+        rss : float
+            Residual sum of squares over the retained association and
+            dissociation observations.
+        params : numpy.ndarray
+            Optimized parameters in fit order, excluding Kd and any fixed k_off.
+        """
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
@@ -2556,8 +2571,8 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         List of association signals to fit, each signal is a numpy array.
     assoc_time_lst : list
         List of association time arrays.
-    analyte_conc_lst : list
-        List of analyte concentrations, each element is a numpy array.
+    analyte_conc_lst : array_like
+        One analyte concentration per association trace, in trace order.
     disso_signal_lst : list
         List of dissociation signals to fit, each signal is a numpy array.
     disso_time_lst : list
@@ -2582,10 +2597,9 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
 
     Returns
     -------
-    float
-        Minimum koff value for the 95% confidence interval, or NaN without a crossing.
-    float
-        Maximum koff value for the 95% confidence interval, or NaN without a crossing.
+    lower, upper : float
+        Lower and upper profile endpoints. A side without an RSS crossing
+        is NaN.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2601,7 +2615,23 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                                      assoc_mask_lst=assoc_mask_lst)
 
     def fit_fixed_koff(Koff, start):
-        """Refit with koff fixed, starting at start; return the RSS and the parameters."""
+        """Refit the joint association and dissociation model with k_off fixed.
+
+        Parameters
+        ----------
+        Koff : float
+            Trial k_off value in the same units as the estimate.
+        start : array_like
+            Starting values of the free parameters, clipped to their fit bounds.
+
+        Returns
+        -------
+        rss : float
+            Residual sum of squares over the retained association and
+            dissociation observations.
+        params : numpy.ndarray
+            Optimized parameters in fit order, excluding k_off.
+        """
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
