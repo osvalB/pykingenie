@@ -381,7 +381,7 @@ def plot_steady_state(pyKinetics,
         if excluded_concentrations:
             fig.add_trace(go.Scatter(
                 x=excluded_concentrations, y=excluded_signals, mode='markers',
-                name='Excluded from fit', legendgroup='steady_state_excluded',
+                name='Excluded (not at equilibrium)', legendgroup='steady_state_excluded',
                 showlegend=not excluded_legend_shown,
                 marker=dict(symbol='x', color='#666666', size=marker_size * 1.4),
             ))

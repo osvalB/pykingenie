@@ -1303,7 +1303,7 @@ def plot_steady_state(
             marks.append(xy.scatter(
                 excluded_concentrations,
                 excluded_signals,
-                name="Excluded from fit",
+                name="Excluded (not at equilibrium)",
                 color="#666666",
                 size=trace.marker_size * 1.4,
                 opacity=trace.opacity,
