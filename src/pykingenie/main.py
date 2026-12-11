@@ -250,11 +250,19 @@ class KineticsAnalyzer:
         columns_to_convert     = ["Analyte_location", "Loading_location", "Replicate"]
         df[columns_to_convert] = df[columns_to_convert].apply(lambda col: col.astype(int))
 
-        # For each combination of SampleID, Experiment, and Replicate, create a unique ID
-        df['Smax_ID'] = (df['SampleID'].astype(str) +
-                         df['Experiment'].astype(str) +
-                         df['Replicate'].astype(str))
-        df['Smax_ID'] = pd.factorize(df['Smax_ID'])[0].astype(int)
+        # Single-cycle sensors have distinct capacities even when they share a sample ID.
+        sck_sensor = pd.Series('', index=df.index)
+        for name, experiment in self.experiments.items():
+            steps = getattr(experiment, 'df_steps', None)
+            if steps is not None and 'Type' in steps:
+                types = steps['Type'].tolist()
+                if any(types[i:i + 4] == ['ASSOC', 'DISASSOC', 'ASSOC', 'DISASSOC']
+                       for i in range(len(types) - 3)):
+                    rows = df['Experiment'] == name
+                    sck_sensor.loc[rows] = df.loc[rows, 'Sensor']
+        groups = pd.MultiIndex.from_arrays(
+            [df['SampleID'], df['Experiment'], df['Replicate'], sck_sensor])
+        df['Smax_ID'] = groups.factorize()[0]
 
         # Move specified columns to the end
         columns_to_move = ['Analyte_location', 'Loading_location', 'Replicate', 'Experiment']
@@ -322,7 +330,10 @@ class KineticsAnalyzer:
         Parameters
         ----------
         df : pandas.DataFrame
-            DataFrame containing experiment data.
+            Experiment data with one row per injection. An optional
+            ``Cycle_ID`` groups injections within an experiment independently
+            of ``Smax_ID``. When omitted, known single-cycle sequences are
+            identified from the sensor and acquisition steps.
         trim_time : float, optional
             Seconds, from the start of each association and each dissociation,
             left out of the kinetic fits. For example, 1 leaves out the first
@@ -348,6 +359,7 @@ class KineticsAnalyzer:
         time_assoc_all =  []
         assoc_all      =  []
         baseline_all   =  []
+        cycles_all     =  []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -396,6 +408,16 @@ class KineticsAnalyzer:
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
 
+            cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
+            cycle_start = getattr(experiment, '_association_cycle_start', None)
+            if pd.notna(cycle):
+                cycles_all.append((exp, cycle))
+            elif cycle_start is not None:
+                start = cycle_start(loading_loc, analyte_loc, replicate)
+                cycles_all.append((exp, sensor, start) if start is not None else None)
+            else:
+                cycles_all.append(None)
+
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
 
@@ -405,83 +427,42 @@ class KineticsAnalyzer:
         # Group by sample
         for unq in unique_sample:
 
-            assoc_lst = []
-            diss_lst  = []
-
-            time_assoc_lst = []
-            time_diss_lst  = []
-
-            lig_conc_vec = []
-            smax_id_vec  = []
-            baseline_lst = []
-
-            ids = df.index[(df['SampleID'] == unq) & (df['Select'])].tolist()
-            
-            # Iterate over the Smax IDs
-            unq_smax_id = df.loc[ids, 'Smax_ID'].unique()
-
-            message_for_sample = False
-
-            for smax_id in unq_smax_id:
-                ids = df.index[
-                    (df['SampleID'] == unq) &
-                    (df['Smax_ID'] == smax_id) &
-                    (df['Concentration_micromolar'] > 0) &
-                    (df['Select'])
-                ].tolist()
-
-                if len(ids) == 0:
-                    continue
-
-                if not message_for_sample:
-                    messages.append("Creating a new fitting object for sample: " + unq)
-                    message_for_sample = True
-
-                assoc_sel = [assoc_all[i] for i in ids]
-                diss_sel  = [diss_all[i]  for i in ids]
-
-                time_assoc_sel = [time_assoc_all[i] for i in ids]
-                time_diss_sel  = [time_diss_all[i]  for i in ids]
-                lig_conc       = df.loc[ids, 'Concentration_micromolar'].tolist()
-                smax_ids       = df.loc[ids, 'Smax_ID'].tolist()
-
-                # Append to the lists
-                assoc_lst.extend(assoc_sel)
-                diss_lst.extend(diss_sel)
-                time_assoc_lst.extend(time_assoc_sel)
-                time_diss_lst.extend(time_diss_sel)
-                lig_conc_vec.extend(lig_conc)
-                smax_id_vec.extend(smax_ids)
-                baseline_lst.extend(baseline_all[i] for i in ids)
-
-            if len(assoc_lst) == 0:
+            sample = df[(df['SampleID'] == unq) & df['Select']]
+            unq_smax_id = sample['Smax_ID'].unique()
+            selected = sample[sample['Concentration_micromolar'] > 0]
+            if selected.empty:
                 continue
 
-            # Find initial times of the association signal
-            time_inits = [t[0] for t in time_assoc_lst]
+            messages.append("Creating a new fitting object for sample: " + unq)
+            ids = [row for smax in unq_smax_id
+                   for row in selected.index[selected['Smax_ID'] == smax]]
+            cycle_indices = {}
+            for row in ids:
+                cycle = cycles_all[row]
+                if cycle is not None:
+                    cycle_indices.setdefault(cycle, len(cycle_indices))
 
-            # Find the index that sorts them
-            sorted_indices = [index for index, _ in sorted(enumerate(time_inits), key=lambda x: x[1])]
+            def sort_key(row):
+                cycle = cycles_all[row]
+                return cycle_indices.get(cycle, len(cycle_indices)), time_assoc_all[row][0]
 
-            # Sort them
-            time_assoc_lst = [time_assoc_lst[i] for i in sorted_indices]
-            assoc_lst      = [assoc_lst[i]      for i in sorted_indices]
-            time_diss_lst  = [time_diss_lst[i]  for i in sorted_indices]
-            diss_lst       = [diss_lst[i]       for i in sorted_indices]
-            lig_conc_vec   = [lig_conc_vec[i]   for i in sorted_indices]
-            smax_id_vec    = [smax_id_vec[i]    for i in sorted_indices]
+            ids.sort(key=sort_key)
+            time_assoc_lst = [time_assoc_all[i] for i in ids]
+            cycle_id = [cycle_indices.get(cycles_all[i]) for i in ids] if cycle_indices else None
 
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
-                association_signal_lst=assoc_lst,
-                lig_conc_lst=lig_conc_vec,
-                time_diss_lst=time_diss_lst,
-                dissociation_signal_lst=diss_lst,
-                smax_id=smax_id_vec,
-                name_lst=[f"{unq}_id_{smax}" for smax in unq_smax_id],
-                is_single_cycle=any([t[0] > 1 for t in time_assoc_lst]) or len(time_assoc_lst) == 1,
+                association_signal_lst=[assoc_all[i] for i in ids],
+                lig_conc_lst=selected.loc[ids, 'Concentration_micromolar'].tolist(),
+                time_diss_lst=[time_diss_all[i] for i in ids],
+                dissociation_signal_lst=[diss_all[i] for i in ids],
+                smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
+                name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
+                is_single_cycle=(cycle_id is not None or any(t[0] > 1 for t in time_assoc_lst)
+                                 or len(time_assoc_lst) == 1),
                 trim_time=trim_time,
-                dissociation_baselines=[baseline_lst[i] for i in sorted_indices],
+                dissociation_baselines=[baseline_all[i] for i in ids],
+                cycle_id=cycle_id,
             )
 
             fit.get_steady_state()

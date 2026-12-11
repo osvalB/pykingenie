@@ -36,7 +36,7 @@ from .utils.fitting_general import (
 from .utils.processing      import (
     subset_data,
     concat_signal_lst,
-    detect_time_list_continuos,
+    association_state_flags,
     expand_parameter_list,
     remove_at
 )
@@ -122,11 +122,10 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
     return *selected, remapped_ids, retained_groups
 
 
-def _loo_state_refit_indices(assoc_times, disso_times):
+def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None):
     """Find omissions whose successor needs a new starting state at the vacated index."""
-    continuous = detect_time_list_continuos(assoc_times, disso_times)
-    return {i - 1 for i in range(1, len(continuous))
-            if continuous[i] and assoc_times[i][0] >= 2}
+    _, chained = association_state_flags(assoc_times, disso_times, cycle_id)
+    return {i - 1 for i in np.flatnonzero(chained)}
 
 
 class KineticsFitter(KineticsFitterGeneral):
@@ -151,6 +150,10 @@ class KineticsFitter(KineticsFitterGeneral):
         List of experiment names.
     is_single_cycle : bool, optional
         Whether the experiment is a single cycle kinetics experiment.
+
+    cycle_id : sequence, optional
+        Cycle identifier per trace. Injections in each cycle are consecutive
+        and ordered. When omitted, the fit uses the historical timing rules.
 
     Attributes
     ----------
@@ -183,9 +186,9 @@ class KineticsFitter(KineticsFitterGeneral):
     lig_conc_lst_per_id : list
         Ligand concentrations per Smax ID.
     smax_guesses_unq : list
-        Smax guesses per association signal.
-    smax_guesses_shared : list
         Smax guesses per Smax ID.
+    smax_guesses_shared : list
+        Smax guesses per association signal, in trace order.
     fit_params_kinetics : pd.DataFrame
         DataFrame with the fitted parameters for the association/dissociation kinetics.
     fit_params_ss : pd.DataFrame
@@ -195,11 +198,12 @@ class KineticsFitter(KineticsFitterGeneral):
     """
 
     steady_state_excluded = ()
+    cycle_id = None
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
                  smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
-                 dissociation_baselines=None):
+                 dissociation_baselines=None, cycle_id=None):
         """
         Initialize the KineticsFitter class.
         
@@ -232,6 +236,11 @@ class KineticsFitter(KineticsFitterGeneral):
             baseline reference. Use None for intermediate single-cycle phases or
             unavailable references. Recorded baselines can block kinetics and
             provisional references can warn.
+        cycle_id : sequence, optional
+            One ID per association and dissociation pair, with each cycle in a
+            consecutive block in injection order. Separate cycles can share an
+            Smax ID. None marks an independent injection. Omitting the entire
+            sequence preserves the historical timing rules.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -247,7 +256,13 @@ class KineticsFitter(KineticsFitterGeneral):
         self.lig_conc_lst     = lig_conc_lst
         self.time_assoc_lst   = time_assoc_lst
         self.time_disso_lst   = time_diss_lst
-        self.is_single_cycle  = is_single_cycle
+        self.cycle_id = tuple(cycle_id) if cycle_id is not None else None
+        if self.cycle_id is not None and len(self.cycle_id) != len(time_assoc_lst):
+            raise ValueError("cycle_id must have one entry per association trace.")
+        self.is_single_cycle = (
+            is_single_cycle or (self.cycle_id is not None and any(
+                identity is not None for identity in self.cycle_id))
+        )
         self.trim_time        = trim_time
         self.dissociation_baselines = dissociation_baselines
 
@@ -289,6 +304,26 @@ class KineticsFitter(KineticsFitterGeneral):
         # This function is AI generated.
         return {'assoc_mask_lst': trim_masks(time_assoc_lst, self.trim_time),
                 'disso_mask_lst': trim_masks(time_disso_lst, self.trim_time)}
+
+    def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None):
+        """Return the point masks and optional cycle IDs for a joint refit.
+
+        omitted is the trace removed from the full cycle ID sequence by LOO.
+        """
+        options = self._fit_masks(time_assoc_lst, time_disso_lst)
+        if self.cycle_id is not None:
+            options['cycle_id'] = self.cycle_id if omitted is None else (
+                self.cycle_id[:omitted] + self.cycle_id[omitted + 1:])
+        return options
+
+    def _association_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None):
+        """Keep the dissociation timeline when scoring only association points."""
+        options = {'mask_lst': trim_masks(time_assoc_lst, self.trim_time)}
+        if self.cycle_id is not None and time_disso_lst is not None:
+            options['disso_time_lst'] = time_disso_lst
+            options['cycle_id'] = self.cycle_id if omitted is None else (
+                self.cycle_id[:omitted] + self.cycle_id[omitted + 1:])
+        return options
 
     def _grid_rss(self, assoc_lst, fit_assoc_lst, time_assoc_lst,
                   disso_lst, fit_disso_lst, time_disso_lst):
@@ -373,8 +408,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.lig_conc_lst_per_id  = [] # convert to list of lists, one list per unique smax id
 
         # Obtain the smax guesses, the maximum signal
-        smax_guesses_unq    = [] # One element per association signal
-        smax_guesses_shared = [] # One element per Smax ID
+        smax_guesses_unq = []
 
         for i,smax_id in enumerate(np.unique(self.smax_id)):
 
@@ -385,10 +419,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
             smax = np.max(self.signal_ss[i])
             smax_guesses_unq.append(smax*1.5)
-            smax_guesses_shared += [smax*1.5 for _ in range(len(idx))]
 
         self.smax_guesses_unq    = smax_guesses_unq
-        self.smax_guesses_shared = smax_guesses_shared
+        self.smax_guesses_shared = [smax_guesses_unq[group] for group in self.smax_id]
 
         return None
 
@@ -982,7 +1015,7 @@ class KineticsFitter(KineticsFitterGeneral):
         fit, cov, fit_vals = fit_one_site_association(
             self.assoc_lst,self.time_assoc_lst,self.lig_conc_lst,
             p0,low_bounds,high_bounds,smax_idx=self.smax_id,shared_smax=shared_smax,
-            mask_lst=trim_masks(self.time_assoc_lst, self.trim_time)
+            **self._association_fit_options(self.time_assoc_lst, self.time_disso_lst)
         )
 
         self.params = fit
@@ -1050,6 +1083,11 @@ class KineticsFitter(KineticsFitterGeneral):
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
 
+        state_refits = set()
+        if self.cycle_id is not None and self.time_disso_lst is not None:
+            state_refits = _loo_state_refit_indices(
+                self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+
         # Iterate over replicates that may share Smax ID
         for i in range(len(self.assoc_lst)):
 
@@ -1073,6 +1111,11 @@ class KineticsFitter(KineticsFitterGeneral):
 
             try:
 
+                time_disso = (None if self.time_disso_lst is None
+                              else remove_at(self.time_disso_lst, i))
+                options = self._association_fit_options(temp_time_assoc_lst, time_disso, omitted=i)
+                if i in state_refits:
+                    options['guess_s0_at'] = i
                 # run the fitting function on the modified lists
                 fit_loo, _, _ = fit_one_site_association(
                     temp_assoc_lst,
@@ -1083,7 +1126,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     high_bounds=temp_high_bounds,
                     smax_idx=temp_smax_idx,
                     shared_smax=self.shared_smax,
-                    mask_lst=trim_masks(temp_time_assoc_lst, self.trim_time)
+                    **options
                 )
 
                 Kd_loo.append(fit_loo[0])
@@ -1426,7 +1469,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 shared_smax=shared_smax,
                 fixed_t0=fixed_t0,
                 start_candidates=self._mtl_start_candidates(p0, fixed_t0),
-                **self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
+                **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
             )
 
             kwargs = {
@@ -1438,7 +1481,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 'shared_smax' : shared_smax,
                 'smax_idx' : self.smax_id,
                 'fixed_t0' : fixed_t0,
-                **self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
+                **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
             }
 
             fit, cov, fit_vals_assoc, fit_vals_disso,low_bounds, high_bounds = re_fit_2(
@@ -1462,7 +1505,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 smax_idx=self.smax_id,
                 shared_smax=shared_smax,
                 fixed_t0=fixed_t0,
-                **self._fit_masks(self.time_assoc_lst, self.time_disso_lst))
+                **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst))
 
         self.signal_assoc_fit = fit_vals_assoc
         self.signal_disso_fit = fit_vals_disso
@@ -1580,7 +1623,11 @@ class KineticsFitter(KineticsFitterGeneral):
 
             # one ktr per Smax group - replicates with the same Smax ID share the same ktr
             ktrs_loo = [[] for _ in range(n_ktr)]
-            state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+
+        state_refits = set()
+        if fit_ktr or self.cycle_id is not None:
+            state_refits = _loo_state_refit_indices(
+                self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
 
         # Iterate over replicates that may share Smax ID
         for i in range(len(self.assoc_lst)):
@@ -1620,12 +1667,12 @@ class KineticsFitter(KineticsFitterGeneral):
                 'initial_parameters' : temp_p0,
                 'low_bounds' : temp_low_bounds,
                 'high_bounds' : temp_high_bounds,
-                **self._fit_masks(temp_time_assoc_lst, temp_time_disso_lst)
+                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i)
             }
 
             fit_fx = fit_one_site_assoc_and_disso_ktr if fit_ktr else fit_one_site_assoc_and_disso
-            if fit_ktr and i in state_refits:
-                kwargs['fit_initial_state_at'] = i
+            if i in state_refits:
+                kwargs['fit_initial_state_at' if fit_ktr else 'guess_s0_at'] = i
 
             try:
                 # Run the fitting function on the modified lists.
@@ -1737,7 +1784,7 @@ class KineticsFitter(KineticsFitterGeneral):
             'disso_time_lst' : self.time_disso_lst,
             'shared_smax' : shared_smax,
             'smax_idx' : self.smax_id,
-            **self._fit_masks(self.time_assoc_lst, self.time_disso_lst),
+            **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst),
         }
 
         global_fit_params, cov, fitted_values_assoc, fitted_values_disso = fit_two_site_assoc_and_disso(
@@ -1930,7 +1977,7 @@ class KineticsFitter(KineticsFitterGeneral):
         fit_sigma = self.fit_sigma
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
 
         Kd_loo = []
         k_off_loo = []
@@ -1978,7 +2025,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 'fixed_t0' : fixed_t0,
                 'fit_sigma' : fit_sigma,
                 'fit_initial_state_at': i if i in state_refits else None,
-                **self._fit_masks(temp_time_assoc_lst, temp_time_disso_lst),
+                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i),
             }
 
             try:
@@ -2112,7 +2159,7 @@ class KineticsFitter(KineticsFitterGeneral):
             'shared_smax': shared_smax,
             'smax_idx': self.smax_id,
             'fixed_t0': True,
-            **self._fit_masks(time_assoc_lst_subsampled, time_disso_lst_subsampled),
+            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled),
         }
 
         # Edited with AI assistance: the fraction of site 1 has the same lower bound
@@ -2199,7 +2246,7 @@ class KineticsFitter(KineticsFitterGeneral):
             'shared_smax': shared_smax,
             'smax_idx': self.smax_id,
             'fixed_t0': fixed_t0,
-            **self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
+            **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
         }
 
         fit, cov, fit_vals_assoc, fit_vals_disso = fit_two_site_heterogeneous_ligand_assoc_and_disso(
@@ -2344,7 +2391,7 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd2_loo = []
         k_off2_loo = []
         fraction_site1_loo = []
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
 
         for i in range(len(self.assoc_lst)):
 
@@ -2382,7 +2429,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 'smax_idx': temp_smax_idx,
                 'fixed_t0': fixed_t0,
                 'fit_initial_state_at': i if i in state_refits else None,
-                **self._fit_masks(temp_time_assoc_lst, temp_time_disso_lst),
+                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i),
             }
 
             try:
@@ -2537,7 +2584,7 @@ class KineticsFitter(KineticsFitterGeneral):
             # optimizer tolerance make it 2-4x faster
             'rtol': 1e-5,
             'coarse': True,
-            **self._fit_masks(time_assoc_lst_subsampled, time_disso_lst_subsampled),
+            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled),
         }
 
         grid_rows = []
@@ -2571,7 +2618,7 @@ class KineticsFitter(KineticsFitterGeneral):
         # The coarse grid can rank a point of another basin first, so the final fit
         # starts from the best few grid points and keeps the lowest residual
         full_fit_kwargs = dict(smax_idx=self.smax_id, shared_smax=shared_smax, fixed_t0=fixed_t0,
-                               **self._fit_masks(self.time_assoc_lst, self.time_disso_lst))
+                               **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst))
         # Grid fits that differ only in the k_off1 start often converge to the same
         # point, so keep the best one for each fixed (k_a2, k_d2) pair
         starts = {}
@@ -2692,7 +2739,7 @@ class KineticsFitter(KineticsFitterGeneral):
         names = ['Kd1', 'k_off1', 'k_a2', 'k_d2']
         columns = ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]']
         estimates = {name: [] for name in names}
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
 
         for i in range(len(self.assoc_lst)):
             temp_time_assoc_lst = remove_at(copy.deepcopy(self.time_assoc_lst), i)
@@ -2711,7 +2758,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     temp_p0, temp_low_bounds, temp_high_bounds,
                     smax_idx=temp_smax_idx, shared_smax=self.shared_smax, fixed_t0=self.fixed_t0,
                     fit_initial_state_at=i if i in state_refits else None,
-                    **self._fit_masks(temp_time_assoc_lst, temp_time_disso_lst))
+                    **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i))
             except Exception:
                 continue
             for name, value in zip(names, fit_loo[:4]):
@@ -2798,7 +2845,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_signal_concat = concat_signal_lst(self.signal_assoc_fit+self.signal_disso_fit)
 
                 # Edited with AI assistance: only the points to fit count (trim_time)
-                masks = self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
+                masks = self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
                 if self.trim_time:
                     keep = np.concatenate(masks['assoc_mask_lst'] + masks['disso_mask_lst'])
                     exp_signal_concat = exp_signal_concat[keep]
@@ -2947,7 +2994,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     kon2_value=kc,
                     fixed_koff2 = True, # k_off2 refers here to the reverse rate constant of the induced fit
                     koff2_value=krev,
-                    **self._fit_masks(time_assoc_lst_subsampled, time_disso_lst_subsampled)
+                    **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled)
                 )
 
                 # Calculate the residuals for the signals - use the subsampled data
@@ -3022,7 +3069,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     fixed_t0=True,
                     max_nfev=400 * len(start),
                     fit_signal_ratio=fit_signal_ratio,
-                    **self._fit_masks(self.time_assoc_lst, self.time_disso_lst))
+                    **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst))
             except RuntimeError as error:
                 last_error = error
                 continue
@@ -3116,7 +3163,7 @@ class KineticsFitter(KineticsFitterGeneral):
         signal_ratio_loo = []
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
 
         for i in range(len(self.assoc_lst)):
 
@@ -3157,7 +3204,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 'smax_idx' : temp_smax_idx,
                 'fixed_t0' : True,
                 'fit_initial_state_at': i if i in state_refits else None,
-                **self._fit_masks(temp_time_assoc_lst, temp_time_disso_lst)
+                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i)
             }
 
             try:

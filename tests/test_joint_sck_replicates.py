@@ -1,0 +1,184 @@
+"""Joint surface kinetic fits with independent SCK clocks and shared rates."""
+
+import numpy as np
+import pytest
+
+from pykingenie import KineticsAnalyzer, SprTextExperiment
+from pykingenie.utils.quality_checks import association_equilibria, has_rising_dissociation
+from pykingenie.utils.signal_surface import (
+    one_site_association_analytical,
+    one_site_dissociation_analytical,
+    solve_bivalent_analyte_association,
+    solve_bivalent_analyte_dissociation,
+)
+from .test_bivalent_analyte import TRUTH as BIVALENT_TRUTH
+from .test_surface_csv_single_cycle_models import CASES, CONCS, T_ASSOC, T_DISSO, T_DISSO_END
+
+SCALES = (0.8, 1.0, 1.25)
+SENSORS = ("Cycle=1_Fc=2-1", "Cycle=1_Fc=3-1", "Cycle=1_Fc=4-1")
+KD, KOFF, SMAX = 0.05, 0.01, 0.6
+
+
+def _one_site():
+    def assoc(time, concentration, state):
+        signal = one_site_association_analytical(time, state, SMAX, KOFF, KD, concentration)
+        return signal, signal[-1]
+
+    def disso(time, state):
+        signal = one_site_dissociation_analytical(time, state, KOFF)
+        return signal, signal[-1]
+
+    return assoc, disso, 0.0
+
+
+def _bivalent(scale):
+    params = {**BIVALENT_TRUTH, 'Rmax': BIVALENT_TRUTH['Rmax'] * scale}
+
+    def assoc(time, concentration, state):
+        result = solve_bivalent_analyte_association(
+            time, concentration, **params, x1_0=state[0], x2_0=state[1])
+        return result[:, 0], result[-1, 1:]
+
+    def disso(time, state):
+        result = solve_bivalent_analyte_dissociation(
+            time, params['koff1'], params['ka2'], params['kd2'], params['Rmax'],
+            x1_0=state[0], x2_0=state[1])
+        return result[:, 0], result[-1, 1:]
+
+    return assoc, disso, (0.0, 0.0)
+
+
+def _experiment(tmp_path, case, scales=SCALES):
+    concentrations = [0.25, 0.5, 2.0, 8.0, 16.0] if case == 'bivalent_analyte' else CONCS
+    starts = 40 + np.arange(len(concentrations)) * (T_ASSOC + T_DISSO)
+    ends = starts + T_ASSOC
+    step = 2.0
+    time_assoc = np.arange(0, T_ASSOC, step)
+    columns = []
+    rng = np.random.default_rng(20)
+    for scale in scales:
+        if case == 'bivalent_analyte':
+            assoc, disso, state = _bivalent(scale)
+            scale = 1.0
+        else:
+            assoc, disso, state = CASES[case]['sim']() if case in CASES else _one_site()
+
+        phases = [np.zeros(int(starts[0] / step))]
+        for index, concentration in enumerate(concentrations):
+            signal, state = assoc(time_assoc, concentration, state)
+            phases.append(signal)
+            time_disso = np.arange(0, T_DISSO_END if index == len(concentrations) - 1 else T_DISSO, step)
+            signal, state = disso(time_disso, state)
+            phases.append(signal)
+        signal = np.concatenate(phases) * scale
+        signal += rng.normal(0, 0.0003 * max(1, signal.max()), signal.size)
+        columns.extend([np.arange(signal.size) * step, signal])
+
+    path = tmp_path / "replicates.txt"
+    np.savetxt(path, np.column_stack(columns), delimiter="\t",
+               header="\t".join(f"{name}_{axis}" for name in SENSORS for axis in "XY"), comments="")
+    experiment = SprTextExperiment("replicates")
+    experiment.read_file(path, single_cycle=True, sample_id="sample",
+                         association_start=starts.tolist(), association_end=ends.tolist(),
+                         concentrations=concentrations)
+    experiment.align_association()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    return analyzer
+
+
+@pytest.mark.parametrize("case", [*CASES, "one_to_one", "bivalent_analyte", "association", "dissociation"])
+def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case):
+    """Recover the global rates while each replicate starts with an empty surface."""
+    analyzer = _experiment(tmp_path, case)
+    data = analyzer.combined_ligand_conc_df
+    assert "Cycle_ID" not in data
+    # Deliberately shuffle the incoming table to exercise within-cycle ordering.
+    analyzer.generate_fittings(data.sample(frac=1, random_state=2))
+    fitter = analyzer.fittings["sample"]
+    cycle_ids = np.asarray(fitter.cycle_id)
+    first_steps = np.r_[True, cycle_ids[1:] != cycle_ids[:-1]]
+    assert len(set(cycle_ids)) == len(set(fitter.smax_id)) == 3
+    assert [t[0] for t, first in zip(fitter.time_assoc_lst, first_steps) if first] == [0, 0, 0]
+    assert len(fitter.time_assoc_lst) == 3 * len(CONCS)
+    for cycle in np.unique(cycle_ids):
+        steps = [t[0] for t, identity in zip(fitter.time_assoc_lst, cycle_ids) if identity == cycle]
+        assert np.all(np.diff(steps) > 0)
+
+    if case in CASES:
+        fit_options = CASES[case]['fit']
+    elif case == 'bivalent_analyte':
+        fit_options = {'fitting_model': 'bivalent_analyte'}
+    elif case in ('association', 'dissociation'):
+        fit_options = {'fitting_region': case}
+    else:
+        fit_options = {}
+    successful, failed = analyzer.submit_kinetics_fitting(
+        shared_smax=True, compute_k_obs=False, **fit_options)
+    assert successful == [fitter] and not failed
+
+    if case in CASES:
+        spec = CASES[case]
+        for name, expected in spec['expected'].items():
+            actual = fitter.fit_params_kinetics[name].to_numpy()
+            rtol = spec['rtol'].get(name, 0.10)
+            if name == 'Ktr':
+                np.testing.assert_allclose(sorted(actual), sorted(expected * np.asarray(SCALES)), rtol=rtol)
+            else:
+                np.testing.assert_allclose(actual, expected, rtol=rtol)
+    elif case == 'bivalent_analyte':
+        truth = [BIVALENT_TRUTH[name] for name in ('Kd1', 'koff1', 'ka2', 'kd2')]
+        np.testing.assert_allclose(fitter.params[:4], truth, rtol=0.10)
+    else:
+        assert fitter.k_off == pytest.approx(KOFF, rel=0.03)
+        if case != 'dissociation':
+            assert fitter.Kd == pytest.approx(KD, rel=0.03)
+            np.testing.assert_allclose(sorted(fitter.Smax), sorted(SMAX * np.asarray(SCALES)), rtol=0.03)
+
+    for measured, predicted in ((fitter.assoc_lst, fitter.signal_assoc_fit),
+                                (fitter.disso_lst, fitter.signal_disso_fit)):
+        if predicted is not None:
+            np.testing.assert_allclose(
+                [signal[0] for signal, first in zip(predicted, first_steps) if first],
+                [signal[0] for signal, first in zip(measured, first_steps) if first], atol=0.03)
+            difference = np.concatenate(measured) - np.concatenate(predicted)
+            assert np.sqrt(np.mean(difference**2)) < 0.002 * max(1, np.concatenate(measured).max())
+
+
+def test_explicit_cycle_ids_are_independent_of_smax_group(tmp_path):
+    """Keep the cycles independent when they intentionally share one capacity."""
+    analyzer = _experiment(tmp_path, 'one_to_one', scales=(1.0, 1.0, 1.0))
+    selected = analyzer.combined_ligand_conc_df.copy()
+    selected['Cycle_ID'] = selected['Sensor'].map(dict(zip(SENSORS, ('first', 'second', 'third'))))
+    selected['Smax_ID'] = 14
+    analyzer.generate_fittings(selected)
+    fitter = analyzer.fittings['sample']
+
+    assert len(set(fitter.cycle_id)) == 3
+    assert set(fitter.smax_id) == {0}
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=0.03)
+    fitter.calculate_ci95()
+    ci = fitter.fit_params_kinetics_ci95
+    estimates = np.array([fitter.Kd, fitter.k_off])
+    assert np.all(ci['95% CI lower'] < estimates)
+    assert np.all(ci['95% CI upper'] > estimates)
+    assert fitter.validate_fit_result()
+    fitter.cycle_id = (0,) * len(fitter.cycle_id)
+    with pytest.raises(ValueError, match="Fitting data have changed"):
+        fitter.validate_fit_result()
+
+
+def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
+    """A shorter replicate's final dissociation must still participate in QC."""
+    analyzer = _experiment(tmp_path, 'one_to_one')
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    fitter = analyzer.fittings['sample']
+    last_first_cycle = len(CONCS) - 1
+    fitter.time_assoc_lst[last_first_cycle] -= 10.0
+    checks = association_equilibria(fitter, min_signal_to_noise=10.0, max_slope=0.5)
+    assert not has_rising_dissociation(fitter, checks)
+    old = fitter.disso_lst[last_first_cycle]
+    fitter.disso_lst[last_first_cycle] = np.linspace(0, 1, old.size)
+    assert has_rising_dissociation(fitter, checks)

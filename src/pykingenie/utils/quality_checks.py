@@ -583,10 +583,15 @@ def has_rising_dissociation(fit, association_checks):
         return False
 
     if fit.is_single_cycle:
-        starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
-        if not np.isfinite(starts).any():
-            return False
-        selected = starts == np.max(starts[np.isfinite(starts)])
+        cycle_id = getattr(fit, 'cycle_id', None)
+        if cycle_id is None:
+            starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
+            if not np.isfinite(starts).any():
+                return False
+            selected = starts == np.max(starts[np.isfinite(starts)])
+        else:
+            last_by_cycle = {cycle: i for i, cycle in enumerate(cycle_id) if cycle is not None}
+            selected = np.isin(np.arange(len(cycle_id)), list(last_by_cycle.values()))
     else:
         doses = association_checks['Concentration [µM]']
         selected = doses == doses.max()

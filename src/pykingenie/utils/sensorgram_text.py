@@ -322,13 +322,6 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         samples = values_per_curve(sample_id, names, "sample_id")
         if any(not isinstance(sample, str) or not sample.strip() for sample in samples):
             raise ValueError("sample_id values must be non-empty strings.")
-        # shortcut: the fitter sorts a sample's injections by time across curves,
-        # so curves sharing a sample_id interleave and share one Smax; allow it
-        # once generate_fittings keeps each sensor's injections together.
-        if single_cycle and len(set(samples)) != len(samples):
-            raise ValueError(
-                "With single_cycle=True each curve needs its own sample_id."
-            )
         if single_cycle and concentrations is None:
             raise ValueError(
                 "single_cycle=True needs concentrations, one per injection."
