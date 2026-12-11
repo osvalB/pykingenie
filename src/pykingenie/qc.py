@@ -7,6 +7,28 @@ from numbers import Integral, Real
 
 
 def _validate_number(name, value, minimum=0, maximum=inf, *, include_minimum=True, include_maximum=True):
+    """Validate a finite numerical QC setting against its limits.
+
+    Parameters
+    ----------
+    name : str
+        Field name used in validation errors.
+    value : numbers.Real
+        Number to validate.
+    minimum, maximum : float, optional
+        Allowed interval, from zero to infinity by default.
+    include_minimum, include_maximum : bool, optional
+        Whether each endpoint is included. Both default to True.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the value is Boolean, nonnumeric, nonfinite, or outside the interval.
+    """
     if isinstance(value, bool) or not isinstance(value, Real) or not -inf < value < inf:
         raise ValueError(f"{name} must be a finite number")
     below = value < minimum if include_minimum else value <= minimum
@@ -18,11 +40,48 @@ def _validate_number(name, value, minimum=0, maximum=inf, *, include_minimum=Tru
 
 
 def _validate_count(name, value):
+    """Validate a positive count used by a QC check.
+
+    Parameters
+    ----------
+    name : str
+        Field name used in validation errors.
+    value : numbers.Integral
+        Count to validate.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the count is Boolean, nonintegral, or below one.
+    """
     if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
 
 
 def _validated_window(name, window):
+    """Validate an elapsed-time fraction window.
+
+    Parameters
+    ----------
+    name : str
+        Field name used in validation errors.
+    window : tuple or list of float
+        Start and end fractions with 0 <= start < end <= 1.
+
+    Returns
+    -------
+    tuple of float
+        The validated start and end fractions.
+
+    Raises
+    ------
+    ValueError
+        If the window is malformed or either fraction is outside the interval.
+    """
     if not isinstance(window, (tuple, list)) or len(window) != 2:
         raise ValueError(f"{name} must contain two time fractions")
     start, end = window
@@ -38,7 +97,7 @@ class PreFitQCConfig:
     The defaults apply to both MCK and SCK, with dose order checked in MCK
     only. Windows are inclusive fractions of the elapsed time in a phase.
 
-    Attributes
+    Parameters
     ----------
     association_min_signal_to_noise : float
         Minimum association end divided by point-to-point noise for evaluating
@@ -145,6 +204,18 @@ class PreFitQCConfig:
     weak_association_noise_lag_tolerance_seconds: float = 0.25
 
     def __post_init__(self):
+        """Validate thresholds and store each time window as a tuple.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ValueError
+            If a threshold or time window falls outside its allowed range, or the
+            rising-dissociation windows overlap.
+        """
         for name in ('steady_state_min_concentrations', 'fast_association_min_points',
                      'fast_dissociation_min_points'):
             _validate_count(name, getattr(self, name))
@@ -176,7 +247,7 @@ class PreFitQCConfig:
 class PostFitQCConfig:
     """Thresholds for surface post-fit QC in MCK and SCK.
 
-    Attributes
+    Parameters
     ----------
     bounds_relative_tolerance : float
         Relative distance from a fitted parameter to its bound, as a fraction
@@ -211,6 +282,18 @@ class PostFitQCConfig:
     dissociation_fraction_threshold: float = 0.05
 
     def __post_init__(self):
+        """Validate thresholds for the parameter, RMSE, and dissociation checks.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ValueError
+            If a threshold falls outside its allowed range or the RMSE failure
+            threshold is below the warning threshold.
+        """
         _validate_number('bounds_relative_tolerance', self.bounds_relative_tolerance, include_minimum=False)
         _validate_number('rmse_warn_threshold_percent', self.rmse_warn_threshold_percent, include_minimum=False)
         if self.rmse_fail_threshold_percent is not None:

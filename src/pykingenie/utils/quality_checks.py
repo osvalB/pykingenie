@@ -32,12 +32,42 @@ def successive_noise(signal):
 
 # Added with AI assistance.
 def _in_time_window(fraction, window):
+    """Identify samples inside an inclusive elapsed-time window.
+
+    Parameters
+    ----------
+    fraction : numpy.ndarray
+        Elapsed phase-time fraction for each sample.
+    window : tuple of float
+        Start and end fractions of the window.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask with one entry per sample.
+    """
     start, end = window
     return (fraction >= start) & (fraction <= end)
 
 
 def _lagged_noise(time, signal, lag_seconds, tolerance_seconds):
-    """Estimate noise from pairs of observed samples near the target time lag."""
+    """Estimate point noise from pairs of observations separated by a target lag.
+
+    Parameters
+    ----------
+    time, signal : numpy.ndarray
+        Increasing sample times in seconds and their corresponding responses.
+    lag_seconds : float
+        Target time separation between paired observations.
+    tolerance_seconds : float
+        Maximum absolute deviation from that separation.
+
+    Returns
+    -------
+    float or None
+        Estimated point noise in response units, or None with fewer than ten
+        matched pairs.
+    """
     target = time + lag_seconds
     right = np.searchsorted(time, target)
     starts = np.flatnonzero(right < len(time))
@@ -62,6 +92,23 @@ def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFI
     lagged pairs, use successive-point noise alone. One sufficiently strong
     replicate at the highest dose clears the check. An unusable trace at that
     dose leaves the dataset unevaluated by this check.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface traces and analyte concentrations to check.
+    min_signal_to_noise : float, optional
+        Minimum rise divided by noise for a replicate to clear the check.
+        Omit to use the configuration threshold.
+    config : PreFitQCConfig, optional
+        Settings for the signal-to-noise threshold, time windows, and lagged
+        noise estimate. Defaults to the standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when every evaluable highest-dose replicate has a weak rise.
+        False if one replicate clears the threshold or the dose is unevaluable.
     """
     if min_signal_to_noise is None:
         min_signal_to_noise = config.weak_association_min_signal_to_noise
@@ -435,8 +482,7 @@ def points_before(reached):
 
 # Added with AI assistance.
 def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
-    """
-    Compare the early dissociation of the highest concentration with a lower one.
+    """Compare the early dissociation of the highest concentration with a lower one.
 
     Only multi-cycle data are compared. The lower dose is selected by the configured
     minimum concentration ratio. Rebase each curve to its first dissociation point
@@ -448,6 +494,9 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     ----------
     fit : KineticsFitter
         Surface fitting with the curves to check. It does not need to be fitted.
+    config : PreFitQCConfig, optional
+        Settings for dose spacing, the comparison window, and response
+        tolerance. Defaults to the standard pre-fit settings.
 
     Returns
     -------
@@ -516,8 +565,7 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
 
 
 def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PREFIT_QC):
-    """
-    Measure how many points each curve takes to lose half of its signal, and flag it.
+    """Measure how many points each curve takes to lose half of its signal, and flag it.
 
     The signal lost is the difference between the end of the association and the end
     of the dissociation. Using the association means that a signal that is gone before
@@ -531,6 +579,9 @@ def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PR
         Dissociation points a curve must keep above half of the signal lost.
     min_signal_to_noise : float
         Curves that lose less than this multiple of the noise are not evaluated.
+    config : PreFitQCConfig, optional
+        Settings for the minimum decay and the slow-phase exception. Defaults
+        to the standard pre-fit settings.
 
     Returns
     -------
@@ -584,6 +635,23 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
     least three samples in each comparison window. The rise between windows
     must meet both the configured noise multiple and the configured fraction
     of the end-of-association response.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the measured association and dissociation traces.
+    association_checks : pandas.DataFrame
+        Association diagnostics in trace order. Uses the equilibrium flag,
+        association end response, and, for multi-cycle data, concentration.
+    config : PreFitQCConfig, optional
+        Settings for the comparison windows and minimum rise. Defaults to the
+        standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when any selected, evaluable curve has a sustained rise that
+        meets both thresholds.
     """
     if fit.time_disso_lst is None or fit.disso_lst is None:
         return False
@@ -638,6 +706,9 @@ def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):
         ``dissociation_baselines`` attribute with one entry per curve: None, or
         a (baseline, recorded) pair where recorded is True for a recorded
         baseline and False for a provisional reference.
+    config : PreFitQCConfig, optional
+        Settings for the late window and the two minimum-drop thresholds.
+        Defaults to the standard pre-fit settings.
 
     Returns
     -------
