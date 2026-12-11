@@ -6,6 +6,7 @@ import pytest
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _steady_state_asymmetric_ci95,
+    _steady_state_profile_limits,
     fit_steady_state_one_site,
     fit_steady_state_two_site,
     steady_state_one_site_asymmetric_ci95,
@@ -51,16 +52,18 @@ def test_steady_state_kd_limits_scale_with_concentration(titration, scale):
     np.testing.assert_allclose([row["Kd_min95"], row["Kd_max95"]], expected, rtol=1e-5)
 
 
-def test_steady_state_kd_profile_references_fit_with_relaxed_smax(titration):
+@pytest.mark.parametrize("use_fit_bounds", [True, False], ids=["fit-bounds", "legacy-call"])
+def test_steady_state_kd_profile_references_fit_with_relaxed_smax(titration, use_fit_bounds):
     concentrations, signal = titration
     lower, upper = [1e-4, 0.5], [100.0, 5.0]
     fit, _, _ = fit_steady_state_one_site(
         [signal], [concentrations], [0.5, 4.8], lower, upper,
     )
 
+    bounds = {"kd_bounds": (lower[0], upper[0])} if use_fit_bounds else {}
     limits = steady_state_one_site_asymmetric_ci95(
         fit[0], [signal], [concentrations], fit[1:],
-        lower[1:], upper[1:], kd_bounds=(lower[0], upper[0]),
+        lower[1:], upper[1:], **bounds,
     )
 
     # Widening the Smax bound gives the same optimum and profile as the
@@ -180,3 +183,75 @@ def test_heterogeneous_ligand_profiles_each_kd(excluded, expected_kd1, expected_
     assert_shared_interval(fitter, "Kd2", expected_kd2)
     if excluded:
         assert np.isnan(fitter.signal_ss_fit[0][excluded[0] - 1])
+
+
+@pytest.mark.parametrize(
+    "rss_target",
+    [None, 0.0, np.nan, 0.01],
+    ids=["no-residual-degrees-of-freedom", "zero-target", "nonfinite-target", "best-rss-above-target"],
+)
+def test_one_site_profile_without_a_valid_rss_reference_has_no_limits(rss_target):
+    limits = steady_state_one_site_asymmetric_ci95(
+        0.5, [[1.5, 2.0]], [[0.25, 1.0]], [3.3], [0.5], [10.0], rss_target,
+        kd_bounds=(0.1, 10.0),
+    )
+
+    assert np.isnan(limits).all()
+
+
+def test_one_site_profile_rejects_kd_bounds_excluding_the_estimate(titration):
+    concentrations, signal = titration
+
+    with pytest.raises(ValueError, match="contain the positive estimate"):
+        steady_state_one_site_asymmetric_ci95(
+            0.5, [signal], [concentrations], [5.0], [0.5], [10.0],
+            kd_bounds=(0.6, 10.0),
+        )
+
+
+def test_one_site_profile_zero_concentration_group_has_constant_rss(titration):
+    concentrations, signal = titration
+    fit, _, [prediction] = fit_steady_state_one_site(
+        [signal], [concentrations], [0.5, 5.0], [0.01, 0.5], [10.0, 10.0],
+    )
+    target = get_desired_rss(signal, prediction, signal.size, len(fit))
+    expected = steady_state_one_site_asymmetric_ci95(
+        fit[0], [signal], [concentrations], fit[1:], [0.5], [10.0], target, kd_bounds=(0.01, 10.0),
+    )
+
+    # The model predicts zero throughout this group, regardless of Kd or Smax.
+    blank_signal = np.array([0.02, -0.03, 0.04])
+    limits = steady_state_one_site_asymmetric_ci95(
+        fit[0], [signal, blank_signal], [concentrations, np.zeros_like(blank_signal)],
+        [fit[1], 1.0], [0.5, 0.1], [10.0, 10.0], target + np.dot(blank_signal, blank_signal),
+        kd_bounds=(0.01, 10.0),
+    )
+
+    assert np.isfinite(expected).all()
+    np.testing.assert_allclose(limits, expected, rtol=1e-9)
+
+
+def test_failed_constrained_refit_preserves_the_other_profile_limit():
+    def rss_at(kd):
+        if kd > 1.0:
+            raise RuntimeError("Constrained refit did not converge")
+        return (kd - 1.0) ** 2
+
+    lower, upper = _steady_state_profile_limits(rss_at, 1.0, (0.25, 4.0), 0.25)
+
+    assert lower == pytest.approx(0.5)
+    assert np.isnan(upper)
+
+
+def test_failed_widened_bounds_refit_has_no_interval(titration):
+    concentrations, signal = titration
+
+    def fit_model(**kwargs):
+        raise RuntimeError("Reference refit did not converge")
+
+    intervals = _steady_state_asymmetric_ci95(
+        fit_model, [signal], [concentrations], [0.5, 5.0], [0.01, 0.5], [10.0, 10.0], ("Kd",),
+    )
+
+    assert np.isnan(intervals["Kd_min95"])
+    assert np.isnan(intervals["Kd_max95"])
