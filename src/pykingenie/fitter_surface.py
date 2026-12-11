@@ -21,7 +21,7 @@ from .utils.fitting_surface import (
     fit_one_site_assoc_and_disso_ktr,
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
-    _one_site_kinetic_ci95,
+    _kinetic_ci95,
     initial_signal_guesses_where_needed,
     trim_masks,
     get_smax_upper_bound_factor,
@@ -2751,8 +2751,9 @@ class KineticsFitter(KineticsFitterGeneral):
             Stores a table in ``fit_params_kinetics_ci95`` with the columns
             ``Parameter``, ``95% CI lower``, and ``95% CI upper``. Association-only
             and joint association/dissociation fits have rows for Kd (µM) and
-            k_off (1/s). Dissociation-only fits have a row for k_off. Unresolved
-            endpoints are NaN. Unsupported fits, including mass transport,
+            k_off (1/s). Dissociation-only fits have a row for k_off. Joint
+            two-to-one fits also report sigma when cooperativity was fitted.
+            Unresolved endpoints are NaN. Unsupported fits, including mass transport,
             get an empty table.
 
         Raises
@@ -2763,9 +2764,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
         Notes
         -----
-        The RSS profile uses the fitted rate bounds. When a response amplitude
-        reaches its bound, the profile retries with amplitude bounds expanded
-        from their fitted values by factors of 5, 50, and up to 1000. Each
+        The RSS profile uses the original bounds for each profiled parameter.
+        When a response amplitude reaches its bound, the profile retries with
+        amplitude bounds expanded by factors of 5, 50, and up to 1000. Each
         retry refits its RSS reference, so the reference parameters can differ
         from the stored fit.
         """
@@ -2786,10 +2787,12 @@ class KineticsFitter(KineticsFitterGeneral):
 
         if fit_settings['fit_ktr'] or model not in (
             'one_site_association', 'one_site_dissociation', 'one_site_association_and_dissociation',
+            'two_site_association_and_dissociation',
         ):
             self.fit_params_kinetics_ci95 = pd.DataFrame()
             return None
 
+        profile_indices = {'Kd': 0, 'koff': 1}
         if model == 'one_site_dissociation':
             signal = self.disso_lst_subset
             time = self.time_disso_lst_subset
@@ -2798,7 +2801,7 @@ class KineticsFitter(KineticsFitterGeneral):
             signal_groups = (signal,)
             fitted_groups = (self.signal_disso_fit,)
             mask_groups = (mask,)
-            rate_names = ('koff',)
+            profile_indices = {'koff': 0}
             amplitude_start = 1
         elif model == 'one_site_association':
             mask = trim_masks(self.time_assoc_lst, self.trim_time)
@@ -2809,32 +2812,40 @@ class KineticsFitter(KineticsFitterGeneral):
             signal_groups = (self.assoc_lst,)
             fitted_groups = (self.signal_assoc_fit,)
             mask_groups = (mask,)
-            rate_names = ('Kd', 'koff')
             amplitude_start = 2
         else:
             masks = self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
-            s0_guesses = initial_signal_guesses_where_needed(
-                self.time_assoc_lst, self.assoc_lst, self.time_disso_lst,
-                assoc_mask_lst=masks['assoc_mask_lst'],
-            )
+            if model == 'two_site_association_and_dissociation':
+                joint_fit = fit_two_site_assoc_and_disso
+                fit_options = {'fit_sigma': self.fit_sigma}
+                if self.fit_sigma:
+                    profile_indices['sigma'] = 2
+                amplitude_start = len(self.params) - len(self.Smax)
+            else:
+                joint_fit = fit_one_site_assoc_and_disso
+                s0_guesses = initial_signal_guesses_where_needed(
+                    self.time_assoc_lst, self.assoc_lst, self.time_disso_lst,
+                    assoc_mask_lst=masks['assoc_mask_lst'],
+                )
+                fit_options = {'s0_guesses': s0_guesses}
+                amplitude_start = self.smax_param_start
+
             fit_model = partial(
-                fit_one_site_assoc_and_disso, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
+                joint_fit, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
                 self.disso_lst, self.time_disso_lst, smax_idx=self.smax_id,
                 shared_smax=fit_settings['shared_smax'], fixed_t0=fit_settings['fixed_t0'],
-                s0_guesses=s0_guesses, **masks,
+                **fit_options, **masks,
             )
             signal_groups = (self.assoc_lst, self.disso_lst)
             fitted_groups = (self.signal_assoc_fit, self.signal_disso_fit)
             mask_groups = (masks['assoc_mask_lst'], masks['disso_mask_lst'])
-            rate_names = ('Kd', 'koff')
-            amplitude_start = self.smax_param_start
 
-        intervals = _one_site_kinetic_ci95(
+        intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
-            self.params, self.low_bounds, self.high_bounds, rate_names,
-            amplitude_start=amplitude_start,
+            self.params, self.low_bounds, self.high_bounds, profile_indices,
+            amplitude_indices=np.arange(amplitude_start, len(self.params)),
         )
-        labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]'}
+        labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]', 'sigma': 'sigma'}
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],

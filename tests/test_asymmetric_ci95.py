@@ -1,8 +1,7 @@
 # This code is AI generated.
 """
-Asymmetric 95% confidence limits of Kd and koff (one-to-one model): each limit is
-where the RSS of the refit with the parameter fixed reaches the desired RSS. The
-limits are found with a root search and warm-started refits.
+Asymmetric 95% kinetic confidence limits use a root search over refitted RSS.
+Each limit is where the RSS with the parameter fixed reaches the desired RSS.
 """
 import numpy as np
 import pytest
@@ -11,11 +10,12 @@ import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _asymmetric_ci95_limits,
-    _one_site_kinetic_ci95,
+    _kinetic_ci95,
     _profile_kinetic_ci95,
     fit_one_site_assoc_and_disso,
     fit_one_site_association,
     fit_one_site_dissociation,
+    fit_two_site_assoc_and_disso,
     one_site_assoc_and_disso_asymmetric_ci95,
     one_site_assoc_and_disso_asymmetric_ci95_koff,
 )
@@ -23,6 +23,10 @@ from pykingenie.utils.math import get_desired_rss, get_rss
 from pykingenie.utils.signal_surface import (
     one_site_association_analytical,
     one_site_dissociation_analytical,
+    solve_two_site_association,
+    solve_two_site_cooperative_association,
+    solve_two_site_cooperative_dissociation,
+    solve_two_site_dissociation,
 )
 
 ESTIMATE = 2.0
@@ -381,9 +385,9 @@ def test_kinetic_profile_retries_only_amplitude_bounds(
         fitted = np.array([0.0, response]) if fixed_koff else np.array([rate, 0.0, response])
         return fitted, None, [prediction]
 
-    limits = _one_site_kinetic_ci95(
+    limits = _kinetic_ci95(
         fit_model, ([observed],), ([original_fit],), (None,),
-        params, lower, upper, ('koff',), amplitude_start=2,
+        params, lower, upper, {'koff': 0}, amplitude_indices=[2],
     )['koff']
 
     assert attempted == expected_factors
@@ -411,9 +415,9 @@ def test_kinetic_profile_needs_residual_degrees_of_freedom():
         """
         pytest.fail("A profile needs more observations than fitted parameters")
 
-    limits = _one_site_kinetic_ci95(
+    limits = _kinetic_ci95(
         fit_model, ([observed],), ([observed],), (None,),
-        [0.1, 1.5], [0.001, 0.1], [1, 5], ('koff',), amplitude_start=1,
+        [0.1, 1.5], [0.001, 0.1], [1, 5], {'koff': 0}, amplitude_indices=[1],
     )
 
     assert np.isnan(limits['koff']).all()
@@ -622,3 +626,136 @@ def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bou
     np.testing.assert_equal(constrained.params, original_params)
     np.testing.assert_equal(constrained.low_bounds, original_bounds[0])
     np.testing.assert_equal(constrained.high_bounds, original_bounds[1])
+
+
+
+def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
+    """Fit noisy synthetic 2:1 traces with the first two samples of each phase trimmed."""
+    rng = np.random.default_rng(31)
+    kd, koff = 0.6, 0.025
+    concentrations = [0.06, 0.2, 0.6, 2.0, 7.0]
+    elapsed_assoc = np.arange(0.0, 240.0, 3.0)
+    elapsed_disso = np.arange(0.0, 245.0, 3.0)
+    trim_time = 6
+    if fit_sigma:
+        associate = solve_two_site_cooperative_association
+        dissociate = solve_two_site_cooperative_dissociation
+        kinetics = {'sigma': 0.4}
+    else:
+        associate = solve_two_site_association
+        dissociate = solve_two_site_dissociation
+        kinetics = {}
+
+    assoc, disso = [], []
+    for i, concentration in enumerate(concentrations):
+        rmax_pl, rmax_lpl = (6.0, 12.0) if shared_smax else (6.0 + 0.3 * i, 12.0 + 0.4 * i)
+        amplitudes = {'Rmax_PL': rmax_pl, 'Rmax_LPL': rmax_lpl}
+        binding = associate(elapsed_assoc, concentration, koff / kd, koff, **kinetics, **amplitudes)
+        decay = dissociate(
+            elapsed_disso, koff, fPL_0=binding[-1, 1] / rmax_pl,
+            fLPL_0=binding[-1, 2] / rmax_lpl, **kinetics, **amplitudes,
+        )
+        assoc.append(binding[:, 0] + rng.normal(0, 0.035, elapsed_assoc.size) + (elapsed_assoc < trim_time))
+        disso.append(decay[:, 0] + rng.normal(0, 0.035, elapsed_disso.size) + (elapsed_disso < trim_time))
+
+    fitter = KineticsFitter(
+        [elapsed_assoc] * len(concentrations), assoc, concentrations,
+        [elapsed_disso + 240] * len(concentrations), disso, trim_time=trim_time,
+    )
+    fitter.get_steady_state()
+    fitter.Kd_ss = kd
+    fitter.fit_two_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_sigma=fit_sigma)
+    return fitter
+
+
+@pytest.mark.parametrize(("fit_sigma", "shared_smax", "fixed_t0"), [
+    (False, False, True),
+    (True, True, False),
+], ids=["noncooperative-local-response", "cooperative-shared-response-fitted-t0"])
+def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, shared_smax, fixed_t0):
+    fitter = _two_site_fitter(fit_sigma, shared_smax, fixed_t0)
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings['two_to_one'] = fitter
+
+    analyzer.calculate_asymmetric_error()
+
+    ci = fitter.fit_params_kinetics_ci95
+    labels = ["Kd [µM]", "k_off [1/s]"] + (["sigma"] if fit_sigma else [])
+    assert ci["Parameter"].tolist() == labels
+    fit_key = "two_site_cooperative" if fit_sigma else "two_site_association_and_dissociation"
+    assert fitter.fit_results[fit_key]["fit_params_kinetics_ci95"].equals(ci)
+    masks = fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst)
+
+    def retained_points(assoc, disso):
+        return np.concatenate(
+            [trace[mask] for trace, mask in zip(assoc, masks['assoc_mask_lst'])]
+            + [trace[mask] for trace, mask in zip(disso, masks['disso_mask_lst'])]
+        )
+
+    observed = retained_points(fitter.assoc_lst, fitter.disso_lst)
+    fitted = retained_points(fitter.signal_assoc_fit, fitter.signal_disso_fit)
+    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst)
+    bounds = (np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds))
+
+    for index, name in enumerate(("Kd", "koff", "sigma")[:len(labels)]):
+        lower, upper = ci.loc[index, ["95% CI lower", "95% CI upper"]]
+        assert bounds[0][index] <= lower < fitter.params[index] < upper <= bounds[1][index]
+        free = np.arange(len(fitter.params)) != index
+        for value in (lower, upper):
+            _, _, assoc, disso = fit_two_site_assoc_and_disso(
+                *data, fitter.params[free], bounds[0][free], bounds[1][free],
+                smax_idx=fitter.smax_id, shared_smax=shared_smax,
+                fixed_t0=fixed_t0, fit_sigma=fit_sigma, **masks,
+                **{f"fixed_{name}": True, f"{name}_value": value},
+            )
+            assert get_rss(observed, retained_points(assoc, disso)) == pytest.approx(target, rel=1e-6)
+
+    if fit_sigma:
+        lower, upper = ci.loc[2, ["95% CI lower", "95% CI upper"]]
+        fitter.high_bounds[2] = (fitter.params[2] + upper) / 2
+
+        fitter.calculate_ci95()
+
+        restricted = fitter.fit_params_kinetics_ci95
+        assert restricted.loc[2, "95% CI lower"] == pytest.approx(lower)
+        assert np.isnan(restricted.loc[2, "95% CI upper"])
+
+
+def test_two_site_ci95_retries_when_both_response_amplitudes_are_at_bounds():
+    fitter = _two_site_fitter(fit_sigma=True, shared_smax=True, fixed_t0=False)
+    fitter.calculate_ci95()
+    expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+
+    # Refit with both response capacities too low, leaving the other bounds intact.
+    upper_bounds = np.asarray(fitter.high_bounds).copy()
+    upper_bounds[-2:] = [4.0, 6.0]
+    params, _, assoc, disso = fit_two_site_assoc_and_disso(
+        fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+        fitter.disso_lst, fitter.time_disso_lst,
+        np.minimum(fitter.params, upper_bounds), fitter.low_bounds, upper_bounds,
+        smax_idx=fitter.smax_id, shared_smax=True, fixed_t0=False, fit_sigma=True,
+        **fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst),
+    )
+    np.testing.assert_allclose(params[-2:], upper_bounds[-2:])
+    fitter.params = params
+    fitter.Smax = params[-2:]
+    fitter.signal_assoc_fit = assoc
+    fitter.signal_disso_fit = disso
+    fitter.high_bounds = upper_bounds.copy()
+
+    fitter.calculate_ci95()
+
+    actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    np.testing.assert_equal(fitter.params, params)
+    np.testing.assert_equal(fitter.high_bounds, upper_bounds)
+
+
+@pytest.mark.parametrize("sigma_value", [None, 0.0, np.inf])
+def test_two_site_requires_positive_finite_fixed_sigma(sigma_value):
+    with pytest.raises(ValueError, match="fixed sigma must be finite and positive"):
+        fit_two_site_assoc_and_disso(
+            [], [], [], [], [], [], [], [], fixed_sigma=True, sigma_value=sigma_value,
+        )

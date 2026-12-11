@@ -1203,8 +1203,9 @@ class KineticsAnalyzer:
         Notes
         -----
         One-site association-only and joint association/dissociation fits report
-        Kd and k_off intervals. Dissociation-only fits report k_off. Read the
-        results from each fitting object's fit_params_kinetics_ci95 table.
+        Kd and k_off intervals. Dissociation-only fits report k_off. Joint
+        two-to-one fits also report sigma when cooperativity was fitted.
+        Read the results from each fitting object's fit_params_kinetics_ci95 table.
         """
         for kf in self.fittings.values():
 

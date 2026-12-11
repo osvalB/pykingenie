@@ -1189,7 +1189,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  fit_sigma=False,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, fixed_sigma=False, sigma_value=None):
     """
     Global fit to association and dissociation traces - two-site binding model.
 
@@ -1202,6 +1202,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
       [Kd, koff, (t0...), (Rmax_PL, Rmax_LPL)...]
     - fixed_Kd=False, fixed_koff=False, fit_sigma=True:
       [Kd, koff, sigma, (t0...), (Rmax_PL, Rmax_LPL)...]
+
+    Omit any fixed parameter from the input vector and its bounds.
 
     Parameters
     ----------
@@ -1237,6 +1239,10 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         Value of koff to use if fixed_koff is True.
     fit_sigma : bool, optional
         If True, fit sigma as a shared parameter for cooperativity, default is False.
+    fixed_sigma : bool, optional
+        Use the cooperative model with sigma fixed to ``sigma_value``.
+    sigma_value : float, optional
+        Positive value of sigma when ``fixed_sigma`` is True.
     fit_initial_state_at : int, optional
         Association index at which to fit a new starting state. Appends the
         fraction of bound ligand and the fraction of that ligand that is doubly bound.
@@ -1261,6 +1267,12 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     # Edited with AI assistance and reviewed by a human in PR #16: t0 is passed to the solver instead of being cancelled.
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
+
+    if fixed_sigma and (sigma_value is None or not np.isfinite(sigma_value) or sigma_value <= 0):
+        raise ValueError("A fixed sigma must be finite and positive.")
+    cooperative = fit_sigma or fixed_sigma
+    free_sigma = fit_sigma and not fixed_sigma
+    sigma_default = sigma_value if fixed_sigma else 1.0
 
     # Set a flag for associations that start from near-zero time.
     initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
@@ -1318,8 +1330,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         if not fixed_koff:
             idx += 1
 
-        sigma = args[idx] if fit_sigma else 1.0
-        if fit_sigma:
+        sigma = args[idx] if free_sigma else sigma_default
+        if free_sigma:
             idx += 1
 
         t0_vals = None
@@ -1358,7 +1370,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             else:
                 fpl0, flpl0 = 0.0, 0.0
 
-            if fit_sigma:
+            if cooperative:
                 y_assoc = solve_two_site_cooperative_association(
                     t_assoc_rel, analyte_conc, k_off / Kd, k_off, sigma,
                     Rmax_PL=rmax_pl, Rmax_LPL=rmax_lpl,
@@ -1377,7 +1389,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             fpl0_d = y_assoc[-1, 1] / rmax_pl if np.abs(rmax_pl) > 1e-15 else 0.0
             flpl0_d = y_assoc[-1, 2] / rmax_lpl if np.abs(rmax_lpl) > 1e-15 else 0.0
 
-            if fit_sigma:
+            if cooperative:
                 y_disso = solve_two_site_cooperative_dissociation(
                     t_dissoc, k_off, sigma,
                     Rmax_PL=rmax_pl, Rmax_LPL=rmax_lpl,
@@ -2303,9 +2315,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     return tuple(endpoints), amplitude_blocked
 
 
-def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                           params, low_bounds, high_bounds, rate_names, *, amplitude_start):
-    """Profile Kd and k_off for a one-site kinetic model.
+def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
+                  params, low_bounds, high_bounds, profile_indices, *, amplitude_indices):
+    """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
     ----------
@@ -2321,13 +2333,11 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         every point in that phase. Only included points count toward the RSS.
     params, low_bounds, high_bounds : array_like
         Fitted parameters and their final lower and upper fit bounds.
-    rate_names : sequence of str
-        Names of the leading parameters in ``params`` to profile, in the
-        same order. Use ``("koff",)`` for dissociation-only fits and
-        ``("Kd", "koff")`` for fits that include association data.
-    amplitude_start : int
-        Index of the first response amplitude in the full parameter vector.
-        Only the parameters from this index onward can use wider bounds.
+    profile_indices : dict of str to int
+        Names and indices of the fitted parameters to profile. Each name matches
+        the fixed-parameter options of ``fit_model``.
+    amplitude_indices : array_like of int
+        Indices of the fitted response amplitudes eligible for wider bounds.
 
     Returns
     -------
@@ -2356,7 +2366,7 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         return concat_signal_lst([trace for group in groups for trace in group])[mask]
 
     observed = vector(signal_groups)
-    intervals = dict.fromkeys(rate_names, (np.nan, np.nan))
+    intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
     if observed.size <= len(params):
         return intervals
 
@@ -2365,10 +2375,9 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     )
     reference = params
     best_rss = get_rss(observed, vector(fitted_groups))
-    amplitudes = slice(amplitude_start, None)
-    # Fixing a leading rate parameter shifts the amplitude block left by one.
-    free_amplitudes = slice(amplitude_start - 1, None)
-    pending = list(enumerate(rate_names))
+    amplitudes = np.zeros(len(params), dtype=bool)
+    amplitudes[amplitude_indices] = True
+    pending = list(profile_indices.items())
     for factor in (1, *_KINETIC_AMPLITUDE_RETRIES):
         lower, upper = low_bounds.copy(), high_bounds.copy()
         if factor != 1:
@@ -2384,9 +2393,10 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
         rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
         blocked = []
-        for index, name in pending:
+        for name, index in pending:
             free = np.arange(len(params)) != index
             free_lower, free_upper = lower[free], upper[free]
+            free_amplitudes = amplitudes[free]
 
             def fit_fixed(value, start):
                 """Refit the model at a fixed value of the profiled parameter.
@@ -2431,14 +2441,14 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                 at_upper = np.isclose(response, free_upper[free_amplitudes], rtol=1e-6, atol=1e-12)
                 return bool(np.any(at_lower | at_upper))
 
-            factors = _KD_CI_FACTORS if name == 'Kd' else _KOFF_CI_FACTORS
+            factors = _KOFF_CI_FACTORS if name == 'koff' else _KD_CI_FACTORS
             intervals[name], amplitude_blocked = _profile_kinetic_ci95(
                 fit_fixed, reference[index], rss_target, reference[free], factors,
                 bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
                 amplitude_at_bound=at_amplitude_bound,
             )
             if amplitude_blocked:
-                blocked.append((index, name))
+                blocked.append((name, index))
         if not blocked:
             break
         pending = blocked
