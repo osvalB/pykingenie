@@ -328,7 +328,7 @@ def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch
     monkeypatch.setattr(surface, "fit_one_site_assoc_and_disso", record_refit)
     fitter.calculate_ci95()
 
-    assert reference_caps == [5 * cap]
+    assert reference_caps == [5 * cap, 5 * cap]
     assert trial_caps and all(bound == 5 * cap for bound in trial_caps)
     assert fitter.high_bounds[-1] == cap
     ci = fitter.fit_params_kinetics_ci95

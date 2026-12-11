@@ -1,4 +1,6 @@
 import pytest
+
+from .test_asymmetric_ci95 import capture_resolved_profiles
 import numpy as np
 
 from pykingenie.fitter_surface import KineticsFitter
@@ -7,7 +9,7 @@ from pykingenie.utils.fitting_surface import (
     _fit_ordered_heterogeneous_kds,
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
 )
-from pykingenie.utils.math import get_desired_rss, get_rss
+from pykingenie.utils.math import get_rss
 from pykingenie.utils.signal_surface import (
     steady_state_two_site_heterogeneous_ligand,
     solve_two_site_heterogeneous_ligand_association,
@@ -431,11 +433,12 @@ def _noisy_heterogeneous_profile_fitter(fraction=0.35):
     return fitter
 
 
-def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order():
+def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order(monkeypatch):
     fitter = _noisy_heterogeneous_profile_fitter()
     analyzer = KineticsAnalyzer()
     analyzer.fittings['heterogeneous ligand'] = fitter
 
+    resolved = capture_resolved_profiles(monkeypatch)
     analyzer.calculate_asymmetric_error()
 
     ci = fitter.fit_params_kinetics_ci95
@@ -455,16 +458,16 @@ def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order():
     data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
             fitter.disso_lst, fitter.time_disso_lst)
     observed = retained(fitter.assoc_lst, fitter.disso_lst)
-    fitted = retained(fitter.signal_assoc_fit, fitter.signal_disso_fit)
-    threshold = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
     lower, upper = np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds)
+    assert len(resolved) == 5
     for index, name in enumerate(('Kd1', 'koff1', 'Kd2', 'koff2', 'fraction_site1')):
         endpoints = ci.loc[index, ['95% CI lower', '95% CI upper']]
         assert lower[index] <= endpoints.iloc[0] < fitter.params[index] < endpoints.iloc[1] <= upper[index]
         free = np.arange(len(fitter.params)) != index
+        refit_bounds, start, threshold = resolved[index]
         for value in endpoints:
             params, _, assoc, disso = fit_two_site_heterogeneous_ligand_assoc_and_disso(
-                *data, fitter.params[free], lower[free], upper[free],
+                *data, start, refit_bounds[0][free], refit_bounds[1][free],
                 shared_smax=False, smax_idx=fitter.smax_id, fixed_t0=False,
                 order_kd=True, **masks, **{f'fixed_{name}': True, f'{name}_value': value},
             )
@@ -475,8 +478,7 @@ def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order():
     fitter.high_bounds[2] = (fitter.Kd2 + ci.loc[2, '95% CI upper']) / 2
     fitter.calculate_ci95()
     restricted = fitter.fit_params_kinetics_ci95
-    assert restricted.loc[2, '95% CI lower'] == pytest.approx(ci.loc[2, '95% CI lower'])
-    assert np.isnan(restricted.loc[2, '95% CI upper'])
+    assert restricted.loc[2, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
 @pytest.mark.parametrize('refit_fails', [False, True])

@@ -262,142 +262,108 @@ def test_failed_refit_on_one_side_preserves_the_other_limit():
     assert upper == pytest.approx(3 * ESTIMATE)
 
 
-@pytest.mark.parametrize(("target_factor", "upper_unresolved"), [
-    (3.0, False),
+@pytest.mark.parametrize(("target_factor", "expected_hit"), [
+    (1.8, False),
+    (3.0, True),
     (4.5, True),
     (7.0, True),
-], ids=["crossing-before-bound", "amplitude-at-crossing", "bound-before-crossing"])
-def test_profile_checks_amplitude_at_the_rss_crossing(target_factor, upper_unresolved):
-    """Check whether an amplitude bound makes the upper limit unresolved.
-
-    Parameters
-    ----------
-    target_factor : float
-        Ratio of the unconstrained upper crossing to the fitted estimate.
-    upper_unresolved : bool
-        Whether the upper profile is expected to reach an amplitude bound
-        before or at its crossing.
-    """
+], ids=["clean-bracket", "bound-past-crossing", "bound-at-bracket", "bound-before-crossing"])
+def test_profile_discards_both_endpoints_on_any_trial_bound(target_factor, expected_hit):
     def fit_fixed(value, start):
-        """Simulate a nuisance amplitude that reaches its bound at four times the estimate.
-
-        Parameters
-        ----------
-        value : float
-            Positive trial value.
-        start : array_like
-            Initial nuisance parameters. Ignored by this synthetic refit.
-
-        Returns
-        -------
-        rss : float
-            Squared log distance from the estimate.
-        parameters : array_like
-            One-element list containing the simulated amplitude-bound flag.
-        """
         return np.log(value / ESTIMATE) ** 2, [value >= 4 * ESTIMATE]
 
-    (lower, upper), blocked = _profile_kinetic_ci95(
+    limits, hit = _profile_kinetic_ci95(
         fit_fixed, ESTIMATE, np.log(target_factor) ** 2, [False], FACTORS,
-        amplitude_at_bound=lambda fitted: fitted[0],
+        at_bound=lambda value, fitted: fitted[0],
     )
-
-    assert lower == pytest.approx(ESTIMATE / target_factor)
-    assert blocked is upper_unresolved
-    if upper_unresolved:
-        assert np.isnan(upper)
+    assert hit is expected_hit
+    if expected_hit:
+        assert np.isnan(limits).all()
     else:
-        assert upper == pytest.approx(ESTIMATE * target_factor)
+        assert limits == pytest.approx((ESTIMATE / target_factor, ESTIMATE * target_factor))
 
 
-@pytest.mark.parametrize(("required_amplitude", "failed_factors", "expected_factors"), [
+@pytest.mark.parametrize(("required_rate", "failed_factors", "expected_factors"), [
     (500.0, (), [5, 50, 1000]),
     (2000.0, (), [5, 50, 1000]),
     (25.0, (5,), [5, 50]),
 ], ids=["recovers-at-1000x", "still-bound-at-1000x", "failed-5x-reference"])
-def test_kinetic_profile_retries_only_amplitude_bounds(
-    required_amplitude, failed_factors, expected_factors,
-):
-    """Check the retry schedule, unchanged rate bounds, and final endpoints.
-
-    Parameters
-    ----------
-    required_amplitude : float
-        Amplitude needed for an unconstrained synthetic fit.
-    failed_factors : tuple of float
-        Bound expansion factors whose reference refits fail to converge.
-    expected_factors : list of float
-        Expected sequence of expansion factors attempted by the profiler.
-    """
-    observed = np.zeros(12)
+def test_kinetic_profile_retries_binding_rate_bounds(required_rate, failed_factors, expected_factors):
+    observed = np.zeros(20)
     original_fit = np.full_like(observed, np.sqrt(4.0 / observed.size))
-    params = np.array([ESTIMATE, 0.0, 1.0])
-    lower = np.array([0.2, -0.01, 0.1])
-    upper = np.array([20.0, 0.1, 1.0])
+    params = np.array([ESTIMATE, 1.0, 2.0])
+    lower = np.array([0.2, 0.1, 1.0])
+    upper = np.array([20.0, 1.0, 10.0])
     attempted = []
 
     def fit_model(initial_parameters, low_bounds, high_bounds, *, fixed_koff=False, koff_value=None):
-        """Simulate a fit with a capped response amplitude and record each retry.
-
-        Parameters
-        ----------
-        initial_parameters : array_like
-            Starting values supplied by the profiler. The synthetic fit ignores them.
-        low_bounds, high_bounds : numpy.ndarray
-            Bounds for the free parameters. Only the amplitude bounds may widen.
-        fixed_koff : bool, optional
-            Whether to evaluate a fixed k_off trial. Defaults to a reference refit.
-        koff_value : float, optional
-            Trial rate for a fixed k_off refit.
-
-        Returns
-        -------
-        fitted : numpy.ndarray
-            The free parameters in fit order, including the capped amplitude.
-        covariance : None
-            The synthetic fit supplies no covariance.
-        predictions : list of numpy.ndarray
-            A single trace whose residuals reproduce the synthetic RSS.
-
-        Raises
-        ------
-        RuntimeError
-            If the reference refit is configured to fail at this expansion factor.
-        """
-        factor = high_bounds[-1]
-        np.testing.assert_allclose(low_bounds[-1], lower[-1] / factor)
+        factor = high_bounds[-2]
+        nuisance = slice(None) if fixed_koff else slice(1, None)
+        np.testing.assert_allclose(low_bounds[nuisance], lower[1:] / factor)
+        np.testing.assert_allclose(high_bounds[nuisance], upper[1:] * factor)
         if fixed_koff:
             assert lower[0] <= koff_value <= upper[0]
-            assert low_bounds[0] == lower[1]
-            assert high_bounds[0] == upper[1]
+            profile_value = koff_value
         else:
-            np.testing.assert_equal(low_bounds[:2], lower[:2])
-            np.testing.assert_equal(high_bounds[:2], upper[:2])
+            assert (low_bounds[0], high_bounds[0]) == (lower[0], upper[0])
             attempted.append(factor)
             if factor in failed_factors:
                 raise RuntimeError("Reference refit failed to converge")
+            profile_value = ESTIMATE
 
-        response = min(required_amplitude, high_bounds[-1])
-        rate = koff_value if fixed_koff else ESTIMATE
-        reference_rss = 4.0 if response == high_bounds[-1] else 1.0
-        rss = reference_rss + np.log(rate / ESTIMATE) ** 2
+        constrained_rate = min(required_rate, high_bounds[-2])
+        reference_rss = 4.0 if constrained_rate == high_bounds[-2] else 1.0
+        rss = reference_rss + np.log(profile_value / ESTIMATE) ** 2
         prediction = np.full_like(observed, np.sqrt(rss / observed.size))
-        fitted = np.array([0.0, response]) if fixed_koff else np.array([rate, 0.0, response])
-        return fitted, None, [prediction]
+        fitted = [constrained_rate, 2.0] if fixed_koff else [profile_value, constrained_rate, 2.0]
+        return np.asarray(fitted), None, [prediction]
 
     limits = _kinetic_ci95(
         fit_model, ([observed],), ([original_fit],), (None,),
-        params, lower, upper, {'koff': 0}, amplitude_indices=[2],
+        params, lower, upper, {'koff': 0},
     )['koff']
 
     assert attempted == expected_factors
-    if required_amplitude >= expected_factors[-1]:
+    if required_rate >= expected_factors[-1]:
         assert np.isnan(limits).all()
     else:
         relaxed_fit = np.full_like(observed, np.sqrt(1.0 / observed.size))
         target = get_desired_rss(observed, relaxed_fit, observed.size, len(params))
         crossing = np.exp(np.sqrt(target - 1.0))
         assert limits == pytest.approx((ESTIMATE / crossing, ESTIMATE * crossing))
+
+
+def test_kinetic_retry_keeps_the_physical_limit_on_a_nuisance_fraction():
+    observed = np.zeros(10)
+    fitted = np.ones_like(observed)
+    reference_bounds = []
+
+    def fit_model(initial_parameters, low_bounds, high_bounds):
+        reference_bounds.append((low_bounds[1], high_bounds[1]))
+        return np.array([2.0, high_bounds[1]]), None, [fitted]
+
+    intervals = _kinetic_ci95(
+        fit_model, ([observed],), ([fitted],), (None,),
+        [2.0, 1.0], [0.25, 0.01], [6.0, 1.0], {'Kd': 0}, high_limits=[np.inf, 1.0],
+    )
+
+    assert np.isnan(intervals['Kd']).all()
+    np.testing.assert_allclose(reference_bounds, [(0.002, 1.0), (0.0002, 1.0), (0.00001, 1.0)])
+
+
+def test_fixed_threshold_profile_rejects_a_reference_thats_always_at_a_bound():
+    attempted = []
+
+    def fit_fixed(value, start, lower, upper):
+        attempted.append(upper[0])
+        return (value - ESTIMATE) ** 2, upper
+
+    limits = fitting_surface._kinetic_ci95_fixed_threshold(
+        fit_fixed, ESTIMATE, 1.0, [1.0], [0.1], [1.0], FACTORS,
+    )
+
+    assert attempted == [1.0, 5.0, 50.0, 1000.0]
+    assert np.isnan(limits).all()
 
 
 def test_kinetic_profile_needs_residual_degrees_of_freedom():
@@ -417,7 +383,7 @@ def test_kinetic_profile_needs_residual_degrees_of_freedom():
 
     limits = _kinetic_ci95(
         fit_model, ([observed],), ([observed],), (None,),
-        [0.1, 1.5], [0.001, 0.1], [1, 5], {'koff': 0}, amplitude_indices=[1],
+        [0.1, 1.5], [0.001, 0.1], [1, 5], {'koff': 0},
     )
 
     assert np.isnan(limits['koff']).all()
@@ -642,6 +608,29 @@ def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bou
 
 
 
+def capture_resolved_profiles(monkeypatch):
+    """Record the effective bounds and RSS threshold for each accepted profile."""
+    retry_bounds = fitting_surface._kinetic_retry_bounds
+    profile = fitting_surface._profile_kinetic_ci95
+    bounds = None
+    resolved = []
+
+    def record_bounds(*args, **kwargs):
+        nonlocal bounds
+        bounds = retry_bounds(*args, **kwargs)
+        return bounds
+
+    def record_profile(fit_fixed, estimate, rss_desired, initial_parameters, *args, **kwargs):
+        limits, retry = profile(fit_fixed, estimate, rss_desired, initial_parameters, *args, **kwargs)
+        if not retry and np.isfinite(limits).all():
+            resolved.append((bounds, initial_parameters, rss_desired))
+        return limits, retry
+
+    monkeypatch.setattr(fitting_surface, '_kinetic_retry_bounds', record_bounds)
+    monkeypatch.setattr(fitting_surface, '_profile_kinetic_ci95', record_profile)
+    return resolved
+
+
 def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
     """Fit noisy synthetic 2:1 traces with the first two samples of each phase trimmed."""
     rng = np.random.default_rng(31)
@@ -685,11 +674,12 @@ def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
     (False, False, True),
     (True, True, False),
 ], ids=["noncooperative-local-response", "cooperative-shared-response-fitted-t0"])
-def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, shared_smax, fixed_t0):
+def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, shared_smax, fixed_t0, monkeypatch):
     fitter = _two_site_fitter(fit_sigma, shared_smax, fixed_t0)
     analyzer = KineticsAnalyzer()
     analyzer.fittings['two_to_one'] = fitter
 
+    resolved = capture_resolved_profiles(monkeypatch)
     analyzer.calculate_asymmetric_error()
 
     ci = fitter.fit_params_kinetics_ci95
@@ -706,19 +696,19 @@ def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, sh
         )
 
     observed = retained_points(fitter.assoc_lst, fitter.disso_lst)
-    fitted = retained_points(fitter.signal_assoc_fit, fitter.signal_disso_fit)
-    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
     data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
             fitter.disso_lst, fitter.time_disso_lst)
     bounds = (np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds))
 
+    assert len(resolved) == len(labels)
     for index, name in enumerate(("Kd", "koff", "sigma")[:len(labels)]):
         lower, upper = ci.loc[index, ["95% CI lower", "95% CI upper"]]
         assert bounds[0][index] <= lower < fitter.params[index] < upper <= bounds[1][index]
         free = np.arange(len(fitter.params)) != index
+        refit_bounds, start, target = resolved[index]
         for value in (lower, upper):
             _, _, assoc, disso = fit_two_site_assoc_and_disso(
-                *data, fitter.params[free], bounds[0][free], bounds[1][free],
+                *data, start, refit_bounds[0][free], refit_bounds[1][free],
                 smax_idx=fitter.smax_id, shared_smax=shared_smax,
                 fixed_t0=fixed_t0, fit_sigma=fit_sigma, **masks,
                 **{f"fixed_{name}": True, f"{name}_value": value},
@@ -726,14 +716,13 @@ def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, sh
             assert get_rss(observed, retained_points(assoc, disso)) == pytest.approx(target, rel=1e-6)
 
     if fit_sigma:
-        lower, upper = ci.loc[2, ["95% CI lower", "95% CI upper"]]
+        upper = ci.loc[2, "95% CI upper"]
         fitter.high_bounds[2] = (fitter.params[2] + upper) / 2
 
         fitter.calculate_ci95()
 
         restricted = fitter.fit_params_kinetics_ci95
-        assert restricted.loc[2, "95% CI lower"] == pytest.approx(lower)
-        assert np.isnan(restricted.loc[2, "95% CI upper"])
+        assert restricted.loc[2, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
 def test_two_site_ci95_retries_when_both_response_amplitudes_are_at_bounds():

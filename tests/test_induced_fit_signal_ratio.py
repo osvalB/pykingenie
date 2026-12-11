@@ -419,8 +419,7 @@ def test_induced_fit_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_ratio)
         fitter.calculate_ci95()
 
         restricted = fitter.fit_params_kinetics_ci95
-        assert restricted.loc[4, "95% CI lower"] == pytest.approx(ci.loc[4, "95% CI lower"])
-        assert np.isnan(restricted.loc[4, "95% CI upper"])
+        assert restricted.loc[4, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
 

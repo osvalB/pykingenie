@@ -2622,9 +2622,9 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
-_KD_CI_FACTORS = (1.1, 1.5, 2, 5, 10, 25, 50, 100)
-_KOFF_CI_FACTORS = (1.02, *_KD_CI_FACTORS)
-_KINETIC_AMPLITUDE_RETRIES = (5, 50, 1000)
+_KD_CI_FACTORS = (1.001, 1.003, 1.01, 1.03, 1.06, 1.1, 1.5, 2, 5, 10, 25, 50, 100)
+_KOFF_CI_FACTORS = (*_KD_CI_FACTORS[:3], 1.02, *_KD_CI_FACTORS[3:])
+_KINETIC_BOUND_FACTORS = (1, 5, 50, 1000)
 
 
 def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
@@ -2667,8 +2667,30 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
     return limits
 
 
+class _KineticProfileBoundHit(Exception):
+    """Stop this profile attempt when a reference fit or trial touches a bound."""
+
+    def __init__(self, *, retry):
+        self.retry = retry
+
+
+def _kinetic_bound_touched(values, lower, upper):
+    """Detect an active bound, including a solver result just inside it."""
+    at_lower = (values <= lower) | np.isclose(values, lower, rtol=1e-6, atol=np.where(np.equal(lower, 0), 1e-12, 0))
+    at_upper = (values >= upper) | np.isclose(values, upper, rtol=1e-6, atol=np.where(np.equal(upper, 0), 1e-12, 0))
+    return bool(np.any(at_lower | at_upper))
+
+
+def _kinetic_retry_bounds(lower, upper, factor, high_limits=np.inf):
+    """Expand the supplied fit bounds without going beyond a physical limit."""
+    return (
+        np.array([expand_low_bound(value, factor) for value in lower]),
+        np.minimum([expand_high_bound(value, factor) for value in upper], high_limits),
+    )
+
+
 def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
-                          *, bounds=None, best_rss=None, amplitude_at_bound=None, linear=False):
+                          *, bounds=None, best_rss=None, at_bound=None, linear=False):
     """Find RSS threshold crossings around a fitted parameter.
 
     Refits start from the nuisance parameters of the nearest evaluated
@@ -2693,10 +2715,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         ``estimate * 1e4``.
     best_rss : float, optional
         RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
-    amplitude_at_bound : callable, optional
-        Function that receives the fitted nuisance parameters and returns
-        whether any response amplitude is at its current bound. Omit it to
-        search without checking amplitude bounds.
+    at_bound : callable, optional
+        Receives the trial value and refitted nuisance parameters. Returns
+        True if a parameter has reached its bound.
     linear : bool, optional
         Search in the original parameter units, including zero or negative
         values within the supplied bounds. Default is a positive log-scale search.
@@ -2706,9 +2727,10 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     limits : tuple of float
         Lower and upper endpoints in the units of ``estimate``. A side is NaN
         when the search fails to establish an unblocked threshold crossing.
-    amplitude_blocked : bool
-        Whether an amplitude bound interrupted the search before an endpoint
-        was found, or affected the reference fit or a threshold crossing.
+    retry : bool
+        Whether a nuisance bound invalidated the attempt and can be widened.
+        A hit on the profiled parameter invalidates both endpoints and ends
+        the search because its bounds remain fixed.
     """
     limits = (np.nan, np.nan)
     if not (np.isfinite(estimate) and np.isfinite(rss_desired) and rss_desired > 0):
@@ -2744,6 +2766,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         ValueError
             If the refit returns a non-finite RSS.
         """
+        if at_bound is not None and bounds is not None and _kinetic_bound_touched(value, *bounds):
+            raise _KineticProfileBoundHit(retry=False)
         if value not in refits:
             start = initial_parameters
             if refits:
@@ -2756,55 +2780,42 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
             if not np.isfinite(rss):
                 raise ValueError("The profile refit returned a non-finite RSS.")
             refits[value] = rss, fitted
-        return refits[value][0] - rss_desired
-
-    def blocked_at(value):
-        """Check amplitude bounds for a cached profile trial.
-
-        Parameters
-        ----------
-        value : float
-            Profiled parameter value whose refit is already cached.
-
-        Returns
-        -------
-        bool
-            Whether the bound check is enabled and a refitted amplitude is at
-            its bound.
-        """
-        return amplitude_at_bound is not None and amplitude_at_bound(refits[value][1])
+        rss, fitted = refits[value]
+        if at_bound is not None and at_bound(value, fitted):
+            raise _KineticProfileBoundHit(retry=True)
+        return rss - rss_desired
 
     try:
         center = excess(estimate)
         if not np.isfinite(center) or center > 0:
             return limits, False
+    except _KineticProfileBoundHit as hit:
+        return limits, hit.retry
     except (RuntimeError, ValueError):
         return limits, False
-    if blocked_at(estimate):
-        return limits, True
 
     if not linear:
         log_estimate = np.log(estimate)
         log_steps = np.log(test_factors)
     xtol = 1e-12 * (max(1.0, abs(estimate)) if linear else estimate)
     endpoints = []
-    amplitude_blocked = False
     for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
         limit = np.nan
         if linear:
             # Sample progressively farther from the estimate and include the exact bound.
             fractions = np.geomspace(1e-4, 1.0, 13)
-            trials = np.r_[estimate + (bound - estimate) * fractions[:-1], bound]
+            trials = np.r_[estimate + (bound - estimate) * np.sort(np.r_[fractions[:-1], 0.9, 0.99]), bound]
         else:
             distance = abs(np.log(bound) - log_estimate)
             steps = np.minimum(log_steps, distance)
             # Extend the search using log-spaced brackets, all the way to the bound.
             extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
             steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
+            steps = np.unique(np.r_[steps, distance * 0.9, distance * 0.99])
             trials = (
                 bound if step == distance else np.exp(log_estimate + direction * step)
-                for step in np.unique(steps)
+                for step in steps
             )
         for trial in trials:
             outer = np.clip(trial, lower, upper)
@@ -2813,28 +2824,24 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
             try:
                 if excess(outer) >= 0:
                     root = brentq(excess, *sorted((inner, outer)), xtol=xtol, rtol=1e-8)
-                    # The outer trial can overshoot both the root and an amplitude bound.
                     excess(root)
-                    root_blocked = blocked_at(root)
-                    if not root_blocked:
-                        limit = root
-                    amplitude_blocked |= root_blocked
+                    limit = root
                     break
-                if blocked_at(outer):
-                    amplitude_blocked = True
-                    break
+            except _KineticProfileBoundHit as hit:
+                return limits, hit.retry
             except (RuntimeError, ValueError):
                 # An unsuccessful refit cannot establish a crossing on this side.
                 break
             inner = outer
         endpoints.append(limit)
 
-    return tuple(endpoints), amplitude_blocked
+    return tuple(endpoints), False
 
 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                  params, low_bounds, high_bounds, profile_indices, *, amplitude_indices,
-                  fixed_options=None, linear_profiles=(), reference_start=None):
+                  params, low_bounds, high_bounds, profile_indices, *,
+                  fixed_options=None, linear_profiles=(), reference_start=None,
+                  high_limits=np.inf, adapt_model=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -2855,8 +2862,6 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     profile_indices : dict of str to int
         Names and indices of the fitted parameters to profile. Each name matches
         the fixed-parameter options of ``fit_model`` unless overridden.
-    amplitude_indices : array_like of int
-        Indices of the fitted response amplitudes eligible for wider bounds.
     fixed_options : dict of str to callable, optional
         Overrides for parameters with model-specific fixing options. Each
         callable accepts a trial value and returns keyword arguments for the fitter.
@@ -2864,8 +2869,13 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         Names of parameters to search in their original units. The other
         parameters use the positive log-scale search.
     reference_start : array_like, optional
-        Second starting point for amplitude-expanded reference refits. Use
-        the refit with lower RSS when both starting points succeed.
+        Second starting point for reference refits with wider nuisance bounds.
+        Use the refit with lower RSS when both starting points succeed.
+    high_limits : float or array_like, optional
+        Physical upper limits on widened bounds. Defaults to infinity.
+    adapt_model : callable, optional
+        Receives the expansion factor and returns the fitter for that attempt
+        and an additional bound check for derived parameterizations.
 
     Returns
     -------
@@ -2904,104 +2914,77 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     params, low_bounds, high_bounds = (
         np.asarray(values, dtype=float) for values in (params, low_bounds, high_bounds)
     )
-    reference = params
-    best_rss = get_rss(observed, vector(fitted_groups))
-    amplitudes = np.zeros(len(params), dtype=bool)
-    amplitudes[amplitude_indices] = True
-    pending = list(profile_indices.items())
+    original_rss = get_rss(observed, vector(fitted_groups))
     fixed_options = fixed_options or {}
-    for factor in (1, *_KINETIC_AMPLITUDE_RETRIES):
-        lower, upper = low_bounds.copy(), high_bounds.copy()
-        if factor != 1:
-            lower[amplitudes] = [expand_low_bound(bound, factor) for bound in low_bounds[amplitudes]]
-            upper[amplitudes] = [expand_high_bound(bound, factor) for bound in high_bounds[amplitudes]]
-            starts = (reference,) if reference_start is None else (reference, reference_start)
-            retry_rss = np.inf
-            for start in starts:
-                try:
-                    candidate, _, *predictions = fit_model(
-                        initial_parameters=np.clip(start, lower, upper),
-                        low_bounds=lower, high_bounds=upper,
-                    )
-                except (RuntimeError, ValueError):
-                    continue
-                candidate_rss = get_rss(observed, vector(predictions))
-                if candidate_rss < retry_rss:
-                    reference, retry_rss = candidate, candidate_rss
-            if not np.isfinite(retry_rss):
-                continue
-            best_rss = retry_rss
+    for name, index in profile_indices.items():
+        free = np.arange(len(params)) != index
+        bounds = (low_bounds[index], high_bounds[index])
+        reference = params
+        best_rss = original_rss
+        factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
 
-        rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
-        blocked = []
-        for name, index in pending:
-            free = np.arange(len(params)) != index
+        for factor in _KINETIC_BOUND_FACTORS:
+            lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
+            lower[index], upper[index] = bounds
+            fit, extra_at_bound = (fit_model, None) if adapt_model is None else adapt_model(factor)
+
+            if factor != 1:
+                starts = (reference,) if reference_start is None else (reference, reference_start)
+                retry_rss = np.inf
+                for start in starts:
+                    try:
+                        candidate, _, *predictions = fit(
+                            initial_parameters=np.clip(start, lower, upper),
+                            low_bounds=lower, high_bounds=upper,
+                        )
+                    except (RuntimeError, ValueError):
+                        continue
+                    candidate_rss = get_rss(observed, vector(predictions))
+                    if candidate_rss < retry_rss:
+                        reference, retry_rss = candidate, candidate_rss
+                if not np.isfinite(retry_rss):
+                    continue
+                best_rss = retry_rss
+
             free_lower, free_upper = lower[free], upper[free]
-            free_amplitudes = amplitudes[free]
 
             def fit_fixed(value, start):
-                """Refit the model at a fixed value of the profiled parameter.
-
-                Parameters
-                ----------
-                value : float
-                    Fixed value of the profiled parameter.
-                start : array_like
-                    Starting values of the free parameters, clipped to their bounds.
-
-                Returns
-                -------
-                rss : float
-                    Residual sum of squares over the observations used in the fit.
-                refitted : numpy.ndarray
-                    Optimized values of the free parameters, in fit order.
-                """
+                """Refit the nuisance parameters for this trial value and bound set."""
                 if name in fixed_options:
                     fixed = fixed_options[name](value)
                 else:
                     fixed = {f'fixed_{name}': True, f'{name}_value': value}
-                refitted, _, *predictions = fit_model(
+                refitted, _, *predictions = fit(
                     initial_parameters=np.clip(start, free_lower, free_upper),
                     low_bounds=free_lower, high_bounds=free_upper, **fixed,
                 )
                 return get_rss(observed, vector(predictions)), refitted
 
-            def at_amplitude_bound(fitted):
-                """Check the refitted amplitudes against their current bounds.
+            def bound_hit(value, nuisance):
+                """Check the fitted nuisance parameters in their original units."""
+                return _kinetic_bound_touched(nuisance, free_lower, free_upper) or (
+                    extra_at_bound is not None and extra_at_bound(np.insert(nuisance, index, value))
+                )
 
-                Parameters
-                ----------
-                fitted : numpy.ndarray
-                    Refitted free parameters with the profiled parameter omitted.
-
-                Returns
-                -------
-                bool
-                    Whether any response amplitude is within the bound check's
-                    tolerances of its lower or upper bound.
-                """
-                response = fitted[free_amplitudes]
-                at_lower = np.isclose(response, free_lower[free_amplitudes], rtol=1e-6, atol=1e-12)
-                at_upper = np.isclose(response, free_upper[free_amplitudes], rtol=1e-6, atol=1e-12)
-                return bool(np.any(at_lower | at_upper))
-
-            factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
-            intervals[name], amplitude_blocked = _profile_kinetic_ci95(
+            if bound_hit(reference[index], reference[free]):
+                continue
+            if _kinetic_bound_touched(reference[index], *bounds):
+                break
+            rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
+            limits, blocked = _profile_kinetic_ci95(
                 fit_fixed, reference[index], rss_target, reference[free], factors,
-                bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
-                amplitude_at_bound=at_amplitude_bound, linear=name in linear_profiles,
+                bounds=bounds, best_rss=best_rss, at_bound=bound_hit,
+                linear=name in linear_profiles,
             )
-            if amplitude_blocked:
-                blocked.append((name, index))
-        if not blocked:
-            break
-        pending = blocked
+            if not blocked:
+                intervals[name] = limits
+                break
 
     return intervals
 
 
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                      params, low_bounds, high_bounds, *, amplitude_indices, reference_start=None):
+                      params, low_bounds, high_bounds, *, reference_start=None):
     """Profile the derived second-arm Kd2 while respecting both rate bounds."""
     ratio_params, ratio_lower, ratio_upper = (
         np.array(values, dtype=float, copy=True) for values in (params, low_bounds, high_bounds)
@@ -3014,37 +2997,57 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         reference_start = np.array(reference_start, dtype=float, copy=True)
         reference_start[3] /= reference_start[2]
 
-    def fit_ratio(initial_parameters, low_bounds, high_bounds, *, fixed_Kd2=False, Kd2_value=None):
-        # Coordinate 3 is the derived ratio in the profiler and kd2 in the full fit.
-        start, lower, upper = (
-            np.array(values, dtype=float, copy=True) for values in (initial_parameters, low_bounds, high_bounds)
-        )
-        if not fixed_Kd2:
-            lower[3], upper[3] = kd2_lower, kd2_upper
-            start[3] = np.clip(start[3] * start[2], kd2_lower, kd2_upper)
-            params, cov, *predictions = fit_model(start, lower, upper)
-            params[3] /= params[2]
-            return params, cov, *predictions
+    def adapt_ratio_model(factor):
+        lo = expand_low_bound(kd2_lower, factor)
+        hi = expand_high_bound(kd2_upper, factor)
 
-        # kd2 = ka2 * Kd2, so the saved kd2 bounds constrain the free ka2.
-        lower[2] = max(lower[2], kd2_lower / Kd2_value)
-        upper[2] = min(upper[2], kd2_upper / Kd2_value)
-        if lower[2] >= upper[2] or np.isclose(lower[2], upper[2], rtol=8 * np.finfo(float).eps, atol=0):
-            # At a ratio boundary the two rate bounds can determine ka2 exactly.
-            ka2 = np.clip(lower[2], ratio_lower[2], ratio_upper[2])
-            params, cov, *predictions = fit_model(
-                np.delete(start, 2), np.delete(lower, 2), np.delete(upper, 2),
-                fixed_ka2=True, ka2_value=ka2, Kd2_value=Kd2_value,
+        def fit_ratio(initial_parameters, low_bounds, high_bounds, *, fixed_Kd2=False, Kd2_value=None):
+            # Coordinate 3 is the derived ratio in the profiler and kd2 in the full fit.
+            start, lower, upper = (
+                np.array(values, dtype=float, copy=True) for values in (initial_parameters, low_bounds, high_bounds)
             )
-            return np.insert(params, 2, ka2), cov, *predictions
+            if not fixed_Kd2:
+                lower[3], upper[3] = lo, hi
+                start[3] = np.clip(start[3] * start[2], lo, hi)
+                params, cov, *predictions = fit_model(start, lower, upper)
+                params[3] /= params[2]
+                return params, cov, *predictions
 
-        return fit_model(np.clip(start, lower, upper), lower, upper, Kd2_value=Kd2_value)
+            # The active kd2 bounds also constrain ka2 at a fixed Kd2.
+            lower[2] = max(lower[2], lo / Kd2_value)
+            upper[2] = min(upper[2], hi / Kd2_value)
+            return fit_model(np.clip(start, lower, upper), lower, upper, Kd2_value=Kd2_value)
+
+        def native_kd2_at_bound(parameters):
+            return _kinetic_bound_touched(parameters[2] * parameters[3], lo, hi)
+
+        return fit_ratio, native_kd2_at_bound
 
     return _kinetic_ci95(
-        fit_ratio, signal_groups, fitted_groups, mask_groups,
+        fit_model, signal_groups, fitted_groups, mask_groups,
         ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
-        amplitude_indices=amplitude_indices, reference_start=reference_start,
+        reference_start=reference_start, adapt_model=adapt_ratio_model,
     )['Kd2']
+
+
+def _kinetic_ci95_fixed_threshold(fit_fixed, estimate, target, start, low_bounds, high_bounds, test_factors):
+    """Adapt nuisance bounds for callers that supply their own RSS threshold."""
+    for factor in _KINETIC_BOUND_FACTORS:
+        lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor)
+
+        def refit(value, initial):
+            return fit_fixed(value, initial, lower, upper)
+
+        def at_bound(value, nuisance):
+            return _kinetic_bound_touched(nuisance, lower, upper)
+
+        limits, blocked = _profile_kinetic_ci95(
+            refit, estimate, target, start, test_factors, at_bound=at_bound,
+        )
+        if not blocked:
+            return limits
+
+    return np.nan, np.nan
 
 
 def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
@@ -3120,7 +3123,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
                                                      assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
-    def fit_fixed_kd(Kd, start):
+    def fit_fixed_kd(Kd, start, lower, upper):
         """Refit the joint association and dissociation model with Kd fixed.
 
         Parameters
@@ -3141,7 +3144,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
-            np.clip(start, low_bounds, high_bounds), low_bounds, high_bounds,
+            np.clip(start, lower, upper), lower, upper,
             smax_idx=smax_idx,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
@@ -3155,8 +3158,8 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
-    return _asymmetric_ci95_limits(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
-                                   test_factors=_KD_CI_FACTORS)
+    return _kinetic_ci95_fixed_threshold(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
+                                         low_bounds, high_bounds, _KD_CI_FACTORS)
 
 def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -3226,7 +3229,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
                                                      assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
-    def fit_fixed_koff(Koff, start):
+    def fit_fixed_koff(Koff, start, lower, upper):
         """Refit the joint association and dissociation model with k_off fixed.
 
         Parameters
@@ -3247,7 +3250,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         params, _, fitted_values_assoc, fitted_values_disso = fit_one_site_assoc_and_disso(
             assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
             disso_signal_lst, disso_time_lst,
-            np.clip(start, low_bounds, high_bounds), low_bounds, high_bounds,
+            np.clip(start, lower, upper), lower, upper,
             smax_idx=smax_idx,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
@@ -3260,8 +3263,8 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
-    return _asymmetric_ci95_limits(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
-                                   test_factors=_KOFF_CI_FACTORS)
+    return _kinetic_ci95_fixed_threshold(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
+                                         low_bounds, high_bounds, _KOFF_CI_FACTORS)
 
 
 def fit_bivalent_analyte_assoc_and_disso(

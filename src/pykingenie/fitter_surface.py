@@ -2832,12 +2832,12 @@ class KineticsFitter(KineticsFitterGeneral):
         They carry binding state within a cycle and reset it for each
         independent replicate. The RSS profile uses the original bounds
         for each profiled parameter.
-        When a response amplitude reaches its bound, the profile retries with
-        amplitude bounds expanded by factors of 5, 50, and up to 1000. Each
-        retry refits its RSS reference, so the reference parameters can differ
-        from the stored fit. Induced-fit reference retries also try the original
-        starting parameters and retain the lower RSS. Heterogeneous-ligand
-        fits report both Kd and k_off pairs and the site-1 fraction. Profiles
+        A bound hit on any fitted parameter invalidates both endpoints for
+        that attempt. Retry with all nuisance bounds expanded by factors of
+        5, 50, and 1000 while observing physical limits. Each retry refits
+        its RSS reference with the new bounds. The stored fit is preserved.
+        Heterogeneous-ligand fits report both Kd and k_off pairs and the
+        site-1 fraction. Profiles
         use site labels ordered by Kd. An older unordered fit is refitted as
         an ordered reference for calculating the intervals.
         """
@@ -2870,6 +2870,7 @@ class KineticsFitter(KineticsFitterGeneral):
         fixed_options = {}
         linear_profiles = ()
         reference_start = None
+        high_limits = np.inf
         profile_params = self.params
         if model == 'one_site_dissociation':
             signal = self.disso_lst_subset
@@ -2880,7 +2881,6 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_disso_fit,)
             mask_groups = (mask,)
             profile_indices = {'koff': 0}
-            amplitude_start = 1
         elif model == 'one_site_association':
             options = self._association_fit_options(self.time_assoc_lst, self.time_disso_lst)
             fit_model = partial(
@@ -2890,7 +2890,6 @@ class KineticsFitter(KineticsFitterGeneral):
             signal_groups = (self.assoc_lst,)
             fitted_groups = (self.signal_assoc_fit,)
             mask_groups = (options['mask_lst'],)
-            amplitude_start = 2
         else:
             options = self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
             if model == 'two_site_association_and_dissociation':
@@ -2898,12 +2897,10 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_options = {'fit_sigma': self.fit_sigma}
                 if self.fit_sigma:
                     profile_indices['sigma'] = 2
-                amplitude_start = len(self.params) - len(self.Smax)
             elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
                 joint_fit = fit_two_site_heterogeneous_ligand_assoc_and_disso
                 fit_options = {'order_kd': True}
                 reference_start = self.p0
-                amplitude_start = len(self.params) - len(self.Smax)
                 profile_indices = {'Kd1': 0, 'koff1': 1, 'Kd2': 2, 'koff2': 3, 'fraction_site1': 4}
                 labels = {
                     'Kd1': 'Kd1 [µM]', 'koff1': 'k_off1 [1/s]',
@@ -2911,12 +2908,13 @@ class KineticsFitter(KineticsFitterGeneral):
                     'fraction_site1': 'fraction_site1',
                 }
                 linear_profiles = ('fraction_site1',)
+                high_limits = np.full(len(self.params), np.inf)
+                high_limits[4] = 1.0
             elif model == 'one_site_if_assoc_and_disso':
                 joint_fit = fit_induced_fit_sites_assoc_and_disso
                 fit_signal_ratio = getattr(self, 'fit_signal_ratio', False)
                 fit_options = {'fit_signal_ratio': fit_signal_ratio, 'max_nfev': 400 * len(self.params)}
                 reference_start = self.p0
-                amplitude_start = len(self.params) - len(self.Smax)
                 profile_indices = {'kon1': 0, 'koff1': 1, 'kon2': 2, 'koff2': 3}
                 labels = {
                     'kon1': 'k_on [1/(s*µM)]', 'koff1': 'k_off [1/s]',
@@ -2934,7 +2932,6 @@ class KineticsFitter(KineticsFitterGeneral):
                 # Small RSS changes near a profile crossing need stable numerical derivatives.
                 fit_options = {'rtol': 1e-10}
                 reference_start = self.p0
-                amplitude_start = len(self.params) - len(self.Smax)
                 profile_indices = {'Kd1': 0, 'koff1': 1, 'ka2': 2, 'kd2': 3}
                 labels = {
                     'Kd1': 'Kd1 [µM]', 'koff1': 'k_off1 [1/s]',
@@ -2944,9 +2941,8 @@ class KineticsFitter(KineticsFitterGeneral):
             elif fit_settings['fit_ktr']:
                 joint_fit = fit_one_site_assoc_and_disso_ktr
                 fit_options = {}
-                amplitude_start = self.smax_param_start
                 n_groups = len(np.unique(self.smax_id))
-                ktr_start = amplitude_start - n_groups
+                ktr_start = self.smax_param_start - n_groups
                 for group, name in enumerate(self._group_labels('Ktr', n_groups)):
                     profile_indices[name] = ktr_start + group
                     labels[name] = f'{name} [signal/(µM·s)]'
@@ -2960,7 +2956,6 @@ class KineticsFitter(KineticsFitterGeneral):
                     assoc_mask_lst=options['assoc_mask_lst'], cycle_id=options.get('cycle_id'),
                 )
                 fit_options = {'s0_guesses': s0_guesses}
-                amplitude_start = self.smax_param_start
 
             fit_model = partial(
                 joint_fit, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
@@ -2986,15 +2981,13 @@ class KineticsFitter(KineticsFitterGeneral):
         intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
             profile_params, self.low_bounds, self.high_bounds, profile_indices,
-            amplitude_indices=np.arange(amplitude_start, len(self.params)),
             fixed_options=fixed_options, linear_profiles=linear_profiles,
-            reference_start=reference_start,
+            reference_start=reference_start, high_limits=high_limits,
         )
         if model == 'bivalent_analyte_association_and_dissociation':
             intervals['Kd2'] = _bivalent_kd2_ci95(
                 fit_model, signal_groups, fitted_groups, mask_groups,
                 self.params, self.low_bounds, self.high_bounds,
-                amplitude_indices=np.arange(amplitude_start, len(self.params)),
                 reference_start=reference_start,
             )
         self.fit_params_kinetics_ci95 = pd.DataFrame(

@@ -12,6 +12,8 @@ k_tr in signal per µM per second:
 import numpy as np
 import pandas as pd
 import pytest
+
+from .test_asymmetric_ci95 import capture_resolved_profiles
 from scipy.integrate import solve_ivp
 
 from pykingenie import KineticsFitter
@@ -26,7 +28,7 @@ from pykingenie.utils.signal_surface import (
     solve_ode_one_site_mass_transport_dissociation as disso,
 )
 from pykingenie.utils.fitting_surface import fit_one_site_assoc_and_disso_ktr
-from pykingenie.utils.math import get_desired_rss, get_rss
+from pykingenie.utils.math import get_rss
 
 KD, KOFF, KTR, SMAX = 0.5, 0.01, 0.005, 5.0
 TEST_FILE = "./test_files/simulation_Kd-0.5_koff-0.01_Ktr-0.005.csv"
@@ -336,11 +338,12 @@ def _mass_transport_profile_fitter(smax_ids, shared_smax, fixed_t0):
     ([12] * 6, True, True),
     ([12, 4, 12, 4, 12, 4], False, False),
 ], ids=["one-shared-group", "two-interleaved-groups-local-smax-fitted-t0"])
-def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_ids, shared_smax, fixed_t0):
+def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_ids, shared_smax, fixed_t0, monkeypatch):
     fitter = _mass_transport_profile_fitter(smax_ids, shared_smax, fixed_t0)
     analyzer = KineticsAnalyzer()
     analyzer.fittings['mass transport'] = fitter
 
+    resolved = capture_resolved_profiles(monkeypatch)
     analyzer.calculate_asymmetric_error()
 
     n_groups = len(set(smax_ids))
@@ -359,8 +362,6 @@ def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_
         )
 
     observed = retained_points(fitter.assoc_lst, fitter.disso_lst)
-    fitted = retained_points(fitter.signal_assoc_fit, fitter.signal_disso_fit)
-    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
     bounds = (np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds))
     data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
             fitter.disso_lst, fitter.time_disso_lst)
@@ -369,13 +370,15 @@ def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_
         (0, {'fixed_Kd': True}, 'Kd_value'),
         (1, {'fixed_koff': True}, 'koff_value'),
     ] + [(first_ktr + group, {'fixed_ktr_group': group}, 'ktr_value') for group in range(n_groups)]
+    assert len(resolved) == len(profiles)
     for row, (index, fixed, value_name) in enumerate(profiles):
         lower, upper = ci.loc[row, ["95% CI lower", "95% CI upper"]]
         assert bounds[0][index] <= lower < fitter.params[index] < upper <= bounds[1][index]
         free = np.arange(len(fitter.params)) != index
+        refit_bounds, start, target = resolved[row]
         for value in (lower, upper):
             _, _, fitted_assoc, fitted_disso = fit_one_site_assoc_and_disso_ktr(
-                *data, fitter.params[free], bounds[0][free], bounds[1][free],
+                *data, start, refit_bounds[0][free], refit_bounds[1][free],
                 smax_idx=fitter.smax_id, shared_smax=shared_smax, fixed_t0=fixed_t0,
                 **masks, **fixed, **{value_name: value},
             )
@@ -389,8 +392,7 @@ def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_
         fitter.calculate_ci95()
 
         restricted = fitter.fit_params_kinetics_ci95
-        assert restricted.loc[3, "95% CI lower"] == pytest.approx(ci.loc[3, "95% CI lower"])
-        assert np.isnan(restricted.loc[3, "95% CI upper"])
+        assert restricted.loc[3, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
 def test_mass_transport_ci95_recovers_intervals_with_a_pinned_amplitude():
