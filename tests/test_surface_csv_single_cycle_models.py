@@ -169,8 +169,10 @@ def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE
             b, state = assoc(t, conc, state)
             y = LOAD_LEVEL + b
         elif typ == 'Dissociation':
-            b, state = disso(t, state)
-            y = LOAD_LEVEL + b
+            # Carry the state at the protocol boundary, one sample after the
+            # last recorded dissociation point.
+            b, state = disso(np.r_[t, dur], state)
+            y = LOAD_LEVEL + b[:-1]
         else:
             y = np.full(t.size, 0.0 if name == 'Baseline' else LOAD_LEVEL)
         signal.append(y)

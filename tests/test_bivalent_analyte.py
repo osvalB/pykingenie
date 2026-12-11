@@ -6,6 +6,8 @@ from scipy.integrate import solve_ivp
 
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.main import KineticsAnalyzer
+from pykingenie.utils.fitting_surface import _bivalent_kd2_ci95, fit_bivalent_analyte_assoc_and_disso
+from pykingenie.utils.math import get_desired_rss, get_rss
 from pykingenie.utils.signal_surface import (
     ode_bivalent_analyte,
     solve_bivalent_analyte_association,
@@ -191,16 +193,21 @@ def test_fit_function_default_smax_index():
     np.testing.assert_allclose(fit_assoc[-1], assoc_lst[-1], atol=1e-4)
 
 
-def test_fit_initial_state_index_must_be_a_trace():
+@pytest.mark.parametrize(("traces", "state_values", "error"), [
+    (len(CONCS), [], "fit_initial_state_at"),
+    ((0, 0), [], "distinct association traces"),
+    ((0, 1), [0.3, 0.5], "complete initial-state block"),
+])
+def test_fit_rejects_invalid_initial_state_setup(traces, state_values, error):
     from pykingenie.utils.fitting_surface import fit_bivalent_analyte_assoc_and_disso
 
     t_assoc_lst, assoc_lst, t_disso_lst, disso_lst = _simulate()
-    p0 = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2'], TRUTH['Rmax']]
-    with pytest.raises(ValueError, match="fit_initial_state_at"):
+    p0 = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2'], TRUTH['Rmax'], *state_values]
+    with pytest.raises(ValueError, match=error):
         fit_bivalent_analyte_assoc_and_disso(
             assoc_lst, t_assoc_lst, CONCS, disso_lst, t_disso_lst,
             p0, [x / 10 for x in p0], [x * 10 for x in p0],
-            smax_idx=[0] * len(CONCS), fit_initial_state_at=len(CONCS))
+            smax_idx=[0] * len(CONCS), fit_initial_state_at=traces)
 
 
 def test_initial_occupancy_guess():
@@ -341,3 +348,96 @@ def test_submit_kinetics_fitting_bivalent_analyte_routing():
     assert (fitted, skipped) == ([fitter], [])
     assert fitter.model == 'bivalent_analyte_association_and_dissociation'
     _assert_recovered(fitter)
+
+
+
+def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
+    fitter = _fitter(noise=0.05, trim_time=8,
+                     time_assoc=np.arange(0.0, 181.0, 4.0), time_disso=np.arange(184.0, 501.0, 6.0))
+    fitter.fit_bivalent_analyte_assoc_and_disso(**COARSE_GRID)
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings['bivalent'] = fitter
+
+    analyzer.calculate_asymmetric_error()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci['Parameter'].tolist() == [
+        'Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]', '(Derived) Kd2 [signal]',
+    ]
+    assert fitter.fit_results['bivalent_analyte_association_and_dissociation']['fit_params_kinetics_ci95'].equals(ci)
+    masks = fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst)
+
+    def retained(assoc, disso):
+        return np.concatenate(
+            [trace[mask] for trace, mask in zip(assoc, masks['assoc_mask_lst'])]
+            + [trace[mask] for trace, mask in zip(disso, masks['disso_mask_lst'])]
+        )
+
+    data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst)
+    observed = retained(fitter.assoc_lst, fitter.disso_lst)
+    fitted = retained(fitter.signal_assoc_fit, fitter.signal_disso_fit)
+    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    # Measure endpoint accuracy against the RSS increase used to define the interval.
+    rss_tolerance = 0.005 * (target - get_rss(observed, fitted))
+    refit_options = dict(shared_smax=True, smax_idx=fitter.smax_id, rtol=1e-11, **masks)
+    lower, upper = np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds)
+    for index, name in enumerate(('Kd1', 'koff1', 'ka2', 'kd2')):
+        endpoints = ci.loc[index, ['95% CI lower', '95% CI upper']]
+        assert lower[index] <= endpoints.iloc[0] < fitter.params[index] < endpoints.iloc[1] <= upper[index]
+        free = np.arange(len(fitter.params)) != index
+        for side, value in endpoints.items():
+            _, _, assoc, disso = fit_bivalent_analyte_assoc_and_disso(
+                *data, fitter.params[free], lower[free], upper[free],
+                **refit_options, **{f'fixed_{name}': True, f'{name}_value': value},
+            )
+            assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, abs=rss_tolerance), (name, side)
+
+    kd2_limits = ci.loc[4, ['95% CI lower', '95% CI upper']]
+    assert kd2_limits.iloc[0] < fitter.k_d2 / fitter.k_a2 < kd2_limits.iloc[1]
+    free = np.arange(len(fitter.params)) != 3
+    for ratio in kd2_limits:
+        trial_lower, trial_upper = lower[free].copy(), upper[free].copy()
+        trial_lower[2] = max(trial_lower[2], lower[3] / ratio)
+        trial_upper[2] = min(trial_upper[2], upper[3] / ratio)
+        refitted, _, assoc, disso = fit_bivalent_analyte_assoc_and_disso(
+            *data, np.clip(fitter.params[free], trial_lower, trial_upper),
+            trial_lower, trial_upper, Kd2_value=ratio, **refit_options,
+        )
+        assert lower[2] <= refitted[2] <= upper[2]
+        assert lower[3] <= refitted[2] * ratio <= upper[3]
+        assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, abs=rss_tolerance), ratio
+
+
+def test_bivalent_ratio_profile_retries_when_the_native_second_arm_rate_is_at_bound():
+    observed = np.zeros(80)
+    fitted = np.full_like(observed, np.sqrt(1.0 / observed.size))
+    params = [2.0, 0.05, 0.002, 0.008, 1.0]
+    lower = [0.2, 0.005, 0.001, 0.008, 0.1]
+    upper = [20.0, 0.5, 0.004, 0.016, 10.0]
+    original_ratio_bounds = (lower[3] / upper[2], upper[3] / lower[2])
+    center_ratio = 4.5
+    tested_rates, attempts = [], []
+
+    def fit_model(start, lo, hi, *, Kd2_value=None):
+        result = start.copy()
+        if Kd2_value is None:
+            factor = hi[3] / upper[3]
+            attempts.append(factor)
+            assert lo[3] == pytest.approx(lower[3] / factor)
+            result[3] = center_ratio * result[2]
+            rss = 1.0
+        else:
+            tested_rates.append(Kd2_value * result[2])
+            assert original_ratio_bounds[0] < Kd2_value < original_ratio_bounds[1]
+            assert lo[2] == pytest.approx(max(lower[2] / 5, lower[3] / (5 * Kd2_value)))
+            assert hi[2] == pytest.approx(min(upper[2] * 5, upper[3] * 5 / Kd2_value))
+            rss = 1.0 + np.log(Kd2_value / center_ratio) ** 2
+        return result, None, [np.full_like(observed, np.sqrt(rss / observed.size))]
+
+    limits = _bivalent_kd2_ci95(fit_model, ([observed],), ([fitted],), (None,), params, lower, upper)
+
+    assert tested_rates and attempts == [5.0]
+    target = get_desired_rss(observed, fitted, observed.size, len(params))
+    ratio = np.exp(np.sqrt(target - 1.0))
+    assert limits == pytest.approx((center_ratio / ratio, center_ratio * ratio))
