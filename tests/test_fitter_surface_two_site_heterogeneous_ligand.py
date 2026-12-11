@@ -407,3 +407,4 @@ def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
     assert fitter.Kd1_ss == pytest.approx(kd, rel=1e-3)
     assert fitter.fraction_site1_ss == pytest.approx(1)
     assert fitter.high_bounds[2] == 1
+    assert np.isnan(fitter.fit_params_ss["fraction_site1_max95"].iloc[0])

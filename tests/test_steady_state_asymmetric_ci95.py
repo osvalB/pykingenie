@@ -9,9 +9,10 @@ from pykingenie.utils.fitting_surface import (
     _steady_state_profile_limits,
     fit_steady_state_one_site,
     fit_steady_state_two_site,
+    fit_steady_state_two_site_heterogeneous_ligand,
     steady_state_one_site_asymmetric_ci95,
 )
-from pykingenie.utils.math import get_desired_rss
+from pykingenie.utils.math import get_desired_rss, get_rss
 from pykingenie.utils.signal_surface import (
     steady_state_one_site,
     steady_state_two_site,
@@ -173,7 +174,7 @@ def test_cooperative_profiles_relax_nuisance_sigma_but_keep_its_own_profile_boun
         ((4,), [0.07730169, 0.08357885], [6.74159204, 7.29210740]),
     ],
 )
-def test_heterogeneous_ligand_profiles_each_kd(excluded, expected_kd1, expected_kd2):
+def test_heterogeneous_ligand_profiles_kds_and_fraction(excluded, expected_kd1, expected_kd2):
     fitter = two_group_titration(
         steady_state_two_site_heterogeneous_ligand, [(5.8,), (7.2,)], [0.08, 7.0, 0.4],
         excluded=excluded, model="two_site_heterogeneous_ligand",
@@ -183,6 +184,28 @@ def test_heterogeneous_ligand_profiles_each_kd(excluded, expected_kd1, expected_
     assert_shared_interval(fitter, "Kd2", expected_kd2)
     if excluded:
         assert np.isnan(fitter.signal_ss_fit[0][excluded[0] - 1])
+
+    limits = fitter.fit_params_ss[["fraction_site1_min95", "fraction_site1_max95"]].to_numpy()
+    np.testing.assert_array_equal(limits[0], limits[1])
+    assert fitter.low_bounds[2] <= limits[0, 0] < fitter.fraction_site1_ss < limits[0, 1] <= fitter.high_bounds[2]
+
+    kept = [np.isfinite(prediction) for prediction in fitter.signal_ss_fit]
+    signal = [np.asarray(response)[mask] for response, mask in zip(fitter.signal_ss, kept)]
+    concentrations = [np.asarray(values)[mask] for values, mask in zip(fitter.lig_conc_lst_per_id, kept)]
+    observed = np.concatenate(signal)
+    lower, upper = fitter.low_bounds / 5, fitter.high_bounds * 5
+    lower[2], upper[2] = fitter.low_bounds[2], fitter.high_bounds[2]
+    best, _, fitted = fit_steady_state_two_site_heterogeneous_ligand(
+        signal, concentrations, fitter.params, lower, upper,
+    )
+    target = get_desired_rss(observed, np.concatenate(fitted), observed.size, len(best))
+    free = np.arange(len(best)) != 2
+    for fraction in limits[0]:
+        _, _, fitted = fit_steady_state_two_site_heterogeneous_ligand(
+            signal, concentrations, best[free], lower[free], upper[free],
+            fixed_fraction_site1=True, fraction_site1_value=fraction,
+        )
+        assert get_rss(observed, np.concatenate(fitted)) == pytest.approx(target, rel=1e-6)
 
 
 @pytest.mark.parametrize(

@@ -633,14 +633,14 @@ class KineticsFitter(KineticsFitterGeneral):
         The model is the weighted sum of two independent 1:1 interactions.
         Kd1, Kd2, and fraction_site1 are shared across all Smax groups; each
         group has its own total Rmax. Profile-RSS 95% confidence limits are
-        reported for Kd1 and Kd2.
+        reported for Kd1, Kd2, and fraction_site1 within their final fit bounds.
 
         Returns
         -------
         None
             Updates fitted signals and parameter bounds. The ``fit_params_ss``
-            table includes ``Kd1_min95``, ``Kd1_max95``, ``Kd2_min95``, and
-            ``Kd2_max95``. Unresolved endpoints are NaN.
+            table gives each profiled parameter a ``_min95`` and ``_max95``
+            column. Unresolved endpoints are NaN.
         """
         # This function contains AI-generated changes (PR #19).
 
@@ -717,7 +717,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         intervals = _steady_state_asymmetric_ci95(
             fit_steady_state_two_site_heterogeneous_ligand, self.signal_ss, self.lig_conc_lst_per_id,
-            fit, low_bounds, high_bounds, ('Kd1', 'Kd2'), amplitude_start=3,
+            fit, low_bounds, high_bounds, ('Kd1', 'Kd2', 'fraction_site1'), amplitude_start=3,
             high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
         )
         self.fit_params_ss = pd.DataFrame(
