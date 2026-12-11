@@ -2753,8 +2753,8 @@ class KineticsFitter(KineticsFitterGeneral):
             and joint association/dissociation fits have rows for Kd (µM) and
             k_off (1/s). Dissociation-only fits have a row for k_off. Joint
             two-to-one fits also report sigma when cooperativity was fitted.
-            Unresolved endpoints are NaN. Unsupported fits, including mass transport,
-            get an empty table.
+            Mass-transport fits report one Ktr interval per Smax group, in group
+            order. Unresolved endpoints are NaN. Unsupported fits get an empty table.
 
         Raises
         ------
@@ -2785,7 +2785,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     f"{name}={value} differs from the fit, which used {fitted_value}. "
                     f"Leave it out to use the setting of the fit.")
 
-        if fit_settings['fit_ktr'] or model not in (
+        if model not in (
             'one_site_association', 'one_site_dissociation', 'one_site_association_and_dissociation',
             'two_site_association_and_dissociation',
         ):
@@ -2793,6 +2793,8 @@ class KineticsFitter(KineticsFitterGeneral):
             return None
 
         profile_indices = {'Kd': 0, 'koff': 1}
+        labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]', 'sigma': 'sigma'}
+        fixed_options = {}
         if model == 'one_site_dissociation':
             signal = self.disso_lst_subset
             time = self.time_disso_lst_subset
@@ -2821,6 +2823,18 @@ class KineticsFitter(KineticsFitterGeneral):
                 if self.fit_sigma:
                     profile_indices['sigma'] = 2
                 amplitude_start = len(self.params) - len(self.Smax)
+            elif fit_settings['fit_ktr']:
+                joint_fit = fit_one_site_assoc_and_disso_ktr
+                fit_options = {}
+                amplitude_start = self.smax_param_start
+                n_groups = len(np.unique(self.smax_id))
+                ktr_start = amplitude_start - n_groups
+                for group, name in enumerate(self._group_labels('Ktr', n_groups)):
+                    profile_indices[name] = ktr_start + group
+                    labels[name] = f'{name} [signal/(µM·s)]'
+                    fixed_options[name] = lambda value, group=group: {
+                        'fixed_ktr_group': group, 'ktr_value': value,
+                    }
             else:
                 joint_fit = fit_one_site_assoc_and_disso
                 s0_guesses = initial_signal_guesses_where_needed(
@@ -2844,8 +2858,8 @@ class KineticsFitter(KineticsFitterGeneral):
             fit_model, signal_groups, fitted_groups, mask_groups,
             self.params, self.low_bounds, self.high_bounds, profile_indices,
             amplitude_indices=np.arange(amplitude_start, len(self.params)),
+            fixed_options=fixed_options,
         )
-        labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]', 'sigma': 'sigma'}
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],

@@ -1927,10 +1927,12 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
                                  fixed_koff=False, koff_value=None,
                                  start_candidates=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, fixed_ktr_group=None, ktr_value=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one with mass transport limitation binding model.
-    
+
+    Omit fixed parameters from initial values, bounds, and any start candidates.
+
     Parameters
     ----------
     assoc_signal_lst : list
@@ -1963,6 +1965,10 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         If True, koff is fixed to koff_value, default is False.
     koff_value : float, optional
         Value of koff to use if fixed_koff is True.
+    fixed_ktr_group : int, optional
+        Zero-based Smax group whose transport coefficient is fixed.
+    ktr_value : float, optional
+        Finite positive transport coefficient for the fixed group.
     start_candidates : list of list, optional
         Other starting points, ordered like initial_parameters. The model is
         evaluated once at each; a second fit starts from the one with the
@@ -2004,13 +2010,21 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
 
     start = 2 - sum([fixed_Kd, fixed_koff])
 
-    n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
-    n_ktr = len(np.unique(smax_idx))
+    n_groups = len(np.unique(smax_idx))
+    if fixed_ktr_group is not None:
+        if not isinstance(fixed_ktr_group, (int, np.integer)) or not 0 <= fixed_ktr_group < n_groups:
+            raise ValueError("A fixed Ktr must identify a valid Smax group.")
+        if ktr_value is None or not np.isfinite(ktr_value) or ktr_value <= 0:
+            raise ValueError("A fixed Ktr must be finite and positive.")
+
+    n_t0s = 0 if fixed_t0 else n_groups
+    ktr_start = start + n_t0s
+    smax_start = ktr_start + n_groups - (fixed_ktr_group is not None)
 
     if fit_initial_state_at is not None:
         trace = fit_initial_state_at
         group = smax_idx[trace] if shared_smax else trace
-        smax = initial_parameters[start + n_t0s + n_ktr + group]
+        smax = initial_parameters[smax_start + group]
         occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, smax)
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied)
@@ -2039,6 +2053,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         """Evaluate the one-site kinetic model including mass transport."""
         Kd   = Kd_value if fixed_Kd else args[0]
         Koff = koff_value if fixed_koff else args[1 - sum([fixed_Kd])]
+        ktr_by_group = args[ktr_start:smax_start]
+        if fixed_ktr_group is not None:
+            ktr_by_group = (
+                ktr_by_group[:fixed_ktr_group] + (ktr_value,) + ktr_by_group[fixed_ktr_group:]
+            )
 
         out = np.empty(_total)
         prev_disso_end = 0.0
@@ -2048,9 +2067,10 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             t_dissoc = time_lst_disso[i]
             analyte_conc = analyte_conc_lst[i]
 
-            t0     = args[start + smax_idx[i]] if not fixed_t0 else 0
-            k_tr   = args[start + smax_idx[i]] if fixed_t0 else args[start + n_t0s + smax_idx[i]]
-            s_max  = args[start+smax_idx[i]+n_t0s+n_ktr] if shared_smax else args[start + i + n_t0s + n_ktr]
+            group = smax_idx[i]
+            t0 = args[start + group] if not fixed_t0 else 0
+            k_tr = ktr_by_group[group]
+            s_max = args[smax_start + (group if shared_smax else i)]
 
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
             if i == fit_initial_state_at:
@@ -2316,7 +2336,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 
 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                  params, low_bounds, high_bounds, profile_indices, *, amplitude_indices):
+                  params, low_bounds, high_bounds, profile_indices, *, amplitude_indices,
+                  fixed_options=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -2335,9 +2356,12 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         Fitted parameters and their final lower and upper fit bounds.
     profile_indices : dict of str to int
         Names and indices of the fitted parameters to profile. Each name matches
-        the fixed-parameter options of ``fit_model``.
+        the fixed-parameter options of ``fit_model`` unless overridden.
     amplitude_indices : array_like of int
         Indices of the fitted response amplitudes eligible for wider bounds.
+    fixed_options : dict of str to callable, optional
+        Overrides for parameters with model-specific fixing options. Each
+        callable accepts a trial value and returns keyword arguments for the fitter.
 
     Returns
     -------
@@ -2378,6 +2402,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     amplitudes = np.zeros(len(params), dtype=bool)
     amplitudes[amplitude_indices] = True
     pending = list(profile_indices.items())
+    fixed_options = fixed_options or {}
     for factor in (1, *_KINETIC_AMPLITUDE_RETRIES):
         lower, upper = low_bounds.copy(), high_bounds.copy()
         if factor != 1:
@@ -2415,10 +2440,13 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                 refitted : numpy.ndarray
                     Optimized values of the free parameters, in fit order.
                 """
+                if name in fixed_options:
+                    fixed = fixed_options[name](value)
+                else:
+                    fixed = {f'fixed_{name}': True, f'{name}_value': value}
                 refitted, _, *predictions = fit_model(
                     initial_parameters=np.clip(start, free_lower, free_upper),
-                    low_bounds=free_lower, high_bounds=free_upper,
-                    **{f'fixed_{name}': True, f'{name}_value': value},
+                    low_bounds=free_lower, high_bounds=free_upper, **fixed,
                 )
                 return get_rss(observed, vector(predictions)), refitted
 

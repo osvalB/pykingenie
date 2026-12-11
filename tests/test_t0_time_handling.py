@@ -220,12 +220,12 @@ def test_ci95_with_fitted_t0():
 
 
 def test_ci95_is_empty_for_unsupported_fits():
-    """Mass transport fits are not supported: the table is emptied, not left from an earlier fit."""
+    """An unsupported active model clears intervals from an earlier fit."""
     fitter = _surface_fitter(0.0, noise=0.005)
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
     fitter.calculate_ci95()
     assert not fitter.fit_params_kinetics_ci95.empty
 
-    fitter.fit_one_site_assoc_and_disso(shared_smax=True, fit_ktr=True)
+    fitter.model = 'one_site_if_assoc_and_disso'
     fitter.calculate_ci95()
     assert fitter.fit_params_kinetics_ci95.empty
