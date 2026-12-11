@@ -332,11 +332,29 @@ def test_each_smax_group_needs_a_curve_that_levels_off():
 
 
 def test_steady_state_plots_with_curves_left_out():
-    kinetics = analyzer(x=simulate(**MIXED))
+    fit = simulate(**MIXED)
+    kinetics = analyzer(x=fit)
     with pytest.warns(UserWarning):
         kinetics.submit_steady_state_fitting()
-    plot_steady_state(kinetics, plot_fit=True).to_json()
-    plotting_xy.plot_steady_state(kinetics, trace_config=plotting_xy.TraceConfig(show_fit=True)).to_html()
+
+    concentrations = fit.lig_conc_lst_per_id[0]
+    signals = fit.signal_ss[0]
+    figure = plot_steady_state(kinetics, plot_fit=True)
+    included, excluded = [trace for trace in figure.data if trace.mode == "markers"]
+    assert excluded.name == "Excluded from fit"
+    assert excluded.marker.symbol == "x"
+    np.testing.assert_equal(np.asarray(excluded.x), concentrations[:2])
+    np.testing.assert_equal(np.asarray(excluded.y), signals[:2])
+    np.testing.assert_equal(np.asarray(included.x), concentrations[2:])
+
+    grid = plotting_xy.plot_steady_state(kinetics)
+    included, excluded = grid.figures[0].traces
+    assert excluded.name == "Excluded from fit"
+    assert excluded.style["symbol"] == "x"
+    np.testing.assert_equal(excluded.x.values, concentrations[:2])
+    np.testing.assert_equal(excluded.y.values, signals[:2])
+    np.testing.assert_equal(included.x.values, concentrations[2:])
+    assert "Excluded from fit" in grid.to_svg()
     plotting_xy.plot_steady_state_residuals(kinetics).to_html()
 
 

@@ -1234,6 +1234,8 @@ def plot_steady_state(
 ):
     """Plot steady-state observations on log concentration axes.
 
+    An orange × marks each observation excluded from the steady-state fit,
+    even when the fitted line is hidden.
     Enable fitted curves with ``TraceConfig(show_fit=True)``.
     """
     xy = _xy()
@@ -1262,14 +1264,22 @@ def plot_steady_state(
     # Fittings are keyed by sample name; their own names add "_id_<Smax ID>".
     for sample, fit in pyKinetics.fittings.items():
         marks = []
+        excluded_concentrations = []
+        excluded_signals = []
         colors = get_palette(len(fit.names))
+        fitted_signals = fit.signal_ss_fit
         for i, concentrations in enumerate(fit.lig_conc_lst_per_id):
             x = np.asarray(concentrations)
+            fitted = np.asarray(fitted_signals[i]) if fitted_signals is not None else None
+            excluded = np.isnan(fitted) if fitted is not None else np.zeros(x.shape, dtype=bool)
             if trace.marker_size > 0:
-                marks.append(
-                    xy.scatter(
-                        x,
-                        fit.signal_ss[i],
+                observed = np.asarray(fit.signal_ss[i])
+                excluded_concentrations.extend(x[excluded])
+                excluded_signals.extend(observed[excluded])
+                if (~excluded).any():
+                    marks.append(xy.scatter(
+                        x[~excluded],
+                        observed[~excluded],
                         # One Smax ID needs no legend: the title names it.
                         name=(
                             _smax_label(fit.names[i]) if len(fit.names) > 1 else None
@@ -1278,18 +1288,28 @@ def plot_steady_state(
                         size=trace.marker_size,
                         opacity=trace.opacity,
                         density=False,
-                    )
-                )
-            if trace.show_fit and fit.signal_ss_fit is not None and fit_width > 0:
+                    ))
+            if trace.show_fit and fitted is not None and fit_width > 0:
                 order = np.argsort(x)
                 marks.append(
                     xy.line(
                         x[order],
-                        np.asarray(fit.signal_ss_fit[i])[order],
+                        fitted[order],
                         color=trace.fit_color,
                         width=fit_width,
                     )
                 )
+        if excluded_concentrations:
+            marks.append(xy.scatter(
+                excluded_concentrations,
+                excluded_signals,
+                name="Excluded from fit",
+                color="#B54708",
+                size=trace.marker_size * 1.4,
+                opacity=trace.opacity,
+                density=False,
+                symbol="x",
+            ))
         charts.append(xy.chart(*marks, title=str(sample)))
     # Binding curves rise to the right, so the upper left corner is empty.
     return _grid(
