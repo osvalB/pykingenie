@@ -509,7 +509,7 @@ class KineticsFitter(KineticsFitterGeneral):
         This function fits the steady state signal to a one-site binding model
         to estimate the equilibrium dissociation constant (Kd) and maximum signal (Smax).
         It also calculates the 95% confidence interval for Kd. An endpoint
-        is NaN if the profile reaches the fit bound before the threshold.
+        is NaN if the Kd bound or a persistent Smax bound prevents the crossing.
 
         Returns
         -------
@@ -716,7 +716,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         intervals = _steady_state_asymmetric_ci95(
             fit_steady_state_two_site_heterogeneous_ligand, self.signal_ss, self.lig_conc_lst_per_id,
-            fit, low_bounds, high_bounds, ('Kd1', 'Kd2'),
+            fit, low_bounds, high_bounds, ('Kd1', 'Kd2'), amplitude_start=3,
             high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
         )
         self.fit_params_ss = pd.DataFrame(
@@ -868,7 +868,7 @@ class KineticsFitter(KineticsFitterGeneral):
         profile_names = ('Kd', 'sigma') if fit_sigma else ('Kd',)
         intervals = _steady_state_asymmetric_ci95(
             fit_steady_state_two_site, self.signal_ss, self.lig_conc_lst_per_id,
-            fit, low_bounds, high_bounds, profile_names, fit_sigma=fit_sigma,
+            fit, low_bounds, high_bounds, profile_names, amplitude_start=idx, fit_sigma=fit_sigma,
         )
         self.fit_params_ss = df_fit.assign(**intervals)
         self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)

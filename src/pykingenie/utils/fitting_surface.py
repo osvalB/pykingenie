@@ -676,10 +676,18 @@ def fit_steady_state_two_site_heterogeneous_ligand(
 
 
 
-def _relaxed_steady_state_bounds(low_bounds, high_bounds, high_limits=np.inf):
-    """Widen numerical bounds fivefold within the model's physical limits."""
-    lower = np.array([expand_low_bound(bound, factor=5) for bound in low_bounds])
-    upper = np.minimum([expand_high_bound(bound, factor=5) for bound in high_bounds], high_limits)
+# At most three attempts, relative to the final fit bounds.
+_STEADY_STATE_AMPLITUDE_FACTORS = (5, 50, 1000)
+
+
+def _relaxed_steady_state_bounds(low_bounds, high_bounds, *, amplitude_start,
+                                 amplitude_factor, high_limits=np.inf):
+    """Widen nuisance bounds within physical limits, with extra room for amplitudes."""
+    factors = np.full(len(low_bounds), 5)
+    factors[amplitude_start:] = amplitude_factor
+    lower = np.array([expand_low_bound(bound, factor) for bound, factor in zip(low_bounds, factors)])
+    upper = np.minimum([expand_high_bound(bound, factor) for bound, factor in zip(high_bounds, factors)],
+                       high_limits)
     return lower, upper
 
 
@@ -691,38 +699,55 @@ def _steady_state_log_bounds(estimate, bounds):
     return np.log([lower if lower > 0 else positive_floor, upper])
 
 
-def _steady_state_profile_limits(rss_at, estimate, bounds, rss_desired):
-    """Find the first bracketed RSS threshold crossing on each side of a fit."""
+def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
+    """Return the two RSS limits and whether an amplitude bound blocked the search.
+
+    profile_at(value) returns the RSS and whether any fitted amplitude is on
+    its bound. A crossing is usable only before an amplitude bound is reached.
+    """
     limits = np.full(2, np.nan)
     if not np.isfinite(rss_desired) or rss_desired <= 0:
-        return limits
+        return limits, False
 
     log_estimate = np.log(estimate)
 
-    def rss_excess(log_value):
+    def trial(log_value):
         value = estimate if log_value == log_estimate else np.clip(np.exp(log_value), *bounds)
-        return rss_at(value) - rss_desired
+        rss, amplitude_at_bound = profile_at(value)
+        return rss - rss_desired, amplitude_at_bound
 
-    best_excess = rss_excess(log_estimate)
+    best_excess, reference_at_bound = trial(log_estimate)
     if not np.isfinite(best_excess) or best_excess > 0:
-        return limits
+        return limits, False
+    if reference_at_bound:
+        return limits, True
 
+    amplitude_blocked = False
     for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
         inner = log_estimate
         # Step outward by at most a factor of two before refining the crossing.
         n_steps = int(np.ceil(abs(bound - log_estimate) / np.log(2)))
         for outer in np.linspace(log_estimate, bound, n_steps + 1)[1:]:
             try:
-                if rss_excess(outer) >= 0:
-                    root = brentq(rss_excess, *sorted((inner, outer)))
-                    limits[side] = np.clip(np.exp(root), *bounds)
+                excess, amplitude_at_bound = trial(outer)
+                if excess >= 0:
+                    root = brentq(lambda value: trial(value)[0], *sorted((inner, outer)))
+                    # A bracket endpoint can be beyond both the crossing and
+                    # the amplitude bound. Check the amplitude at the root.
+                    _, amplitude_at_bound = trial(root)
+                    if not amplitude_at_bound:
+                        limits[side] = np.clip(np.exp(root), *bounds)
+                    amplitude_blocked |= amplitude_at_bound
+                    break
+                if amplitude_at_bound:
+                    amplitude_blocked = True
                     break
             except (RuntimeError, ValueError):
                 # Failed constrained refits cannot establish a confidence limit.
                 break
             inner = outer
 
-    return limits
+    return limits, amplitude_blocked
 
 
 def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, initial_parameters,
@@ -742,8 +767,8 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
         Former starting values for Smax, retained for compatibility. The
         optimum Smax at fixed Kd is calculated directly.
     low_bounds, high_bounds : list
-        Final fit bounds for each Smax, excluding Kd. They are widened
-        fivefold for the profile.
+        Final fit bounds for each Smax, excluding Kd. Profile refits widen
+        these bounds by factors of 5, 50, and at most 1000 as needed.
     rss_desired : float, optional
         Residual sum of squares at the confidence threshold. By default,
         compute the F-test threshold from the fit with widened Smax bounds.
@@ -755,8 +780,8 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
     Returns
     -------
     np.ndarray
-        Lower and upper Kd limits, with NaN on any side where the search
-        reaches its bound before crossing the threshold.
+        Lower and upper Kd limits, with NaN on any side where a Kd or Smax
+        bound prevents an RSS threshold crossing.
     """
     if kd_bounds is None:
         kd_bounds = (kd_estimated / 5e4, kd_estimated * 5e4)
@@ -764,46 +789,62 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
     if not (0 <= kd_lower <= kd_estimated <= kd_upper < np.inf and kd_estimated > 0):
         raise ValueError("Kd bounds must be finite, nonnegative, and contain the positive estimate.")
 
-    lower, upper = _relaxed_steady_state_bounds(low_bounds, high_bounds)
-    groups = [
-        (np.asarray(signal, dtype=float), np.asarray(conc, dtype=float), lo, hi)
-        for signal, conc, lo, hi in zip(signal_lst, ligand_lst, lower, upper, strict=True)
-    ]
+    groups = [(np.asarray(signal, dtype=float), np.asarray(conc, dtype=float))
+              for signal, conc in zip(signal_lst, ligand_lst, strict=True)]
+    n_points = sum(map(len, signal_lst))
+    n_params = 1 + len(groups)
+    if rss_desired is None and n_points <= n_params:
+        return np.full(2, np.nan)
 
-    def rss_at(kd):
-        rss = 0.0
-        for signal, concentrations, lo, hi in groups:
-            # At fixed Kd, the signal is linear in each group's independent Smax.
-            basis = steady_state_one_site(concentrations, 1.0, kd)
-            basis_norm = np.dot(basis, basis)
-            if basis_norm == 0:
-                residual = signal
-            else:
-                smax = np.clip(np.dot(basis, signal) / basis_norm, lo, hi)
-                residual = signal - smax * basis
-            rss += np.dot(residual, residual)
-        return rss
+    for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+        lower, upper = _relaxed_steady_state_bounds(
+            low_bounds, high_bounds, amplitude_start=0, amplitude_factor=amplitude_factor,
+        )
 
-    if rss_desired is None:
-        n_points = sum(map(len, signal_lst))
-        n_params = 1 + len(groups)
-        if n_points <= n_params:
-            return np.full(2, np.nan)
-        log_bounds = _steady_state_log_bounds(kd_estimated, kd_bounds)
-        baseline = minimize_scalar(lambda log_kd: rss_at(np.exp(log_kd)),
-                                   bounds=log_bounds, method='bounded', options={'xatol': 1e-11})
-        # Check the original estimate and the bounds too, since bounded
-        # minimization only evaluates points in the interior.
-        candidates = np.clip(np.exp([baseline.x, *log_bounds]), *kd_bounds)
-        kd_estimated = min([kd_estimated, *candidates], key=rss_at)
-        rss_desired = rss_p(rss_at(kd_estimated), n_points, n_params, 0.05)
+        def profile_at(kd):
+            rss = 0.0
+            amplitude_at_bound = False
+            for (signal, concentrations), lo, hi in zip(groups, lower, upper, strict=True):
+                # At fixed Kd, each group's Smax is a linear fit.
+                basis = steady_state_one_site(concentrations, 1.0, kd)
+                basis_norm = np.dot(basis, basis)
+                if basis_norm == 0:
+                    residual = signal
+                else:
+                    unconstrained_smax = np.dot(basis, signal) / basis_norm
+                    smax = np.clip(unconstrained_smax, lo, hi)
+                    residual = signal - smax * basis
+                    amplitude_at_bound |= unconstrained_smax <= lo or unconstrained_smax >= hi
+                rss += np.dot(residual, residual)
+            return rss, amplitude_at_bound
 
-    return _steady_state_profile_limits(rss_at, kd_estimated, kd_bounds, rss_desired)
+        rss_target = rss_desired
+        if rss_target is None:
+            def rss_at(kd):
+                return profile_at(kd)[0]
+
+            log_bounds = _steady_state_log_bounds(kd_estimated, kd_bounds)
+            baseline = minimize_scalar(lambda log_kd: rss_at(np.exp(log_kd)),
+                                       bounds=log_bounds, method='bounded', options={'xatol': 1e-11})
+            # Check the original estimate and the bounds too, since bounded
+            # minimization only evaluates points in the interior.
+            candidates = np.clip(np.exp([baseline.x, *log_bounds]), *kd_bounds)
+            kd_estimated = min([kd_estimated, *candidates], key=rss_at)
+            rss_target = rss_p(rss_at(kd_estimated), n_points, n_params, 0.05)
+
+        limits, amplitude_blocked = _steady_state_profile_limits(
+            profile_at, kd_estimated, kd_bounds, rss_target,
+        )
+        if not amplitude_blocked:
+            break
+
+    return limits
 
 
 def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
-                                  profile_names, *, high_limits=np.inf, **fit_options):
-    """Profile the leading named parameters with the original model and relaxed nuisance bounds."""
+                                  profile_names, *, amplitude_start, high_limits=np.inf,
+                                  **fit_options):
+    """Profile the leading named parameters with relaxed nuisance bounds."""
     observed = concat_signal_lst(signal_lst)
     kwargs = dict(signal_lst=signal_lst, ligand_lst=ligand_lst, **fit_options)
     intervals = {}
@@ -812,23 +853,30 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
         limits = np.full(2, np.nan)
         if observed.size > len(params):
             bounds = (low_bounds[index], high_bounds[index])
-            lower, upper = _relaxed_steady_state_bounds(low_bounds, high_bounds, high_limits)
-            lower[index], upper[index] = bounds
+            free = np.arange(len(params)) != index
+            # Removing the profiled parameter shifts the trailing amplitude block.
+            amplitudes = slice(amplitude_start - 1, None)
+            start = params
+            for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+                lower, upper = _relaxed_steady_state_bounds(
+                    low_bounds, high_bounds, amplitude_start=amplitude_start,
+                    amplitude_factor=amplitude_factor, high_limits=high_limits,
+                )
+                lower[index], upper[index] = bounds
 
-            try:
-                best, _, fitted = fit_model(initial_parameters=np.clip(params, lower, upper),
-                                            low_bounds=lower, high_bounds=upper, **kwargs)
-            except (RuntimeError, ValueError):
-                # Leave the fitted values available if the optional profile fails.
-                pass
-            else:
+                try:
+                    best, _, fitted = fit_model(initial_parameters=np.clip(start, lower, upper),
+                                                low_bounds=lower, high_bounds=upper, **kwargs)
+                except (RuntimeError, ValueError):
+                    # An optional reference refit must not discard the fit.
+                    break
+
                 rss_best = get_rss(observed, concat_signal_lst(fitted))
                 target = rss_p(rss_best, observed.size, len(params), 0.05)
-                free = np.arange(len(params)) != index
                 free_lower, free_upper = lower[free], upper[free]
                 refits = {best[index]: (rss_best, best[free])}
 
-                def rss_at(value):
+                def profile_at(value):
                     if value not in refits:
                         nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
                         fitted_params, _, predictions = fit_model(
@@ -838,9 +886,17 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                         )
                         rss = get_rss(observed, concat_signal_lst(predictions))
                         refits[value] = rss, fitted_params
-                    return refits[value][0]
+                    rss, fitted_params = refits[value]
+                    # The numerical solver can stop just inside an active bound.
+                    response = fitted_params[amplitudes]
+                    at_lower = np.isclose(response, free_lower[amplitudes], rtol=1e-6, atol=1e-12)
+                    at_upper = np.isclose(response, free_upper[amplitudes], rtol=1e-6, atol=1e-12)
+                    return rss, bool(np.any(at_lower | at_upper))
 
-                limits = _steady_state_profile_limits(rss_at, best[index], bounds, target)
+                limits, amplitude_blocked = _steady_state_profile_limits(profile_at, best[index], bounds, target)
+                if not amplitude_blocked:
+                    break
+                start = best
 
         intervals[f'{name}_min95'], intervals[f'{name}_max95'] = limits
 

@@ -1,4 +1,4 @@
-"""Regression tests for the one-site steady-state Kd confidence interval."""
+"""Regression tests for asymmetric confidence intervals in steady-state surface fits."""
 
 import numpy as np
 import pytest
@@ -157,7 +157,7 @@ def test_cooperative_profiles_relax_nuisance_sigma_but_keep_its_own_profile_boun
 
     intervals = _steady_state_asymmetric_ci95(
         fit_steady_state_two_site, fitter.signal_ss, fitter.lig_conc_lst_per_id,
-        fitter.params, lower, upper, ("Kd", "sigma"), fit_sigma=True,
+        fitter.params, lower, upper, ("Kd", "sigma"), amplitude_start=2, fit_sigma=True,
     )
 
     np.testing.assert_allclose([intervals["Kd_min95"], intervals["Kd_max95"]],
@@ -232,15 +232,16 @@ def test_one_site_profile_zero_concentration_group_has_constant_rss(titration):
 
 
 def test_failed_constrained_refit_preserves_the_other_profile_limit():
-    def rss_at(kd):
+    def profile_at(kd):
         if kd > 1.0:
             raise RuntimeError("Constrained refit did not converge")
-        return (kd - 1.0) ** 2
+        return (kd - 1.0) ** 2, False
 
-    lower, upper = _steady_state_profile_limits(rss_at, 1.0, (0.25, 4.0), 0.25)
+    (lower, upper), amplitude_blocked = _steady_state_profile_limits(profile_at, 1.0, (0.25, 4.0), 0.25)
 
     assert lower == pytest.approx(0.5)
     assert np.isnan(upper)
+    assert not amplitude_blocked
 
 
 def test_failed_widened_bounds_refit_has_no_interval(titration):
@@ -251,7 +252,88 @@ def test_failed_widened_bounds_refit_has_no_interval(titration):
 
     intervals = _steady_state_asymmetric_ci95(
         fit_model, [signal], [concentrations], [0.5, 5.0], [0.01, 0.5], [10.0, 10.0], ("Kd",),
+        amplitude_start=1,
     )
 
     assert np.isnan(intervals["Kd_min95"])
     assert np.isnan(intervals["Kd_max95"])
+
+
+@pytest.mark.parametrize(
+    "target, expected, blocked",
+    [
+        (0.25, [0.75, 1.5], False),
+        (1.0, [0.5, np.nan], True),
+        (2.25, [0.25, np.nan], True),
+    ],
+    ids=["crossing-before-bound", "bound-at-crossing", "bound-before-threshold"],
+)
+def test_profile_compares_threshold_crossing_with_amplitude_bound(target, expected, blocked):
+    def profile_at(kd):
+        step = (kd - 1.0) * (2 if kd < 1.0 else 1)
+        return step ** 2, kd >= 1.75
+
+    limits, amplitude_blocked = _steady_state_profile_limits(profile_at, 1.0, (0.1, 4.0), target)
+
+    np.testing.assert_allclose(limits, expected, equal_nan=True)
+    assert amplitude_blocked == blocked
+
+
+@pytest.mark.parametrize("smax_upper", [0.99, 1.01], ids=["bound-at-reference", "bound-during-profile"])
+def test_one_site_profile_widens_binding_smax_bounds(titration, smax_upper):
+    concentrations, signal = titration
+
+    limits = steady_state_one_site_asymmetric_ci95(
+        0.5, [signal], [concentrations], [0.9], [0.1], [smax_upper], kd_bounds=(0.01, 10.0),
+    )
+
+    # After widening again, the reference and both crossings are interior.
+    np.testing.assert_allclose(limits, [0.4569949173, 0.5535645939], rtol=1e-5)
+
+
+def test_one_site_profile_has_no_limits_if_reference_stays_at_smax_bound(titration):
+    concentrations, signal = titration
+
+    limits = steady_state_one_site_asymmetric_ci95(
+        0.5, [signal], [concentrations], [0.001], [0.0001], [0.002], kd_bounds=(0.01, 10.0),
+    )
+
+    assert np.isnan(limits).all()
+
+
+def test_two_site_profile_widens_binding_rmax_bounds():
+    fitter = two_group_titration(
+        steady_state_two_site, [(3.7, 7.2), (7.5, 10.2)], [0.48], model="two_site",
+    )
+    lower, upper = fitter.low_bounds.copy(), fitter.high_bounds.copy()
+    upper[1] = 0.75
+    fit, _, _ = fit_steady_state_two_site(
+        fitter.signal_ss, fitter.lig_conc_lst_per_id, np.clip(fitter.params, lower, upper), lower, upper,
+    )
+
+    intervals = _steady_state_asymmetric_ci95(
+        fit_steady_state_two_site, fitter.signal_ss, fitter.lig_conc_lst_per_id,
+        fit, lower, upper, ("Kd",), amplitude_start=1,
+    )
+
+    np.testing.assert_allclose([intervals["Kd_min95"], intervals["Kd_max95"]],
+                               [0.46360028, 0.50252707], rtol=1e-4)
+
+
+def test_response_bound_expansion_stops_after_three_attempts(titration):
+    concentrations, signal = titration
+    tried_bounds = []
+
+    def fit_model(*, initial_parameters, low_bounds, high_bounds, **kwargs):
+        assert (low_bounds[0], high_bounds[0]) == (0.01, 10.0)
+        tried_bounds.append((low_bounds[1], high_bounds[1]))
+        # This reference fit remains at the amplitude ceiling every time.
+        return np.array([initial_parameters[0], high_bounds[1]]), None, [np.zeros_like(signal)]
+
+    intervals = _steady_state_asymmetric_ci95(
+        fit_model, [signal], [concentrations], [0.5, 5.0], [0.01, 1.0], [10.0, 10.0], ("Kd",),
+        amplitude_start=1,
+    )
+
+    np.testing.assert_allclose(tried_bounds, [(0.2, 50), (0.02, 500), (0.001, 10000)])
+    assert np.isnan(intervals["Kd_min95"]) and np.isnan(intervals["Kd_max95"])
