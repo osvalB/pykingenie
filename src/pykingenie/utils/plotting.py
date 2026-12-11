@@ -14,9 +14,22 @@ from .processing import (
 )
 
 
-from .math  import median_filter
+from .math import median_filter
+from .signal_surface import (
+    steady_state_one_site,
+    steady_state_two_site,
+    steady_state_two_site_cooperative,
+    steady_state_two_site_heterogeneous_ligand,
+)
 
 PLOT_TICKS_LENGTH_CST = 8
+
+_STEADY_STATE_MODELS = (
+    (steady_state_two_site_heterogeneous_ligand, ('Rmax', 'Kd1 [µM]', 'Kd2 [µM]', 'fraction_site1')),
+    (steady_state_two_site_cooperative, ('Rmax_PL', 'Rmax_LPL', 'Kd [µM]', 'sigma')),
+    (steady_state_two_site, ('Rmax_PL', 'Rmax_LPL', 'Kd [µM]')),
+    (steady_state_one_site, ('Smax', 'Kd [µM]')),
+)
 
 __all__ = [
     'config_fig',
@@ -300,6 +313,35 @@ def plot_traces_all(pyKinetics, legends_df,
 
     return subplot_fig
 
+
+def _steady_state_fit_line(fit, group, concentrations, predictions):
+    """Evaluate the saved model over the positive doses shown for this group."""
+    positive = np.isfinite(concentrations) & (concentrations > 0)
+    predicted = positive & np.isfinite(predictions)
+    visible_doses = concentrations[positive]
+    fit_params = getattr(fit, 'fit_params_ss', None)
+    if predicted.any() and fit_params is not None and group < len(fit_params):
+        low, high = visible_doses.min(), visible_doses.max()
+        if low < high:
+            row = fit_params.iloc[group]
+            # The parameter columns identify the steady-state model even when
+            # the fitter also holds results from a kinetic fit.
+            for model, columns in _STEADY_STATE_MODELS:
+                if all(column in row for column in columns):
+                    parameters = row[list(columns)].to_numpy(dtype=float)
+                    if np.isfinite(parameters).all():
+                        grid = np.geomspace(low, high, 128)
+                        response = model(grid, *parameters)
+                        if np.isfinite(response).all():
+                            return grid, response
+                    break
+
+    # Older fitters may have saved predictions without the model parameters.
+    doses = concentrations[predicted]
+    order = np.argsort(doses)
+    return doses[order], predictions[predicted][order]
+
+
 def plot_steady_state(pyKinetics,
                       plot_width=30,
                       plot_height=20,
@@ -313,7 +355,8 @@ def plot_steady_state(pyKinetics,
     """Plot steady-state data for a KineticsAnalyzer experiment.
 
     A gray × marks each observation excluded from the steady-state fit,
-    even when the fitted line is hidden.
+    even when the fitted line is hidden. The line evaluates the saved model
+    on a separate concentration grid.
 
     Parameters
     ----------
@@ -373,11 +416,12 @@ def plot_steady_state(pyKinetics,
             excluded_concentrations.extend(x[excluded])
             excluded_signals.extend(y[excluded])
             if y_fit is not None and plot_fit:
-                idx = np.argsort(x)
-                fig.add_trace(go.Scatter(x=x[idx], y=y_fit[idx], mode='lines',
-                                         name=names[i],
-                                         line=dict(color='black', width=line_width),
-                                         showlegend=False))
+                fit_x, fit_y = _steady_state_fit_line(fit, i, x, y_fit)
+                if fit_x.size > 1 and fit_x[0] < fit_x[-1]:
+                    fig.add_trace(go.Scatter(x=fit_x, y=fit_y, mode='lines',
+                                             name=names[i],
+                                             line=dict(color='black', width=line_width),
+                                             showlegend=False))
         if excluded_concentrations:
             fig.add_trace(go.Scatter(
                 x=excluded_concentrations, y=excluded_signals, mode='markers',

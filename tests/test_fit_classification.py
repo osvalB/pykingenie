@@ -10,6 +10,12 @@ from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils import plotting_xy
 from pykingenie.utils.quality_checks import has_rising_dissociation, successive_noise
 from pykingenie.utils.plotting import plot_steady_state
+from pykingenie.utils.signal_surface import (
+    steady_state_one_site,
+    steady_state_two_site,
+    steady_state_two_site_cooperative,
+    steady_state_two_site_heterogeneous_ligand,
+)
 
 
 def simulate(k_off, concentrations, k_on=0.1, smax=100.0, jump=0.0, single_cycle=False, aligned=False,
@@ -356,6 +362,67 @@ def test_steady_state_plots_with_curves_left_out():
     np.testing.assert_equal(included.x.values, concentrations[2:])
     assert "Excluded (not at equilibrium)" in grid.to_svg()
     plotting_xy.plot_steady_state_residuals(kinetics).to_html()
+
+
+@pytest.mark.parametrize(("model", "fit_sigma", "evaluate", "parameters", "columns"), [
+    ("one_site", False, steady_state_one_site, (5.0, 0.5), ("Smax", "Kd [µM]")),
+    ("two_site", False, steady_state_two_site, (2.5, 5.0, 0.5), ("Rmax_PL", "Rmax_LPL", "Kd [µM]")),
+    ("two_site", True, steady_state_two_site_cooperative, (2.5, 5.0, 0.5, 3.0),
+     ("Rmax_PL", "Rmax_LPL", "Kd [µM]", "sigma")),
+    ("two_site_heterogeneous_ligand", False, steady_state_two_site_heterogeneous_ligand,
+     (5.0, 0.1, 3.0, 0.4), ("Rmax", "Kd1 [µM]", "Kd2 [µM]", "fraction_site1")),
+])
+def test_plotly_steady_state_draws_the_model_across_alternating_exclusions(model, fit_sigma, evaluate, parameters, columns):
+    doses = np.geomspace(0.02, 15.0, 9)
+    groups = [doses, doses[::-1] * 1.5]
+    responses = [evaluate(groups[0], *parameters), 1.3 * evaluate(groups[1], *parameters)]
+    time = np.arange(16.0)
+    fit = KineticsFitter(
+        [time] * (2 * len(doses)), [np.full_like(time, y) for y in np.concatenate(responses)],
+        np.concatenate(groups).tolist(), smax_id=[0] * len(doses) + [1] * len(doses),
+        name_lst=["sample_id_0", "sample_id_1"],
+    )
+    fit.steady_state_excluded = [2, 4, 6, 8, 10, 12, 14, 16, 18]
+    fit.fit_steady_state(model=model, fit_sigma=fit_sigma)
+    omitted = [np.isnan(predictions) for predictions in fit.signal_ss_fit]
+    assert [mask.sum() for mask in omitted] == [4, 5]
+
+    figure = plot_steady_state(analyzer(sample=fit), plot_fit=True)
+    lines = [trace for trace in figure.data if trace.mode == "lines"]
+
+    assert len(lines) == 2
+    for group, line in enumerate(lines):
+        x = np.asarray(line.x)
+        assert x.size > len(doses)
+        assert np.all(np.diff(x) > 0)
+        np.testing.assert_allclose(x[[0, -1]], [groups[group].min(), groups[group].max()])
+        fitted_parameters = fit.fit_params_ss.iloc[group][list(columns)]
+        np.testing.assert_allclose(line.y, evaluate(x, *fitted_parameters))
+
+    excluded = next(trace for trace in figure.data if trace.marker.symbol == "x")
+    assert excluded.name == "Excluded (not at equilibrium)"
+    assert excluded.marker.color == "#666666"
+    np.testing.assert_allclose(excluded.x, np.concatenate([group[mask] for group, mask in zip(groups, omitted)]))
+    np.testing.assert_allclose(excluded.y, np.concatenate([group[mask] for group, mask in zip(responses, omitted)]))
+    assert [np.isnan(predictions).sum() for predictions in fit.signal_ss_fit] == [4, 5]
+
+
+def test_plotly_steady_state_connects_finite_saved_predictions_without_model_parameters():
+    fit = SimpleNamespace(
+        names=["sample_id_0", "sample_id_1"],
+        lig_conc_lst_per_id=[[4.0, 2.0, 0.0, 1.0], [1.0, 2.0]],
+        signal_ss=[[4.0, 3.0, 0.0, 1.0], [1.0, 2.0]],
+        signal_ss_fit=[[3.9, np.nan, 0.0, 1.1], [np.nan, 2.1]],
+    )
+    kinetics = analyzer(sample=fit)
+    figure = plot_steady_state(kinetics, plot_fit=True)
+
+    line, = [trace for trace in figure.data if trace.mode == "lines"]
+    np.testing.assert_array_equal(line.x, [1.0, 4.0])
+    np.testing.assert_array_equal(line.y, [1.1, 3.9])
+    hidden = plot_steady_state(kinetics)
+    assert all(trace.mode == "markers" for trace in hidden.data)
+    assert any(trace.name == "Excluded (not at equilibrium)" for trace in hidden.data)
 
 
 # A saved fit is scored with its own curves, whatever a later fit leaves out
