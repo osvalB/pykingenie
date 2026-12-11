@@ -5,7 +5,7 @@ import pandas as pd
 from pykingenie.main                    import KineticsAnalyzer
 from pykingenie.kingenie_surface        import KinGenieCsv
 from pykingenie.fitter_surface                  import KineticsFitter
-from pykingenie.utils.fitting_general   import re_fit
+from pykingenie.utils.fitting_general   import re_fit, re_fit_2
 
 from pykingenie.utils.fitting_surface   import (
     fit_steady_state_one_site,
@@ -766,3 +766,17 @@ def test_fit_one_site_assoc_and_disso_if_non_shared_smax():
 
     assert (fs.k_off_loo_mean - fs.k_off_loo_std*2) < 0.01 * 1.05 # 5 % tolerance error for k_off
     assert (fs.k_off_loo_mean + fs.k_off_loo_std*2) > 0.01 * 0.95 # 5 % tolerance error for k_off
+
+
+def test_joint_refit_respects_physical_upper_limits():
+    def refit(*, initial_parameters, low_bounds, high_bounds):
+        np.testing.assert_allclose(high_bounds, [10.0, 1.0])
+        return initial_parameters, None, [], []
+
+    *_, high = re_fit_2(
+        [0.99, 0.99], None, [], [], refit,
+        low_bounds=[0.0, 0.0], high_bounds=[1.0, 1.0], times=1,
+        high_limits=[np.inf, 1.0],
+    )
+
+    np.testing.assert_allclose(high, [10.0, 1.0])

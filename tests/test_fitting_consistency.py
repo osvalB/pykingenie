@@ -4,6 +4,8 @@
 import numpy as np
 import pytest
 
+from .test_asymmetric_ci95 import capture_resolved_profiles
+
 import pykingenie.utils.fitting_surface as surface_fits
 from pykingenie.fitter_solution import KineticsFitterSolution
 from pykingenie.fitter_surface import KineticsFitter
@@ -52,7 +54,7 @@ def test_interleaved_smax_groups_recover_distinct_capacities(group_ids):
 
 @pytest.mark.parametrize("parameter", ["Kd", "koff"])
 @pytest.mark.parametrize("target_rss", [0.51, 2.0, 50.0])
-def test_confidence_limits_reach_profile_rss_threshold(parameter, target_rss):
+def test_confidence_limits_reach_profile_rss_threshold(parameter, target_rss, monkeypatch):
     """Refit real traces at both limits and check the RSS crossing on each side."""
     # This function is AI generated (PR #15).
     t = np.linspace(0, 60, 25)
@@ -75,17 +77,23 @@ def test_confidence_limits_reach_profile_rss_threshold(parameter, target_rss):
                         high_bounds=[10.0, 20.0])
         confidence_limits = surface_fits.one_site_assoc_and_disso_asymmetric_ci95_koff
 
+    resolved = capture_resolved_profiles(monkeypatch)
+    lower, upper = confidence_limits(estimate, target_rss, **data, **nuisance)
+    assert 0 < lower < estimate < upper
+    [(refit_bounds, start, rss_desired)] = resolved
+    assert rss_desired == target_rss
+
     def profile_rss(value):
         # This function is AI generated (PR #15).
         fixed = (dict(fixed_Kd=True, Kd_value=value) if parameter == "Kd"
                  else dict(fixed_koff=True, koff_value=value))
         _, _, fitted_assoc, fitted_disso = surface_fits.fit_one_site_assoc_and_disso(
-            **data, **nuisance, **fixed)
+            **data, initial_parameters=start, low_bounds=refit_bounds[0],
+            high_bounds=refit_bounds[1], **fixed,
+        )
         return sum(np.sum((observed-predicted)**2)
                    for observed, predicted in zip(assoc+disso, fitted_assoc+fitted_disso))
 
-    lower, upper = confidence_limits(estimate, target_rss, **data, **nuisance)
-    assert 0 < lower < estimate < upper
     np.testing.assert_allclose([profile_rss(lower), profile_rss(upper)], target_rss, rtol=1e-4)
     assert profile_rss(lower*0.99) > target_rss
     assert profile_rss(lower*1.01) < target_rss

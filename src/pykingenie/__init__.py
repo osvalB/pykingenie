@@ -1,6 +1,7 @@
 """Public API for surface- and solution-based kinetic analysis."""
 
 from .main              import KineticsAnalyzer
+from .qc                import PreFitQCConfig, PostFitQCConfig
 from .fitter_solution   import KineticsFitterSolution
 from .fitter_surface    import KineticsFitter
 from .octet             import OctetExperiment

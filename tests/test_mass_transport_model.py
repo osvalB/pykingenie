@@ -12,17 +12,23 @@ k_tr in signal per µM per second:
 import numpy as np
 import pandas as pd
 import pytest
+
+from .test_asymmetric_ci95 import capture_resolved_profiles
 from scipy.integrate import solve_ivp
 
+from pykingenie import KineticsFitter
 from pykingenie.kingenie_surface import KinGenieCsv
 from pykingenie.main import KineticsAnalyzer
 from pykingenie.utils.signal_surface import (
     one_site_association_analytical,
     one_site_dissociation_analytical,
+    one_site_mass_transport_association_analytical,
+    one_site_mass_transport_dissociation_analytical,
     solve_ode_one_site_mass_transport_association as assoc,
     solve_ode_one_site_mass_transport_dissociation as disso,
 )
 from pykingenie.utils.fitting_surface import fit_one_site_assoc_and_disso_ktr
+from pykingenie.utils.math import get_rss
 
 KD, KOFF, KTR, SMAX = 0.5, 0.01, 0.005, 5.0
 TEST_FILE = "./test_files/simulation_Kd-0.5_koff-0.01_Ktr-0.005.csv"
@@ -289,3 +295,148 @@ def test_single_and_multi_cycle_fits_agree():
         assert np.isclose(multi[name], true, rtol=0.05, atol=0), (name, multi[name])
         assert np.isclose(single[name], true, rtol=0.05, atol=0), (name, single[name])
         assert np.isclose(single[name], multi[name], rtol=0.05, atol=0)
+
+
+
+def _mass_transport_profile_fitter(smax_ids, shared_smax, fixed_t0):
+    """Fit noisy traces with separate transport coefficients for two possible groups."""
+    rng = np.random.default_rng(59)
+    elapsed_assoc = np.arange(0.0, 241.0, 4.0)
+    elapsed_disso = np.arange(0.0, 281.0, 4.0)
+    concentrations = [0.12, 0.22, 0.55, 0.85, 2.0, 3.0]
+    trim_time = 8
+    associations, dissociations = [], []
+    for i, (concentration, group) in enumerate(zip(concentrations, smax_ids)):
+        ktr, smax, t0 = (0.023, 5.0, 0.02) if group == 12 else (0.069, 7.0, 0.04)
+        if not shared_smax:
+            smax += 0.3 * i
+        binding = one_site_mass_transport_association_analytical(
+            elapsed_assoc, 0.0, concentration, 0.5, 0.02, ktr, smax, 0.0 if fixed_t0 else t0,
+        )
+        decay = one_site_mass_transport_dissociation_analytical(
+            elapsed_disso, binding[-1], 0.5, 0.02, ktr, smax,
+        )
+        associations.append(
+            binding + rng.normal(0, 0.009, elapsed_assoc.size) + 0.4 * (elapsed_assoc < trim_time)
+        )
+        dissociations.append(
+            decay + rng.normal(0, 0.009, elapsed_disso.size) + 0.4 * (elapsed_disso < trim_time)
+        )
+
+    fitter = KineticsFitter(
+        [elapsed_assoc] * len(concentrations), associations, concentrations,
+        [elapsed_disso + 244] * len(concentrations), dissociations,
+        smax_id=smax_ids, trim_time=trim_time,
+    )
+    fitter.get_steady_state()
+    fitter.Kd_ss = KD
+    fitter.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=True)
+    return fitter
+
+
+@pytest.mark.parametrize(("smax_ids", "shared_smax", "fixed_t0"), [
+    ([12] * 6, True, True),
+    ([12, 4, 12, 4, 12, 4], False, False),
+], ids=["one-shared-group", "two-interleaved-groups-local-smax-fitted-t0"])
+def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_ids, shared_smax, fixed_t0, monkeypatch):
+    fitter = _mass_transport_profile_fitter(smax_ids, shared_smax, fixed_t0)
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings['mass transport'] = fitter
+
+    resolved = capture_resolved_profiles(monkeypatch)
+    analyzer.calculate_asymmetric_error()
+
+    n_groups = len(set(smax_ids))
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == [
+        "Kd [µM]", "k_off [1/s]", *[f"Ktr {i + 1} [signal/(µM·s)]" for i in range(n_groups)],
+    ]
+    assert fitter.fit_results['one_site_mass_transport']['fit_params_kinetics_ci95'].equals(ci)
+
+    masks = fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst)
+
+    def retained_points(associations, dissociations):
+        return np.concatenate(
+            [trace[mask] for trace, mask in zip(associations, masks['assoc_mask_lst'])]
+            + [trace[mask] for trace, mask in zip(dissociations, masks['disso_mask_lst'])]
+        )
+
+    observed = retained_points(fitter.assoc_lst, fitter.disso_lst)
+    bounds = (np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds))
+    data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst)
+    first_ktr = fitter.smax_param_start - n_groups
+    profiles = [
+        (0, {'fixed_Kd': True}, 'Kd_value'),
+        (1, {'fixed_koff': True}, 'koff_value'),
+    ] + [(first_ktr + group, {'fixed_ktr_group': group}, 'ktr_value') for group in range(n_groups)]
+    assert len(resolved) == len(profiles)
+    for row, (index, fixed, value_name) in enumerate(profiles):
+        lower, upper = ci.loc[row, ["95% CI lower", "95% CI upper"]]
+        assert bounds[0][index] <= lower < fitter.params[index] < upper <= bounds[1][index]
+        free = np.arange(len(fitter.params)) != index
+        refit_bounds, start, target = resolved[row]
+        for value in (lower, upper):
+            _, _, fitted_assoc, fitted_disso = fit_one_site_assoc_and_disso_ktr(
+                *data, start, refit_bounds[0][free], refit_bounds[1][free],
+                smax_idx=fitter.smax_id, shared_smax=shared_smax, fixed_t0=fixed_t0,
+                **masks, **fixed, **{value_name: value},
+            )
+            rss = get_rss(observed, retained_points(fitted_assoc, fitted_disso))
+            assert rss == pytest.approx(target, rel=1e-6)
+
+    if n_groups == 2:
+        index = first_ktr + 1
+        fitter.high_bounds[index] = (fitter.params[index] + ci.loc[3, "95% CI upper"]) / 2
+
+        fitter.calculate_ci95()
+
+        restricted = fitter.fit_params_kinetics_ci95
+        assert restricted.loc[3, ["95% CI lower", "95% CI upper"]].isna().all()
+
+
+def test_mass_transport_ci95_recovers_intervals_with_a_pinned_amplitude():
+    fitter = _mass_transport_profile_fitter([12] * 6, shared_smax=True, fixed_t0=True)
+    fitter.calculate_ci95()
+    expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+
+    upper_bounds = np.asarray(fitter.high_bounds).copy()
+    upper_bounds[-1] = 2.0
+    params, _, fitted_assoc, fitted_disso = fit_one_site_assoc_and_disso_ktr(
+        fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+        fitter.disso_lst, fitter.time_disso_lst,
+        np.minimum(fitter.params, upper_bounds), fitter.low_bounds, upper_bounds,
+        smax_idx=fitter.smax_id, shared_smax=True,
+        **fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst),
+    )
+    assert params[-1] == pytest.approx(upper_bounds[-1])
+    fitter.params = params.copy()
+    fitter.Smax = params[-1:]
+    fitter.signal_assoc_fit = fitted_assoc
+    fitter.signal_disso_fit = fitted_disso
+    fitter.high_bounds = upper_bounds.copy()
+
+    fitter.calculate_ci95()
+
+    actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    np.testing.assert_equal(fitter.params, params)
+    np.testing.assert_equal(fitter.high_bounds, upper_bounds)
+
+
+@pytest.mark.parametrize(("group", "value", "message"), [
+    (1, 0.01, "valid Smax group"),
+    (0.5, 0.01, "valid Smax group"),
+    (0, None, "finite and positive"),
+    (0, 0.0, "finite and positive"),
+    (0, np.inf, "finite and positive"),
+])
+def test_mass_transport_fixed_ktr_requires_a_valid_group_and_rate(group, value, message):
+    time = np.array([0.0, 1.0])
+    traces = [np.zeros_like(time)]
+
+    with pytest.raises(ValueError, match=message):
+        fit_one_site_assoc_and_disso_ktr(
+            traces, [time], [0.1], traces, [time + 2], [], [], [],
+            smax_idx=[0], fixed_ktr_group=group, ktr_value=value,
+        )
