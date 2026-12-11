@@ -1,9 +1,14 @@
 """Joint surface kinetic fits with independent SCK clocks and shared rates."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from pykingenie import KineticsAnalyzer, SprTextExperiment
+from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.utils.fitting_surface import fit_one_site_association
+from pykingenie.utils.processing import association_state_flags
 from pykingenie.utils.quality_checks import association_equilibria, has_rising_dissociation
 from pykingenie.utils.signal_surface import (
     one_site_association_analytical,
@@ -182,3 +187,64 @@ def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
     old = fitter.disso_lst[last_first_cycle]
     fitter.disso_lst[last_first_cycle] = np.linspace(0, 1, old.size)
     assert has_rising_dissociation(fitter, checks)
+
+
+
+@pytest.mark.parametrize("region", ["association", "joint"])
+@pytest.mark.parametrize("trim_time", [0, 4])
+def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, region, trim_time):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=trim_time)
+    fitter = analyzer.fittings["sample"]
+
+    if region == "association":
+        fitter.fit_one_site_association(shared_smax=True)
+    else:
+        fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    fitter.calc_leave_one_out_errors()
+
+    # Omitting the first injection of any cycle leaves a nonzero initial
+    # signal at the next injection. Its state must come from the observations.
+    assert len(fitter.Kd_loo) == len(fitter.k_off_loo) == len(fitter.cycle_id)
+    np.testing.assert_allclose(fitter.Kd_loo, KD, rtol=0.03)
+    np.testing.assert_allclose(fitter.k_off_loo, KOFF, rtol=0.03)
+
+
+def test_generate_fittings_preserves_legacy_timing_without_cycle_metadata(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    experiment = analyzer.experiments["replicates"]
+    analyzer.add_experiment(SimpleNamespace(get_step_xy=experiment.get_step_xy), "replicates")
+    data = analyzer.combined_ligand_conc_df
+    analyzer.generate_fittings(data[data["Sensor"] == SENSORS[0]])
+    fitter = analyzer.fittings["sample"]
+
+    assert fitter.cycle_id is None
+    assert fitter.is_single_cycle
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=0.03)
+
+
+@pytest.mark.parametrize(("cycles", "message"), [
+    ((0, 0), "one entry per association trace"),
+    ((0, 1, 0), "must be consecutive"),
+])
+def test_association_state_flags_validate_cycle_ids(cycles, message):
+    assoc = [np.array([0, 1]), np.array([4, 5]), np.array([8, 9])]
+    disso = [np.array([2, 3]), np.array([6, 7]), np.array([10, 11])]
+    with pytest.raises(ValueError, match=message):
+        association_state_flags(assoc, disso, cycles)
+
+
+def test_fitter_requires_one_cycle_id_per_trace():
+    time = np.arange(6, dtype=float)
+    with pytest.raises(ValueError, match="one entry per association trace"):
+        KineticsFitter([time, time], [time, time], [1.0, 2.0], cycle_id=[0])
+
+
+def test_cycle_aware_association_requires_dissociation_times():
+    time = np.arange(6, dtype=float)
+    with pytest.raises(ValueError, match="disso_time_lst is required"):
+        fit_one_site_association(
+            [time], [time], [1.0], [KD, KOFF, SMAX], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0],
+            cycle_id=[0],
+        )
