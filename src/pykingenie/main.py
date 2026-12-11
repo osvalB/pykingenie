@@ -475,7 +475,9 @@ class KineticsAnalyzer:
             Experiment data with one row per injection. An optional
             ``Cycle_ID`` groups injections within an experiment independently
             of ``Smax_ID``. When omitted, known single-cycle sequences are
-            identified from the sensor and acquisition steps.
+            identified from the sensor and acquisition steps. If you provide
+            cycle IDs, keep excluded rows with ``Select=False`` so the fitter
+            can identify leading injections omitted from each cycle.
         trim_time : float, optional
             Seconds, from the start of each association and each dissociation,
             left out of the kinetic fits. For example, 1 leaves out the first
@@ -502,6 +504,7 @@ class KineticsAnalyzer:
         assoc_all      =  []
         baseline_all   =  []
         cycles_all     =  []
+        at_acquisition_start = []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -552,13 +555,18 @@ class KineticsAnalyzer:
 
             cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
             cycle_start = getattr(experiment, '_association_cycle_start', None)
+            first_step = None
             if pd.notna(cycle):
                 cycles_all.append((exp, cycle))
             elif cycle_start is not None:
                 start = cycle_start(loading_loc, analyte_loc, replicate)
                 cycles_all.append((exp, sensor, start) if start is not None else None)
+                if start is not None:
+                    step = experiment._association_step_index(loading_loc, analyte_loc, replicate)
+                    first_step = step == start
             else:
                 cycles_all.append(None)
+            at_acquisition_start.append(first_step)
 
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
@@ -569,7 +577,8 @@ class KineticsAnalyzer:
         # Group by sample
         for unq in unique_sample:
 
-            sample = df[(df['SampleID'] == unq) & df['Select']]
+            sample_rows = df[df['SampleID'] == unq]
+            sample = sample_rows[sample_rows['Select']]
             unq_smax_id = sample['Smax_ID'].unique()
             selected = sample[sample['Concentration_micromolar'] > 0]
             if selected.empty:
@@ -592,6 +601,29 @@ class KineticsAnalyzer:
             time_assoc_lst = [time_assoc_all[i] for i in ids]
             cycle_id = [cycle_indices.get(cycles_all[i]) for i in ids] if cycle_indices else None
 
+            initial_state_traces = []
+            if cycle_indices:
+                first_positive_time = {}
+                complete_cycles = set()
+                for row, concentration in sample_rows['Concentration_micromolar'].items():
+                    cycle = cycles_all[row]
+                    if cycle not in cycle_indices:
+                        continue
+                    if at_acquisition_start[row]:
+                        complete_cycles.add(cycle)
+                    if concentration > 0:
+                        time = time_assoc_all[row][0]
+                        first_positive_time[cycle] = min(first_positive_time.get(cycle, np.inf), time)
+
+                for index, row in enumerate(ids):
+                    current = cycle_id[index]
+                    if current is None or (index and current == cycle_id[index - 1]):
+                        continue
+                    cycle = cycles_all[row]
+                    missing_prefix = at_acquisition_start[row] is False and cycle not in complete_cycles
+                    if missing_prefix or time_assoc_all[row][0] > first_positive_time[cycle]:
+                        initial_state_traces.append(index)
+
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
                 association_signal_lst=[assoc_all[i] for i in ids],
@@ -605,6 +637,7 @@ class KineticsAnalyzer:
                 trim_time=trim_time,
                 dissociation_baselines=[baseline_all[i] for i in ids],
                 cycle_id=cycle_id,
+                initial_state_traces=initial_state_traces,
             )
 
             fit.get_steady_state()

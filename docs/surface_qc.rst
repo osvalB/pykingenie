@@ -63,6 +63,12 @@ The start times in this table are the times passed to the fitter after import.
 Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
 how post-fit QC counts curves.
 
+When earlier SCK injections are excluded, the kinetic fit estimates the
+starting binding state from the first retained association of each affected
+cycle. The fit and RSS profile use only retained observations. When supplying
+explicit ``Cycle_ID`` values, keep excluded injections in the input table with
+``Select=False`` so their cycle membership is available.
+
 .. _surface-prefit-qc:
 
 Pre-fit QC

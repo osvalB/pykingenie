@@ -172,7 +172,7 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     return s0s
 
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                        assoc_mask_lst=None, *, cycle_id=None):
+                                        assoc_mask_lst=None, *, cycle_id=None, guess_s0_at=None):
     """
     Guess the initial signal only for the association traces that need it.
 
@@ -198,6 +198,9 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         consecutive block. Use None for independent traces. When omitted,
         the fitter uses its historical timing rules.
 
+    guess_s0_at : int or sequence of int, optional
+        Traces that need their starting signal estimated from the observations.
+
     Returns
     -------
     list
@@ -205,7 +208,7 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
     """
     # This function is AI generated.
     starts_empty, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
-    needed = np.flatnonzero(~(starts_empty | chained)).tolist()
+    needed = sorted(set(np.flatnonzero(~(starts_empty | chained))) | set(_trace_indices(guess_s0_at)))
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -353,6 +356,43 @@ def _append_initial_state_parameters(p0, lower, upper, *fractions):
     zeros = [0.0] * len(fractions)
     ones = [1.0] * len(fractions)
     return [*p0, *fractions], [*lower, *zeros], [*upper, *ones]
+
+
+def _trace_indices(indices):
+    """Normalize a single trace index or a sequence of trace indices."""
+    if indices is None:
+        return ()
+    return (indices,) if np.isscalar(indices) else tuple(indices)
+
+
+def _initial_state_layout(p0, lower, upper, traces, signals, masks, response_start,
+                          response_ids, *, response_width=1, fractions=(None, 0.5), signal_scale=1.0):
+    """Prepare trailing occupancy parameters and locate their slices by trace.
+
+    Fresh fits seed occupancies from the measured start. A refit can supply
+    an existing state block after the response amplitudes, with its bounds.
+    """
+    traces = _trace_indices(traces)
+    if not traces:
+        return p0, lower, upper, {}
+
+    count = len(signals)
+    if len(set(traces)) != len(traces) or any(not 0 <= trace < count for trace in traces):
+        raise ValueError("fit_initial_state_at must identify distinct association traces.")
+    base = response_start + (max(response_ids) + 1) * response_width
+    width = len(fractions)
+    layout = {trace: slice(base + i * width, base + (i + 1) * width) for i, trace in enumerate(traces)}
+    if len(p0) == base:
+        starts = []
+        for trace in traces:
+            first = response_start + response_ids[trace] * response_width
+            capacity = np.mean(p0[first:first + response_width]) * signal_scale
+            occupied = _initial_occupancy_guess(signals, masks, trace, capacity)
+            starts.extend(occupied if fraction is None else fraction for fraction in fractions)
+        p0, lower, upper = _append_initial_state_parameters(p0, lower, upper, *starts)
+    elif len(p0) != base + len(traces) * width:
+        raise ValueError("Starting parameters must include a complete initial-state block.")
+    return p0, lower, upper, layout
 
 
 def get_smax_upper_bound_factor(Kd_ss):
@@ -1101,7 +1141,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     disso_time_lst : sequence of array_like, optional
         Dissociation times on the same clock as association. Supply these with
         cycle IDs to propagate binding state while fitting only association.
-    guess_s0_at : int, optional
+    guess_s0_at : int or sequence of int, optional
         Estimate the starting signal at this trace if a previous injection
         was omitted.
 
@@ -1120,19 +1160,16 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     # start of the association from the first time point, not from absolute zero.
     chained = [False] * len(time_lst)
     s0_guesses = [0.0] * len(time_lst)
+    guess_s0_at = frozenset(_trace_indices(guess_s0_at))
     if cycle_id is not None:
         if disso_time_lst is None:
             raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
         starts_empty, chained = association_state_flags(time_lst, disso_time_lst, cycle_id)
         s0_guesses = initial_signal_guesses_where_needed(
-            time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst, cycle_id=cycle_id)
-        if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
-            trace = slice(guess_s0_at, guess_s0_at + 1)
-            mask = None if mask_lst is None else mask_lst[trace]
-            s0_guesses[guess_s0_at], = guess_initial_signal(
-                time_lst[trace], signal_lst[trace], mask_lst=mask)
+            time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst,
+            cycle_id=cycle_id, guess_s0_at=guess_s0_at)
         for i, empty in enumerate(starts_empty):
-            if empty and i != guess_s0_at:
+            if empty and i not in guess_s0_at:
                 s0_guesses[i] = 0.0
     time_lst = [np.array(t) - np.min(t) for t in time_lst]
 
@@ -1159,7 +1196,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             t            = time_lst[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            s0 = prev_disso_end if chained[i] and i != guess_s0_at else s0_guesses[i]
+            s0 = prev_disso_end if chained[i] and i not in guess_s0_at else s0_guesses[i]
             predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
             out[_offsets[i]:_offsets[i + 1]] = predicted
             if cycle_id is not None:
@@ -1359,7 +1396,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         One cycle ID per trace in acquisition order, with each cycle in a
         consecutive block. Use None for independent traces. When omitted,
         the fitter uses its historical timing rules.
-    guess_s0_at : int, optional
+    guess_s0_at : int or sequence of int, optional
         Estimate the starting signal from the observations at this injection.
         Used when a preceding injection is omitted during leave-one-out.
 
@@ -1392,15 +1429,19 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     # Edited with AI assistance: the guess is used only for traces that are not
     # continuous in time, and can be passed in when the same data is refitted many
     # times (the confidence intervals refit it about a hundred times).
+    guess_s0_at = frozenset(_trace_indices(guess_s0_at))
     if s0_guesses is None:
-        s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                         assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
-    if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
+        s0_guesses = initial_signal_guesses_where_needed(
+            assoc_time_lst, assoc_signal_lst, disso_time_lst, assoc_mask_lst=assoc_mask_lst,
+            cycle_id=cycle_id, guess_s0_at=guess_s0_at)
+    missing_guesses = [i for i in guess_s0_at if s0_guesses[i] is None]
+    if missing_guesses:
         s0_guesses = list(s0_guesses)
-        trace = slice(guess_s0_at, guess_s0_at + 1)
-        mask = None if assoc_mask_lst is None else assoc_mask_lst[trace]
-        s0_guesses[guess_s0_at], = guess_initial_signal(
-            assoc_time_lst[trace], assoc_signal_lst[trace], mask_lst=mask)
+        guesses = guess_initial_signal(
+            [assoc_time_lst[i] for i in missing_guesses], [assoc_signal_lst[i] for i in missing_guesses],
+            mask_lst=None if assoc_mask_lst is None else [assoc_mask_lst[i] for i in missing_guesses])
+        for i, value in zip(missing_guesses, guesses):
+            s0_guesses[i] = value
 
     s0s = s0_guesses
 
@@ -1450,7 +1491,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if i == guess_s0_at:
+            if i in guess_s0_at:
                 s0, carries_state = s0s[i], False
             elif starts_empty[i]:
                 s0, carries_state = 0.0, False
@@ -1613,7 +1654,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         Use the cooperative model with sigma fixed to ``sigma_value``.
     sigma_value : float, optional
         Positive value of sigma when ``fixed_sigma`` is True.
-    fit_initial_state_at : int, optional
+    fit_initial_state_at : int or sequence of int, optional
         Association index at which to fit a new starting state. Appends the
         fraction of bound ligand and the fraction of that ligand that is doubly bound.
     
@@ -1659,16 +1700,11 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     n_unq_smax = len(np.unique(smax_idx))
     n_traces = len(time_lst_assoc)
 
-    if fit_initial_state_at is not None:
-        trace = fit_initial_state_at
-        group = smax_idx[trace] if shared_smax else trace
-        n_responses = n_unq_smax if shared_smax else n_traces
-        response_index = len(initial_parameters) - 2 * n_responses + 2 * group
-        rmax_pl, rmax_lpl = initial_parameters[response_index:response_index + 2]
-        occupied = _initial_occupancy_guess(
-            assoc_signal_lst, assoc_mask_lst, trace, (rmax_pl + rmax_lpl) / 2)
-        initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
-            initial_parameters, low_bounds, high_bounds, occupied, 0.5)
+    response_start = 2 - fixed_Kd - fixed_koff + free_sigma + n_unq_smax * (not fixed_t0)
+    responses = smax_idx if shared_smax else range(n_traces)
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, response_start, responses, response_width=2)
 
     _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
@@ -1733,8 +1769,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0 = t0_vals[sidx] if (t0_vals is not None) else 0.0
             t_assoc_rel = t_assoc - t_assoc[0]
 
-            if i == fit_initial_state_at:
-                occupied, double_fraction = args[-2:]
+            if i in state_layout:
+                occupied, double_fraction = args[state_layout[i]]
                 fpl0 = occupied * (1 - double_fraction)
                 flpl0 = occupied * double_fraction
             elif chained[i]:
@@ -1979,7 +2015,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         If True, keep fraction_site1 fixed to fraction_site1_value.
     fraction_site1_value : float, optional
         Value to use when fixed_fraction_site1=True.
-    fit_initial_state_at : int, optional
+    fit_initial_state_at : int or sequence of int, optional
         Association index at which to fit a new starting state. Appends an
         initial occupancy fraction for each ligand population.
 
@@ -2021,14 +2057,11 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     n_traces = len(time_lst_assoc)
     n_t0s = n_unq_smax * (not fixed_t0)
 
-    if fit_initial_state_at is not None:
-        trace = fit_initial_state_at
-        group = smax_idx[trace] if shared_smax else trace
-        n_responses = n_unq_smax if shared_smax else n_traces
-        rmax = initial_parameters[-n_responses + group]
-        occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, rmax)
-        initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
-            initial_parameters, low_bounds, high_bounds, occupied, occupied)
+    response_start = 5 - sum((fixed_Kd1, fixed_koff1, fixed_Kd2, fixed_koff2, fixed_fraction_site1)) + n_t0s
+    responses = smax_idx if shared_smax else range(n_traces)
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, response_start, responses, fractions=(None, None))
 
     _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
@@ -2096,8 +2129,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
             t0 = t0_vals[sidx] if (t0_vals is not None) else 0.0
             t_assoc_rel = t_assoc - t_assoc[0]
 
-            if i == fit_initial_state_at:
-                occupied1, occupied2 = args[-2:]
+            if i in state_layout:
+                occupied1, occupied2 = args[state_layout[i]]
                 s1_0 = occupied1 * Rmax * fraction_site1
                 s2_0 = occupied2 * Rmax * (1 - fraction_site1)
             elif chained[i]:
@@ -2247,7 +2280,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     signal_ratio_value : float, optional
         Signal of AL relative to ALint used if fit_signal_ratio is False,
         default is 1 (both complexes produce the same signal).
-    fit_initial_state_at : int, optional
+    fit_initial_state_at : int or sequence of int, optional
         Association index at which to fit a new starting state. Appends the
         fraction of bound ligand and the fraction of that ligand in the induced state.
     
@@ -2287,15 +2320,12 @@ def fit_induced_fit_sites_assoc_and_disso(
     n_unq_smax = len(np.unique(smax_idx))
     n_t0s = n_unq_smax * (not fixed_t0)
 
-    if fit_initial_state_at is not None:
-        trace = fit_initial_state_at
-        group = smax_idx[trace] if shared_smax else trace
-        smax = initial_parameters[start + n_t0s + group]
-        ratio = initial_parameters[start - 1] if fit_signal_ratio else signal_ratio_value
-        occupied = _initial_occupancy_guess(
-            assoc_signal_lst, assoc_mask_lst, trace, smax * (1 + ratio) / 2)
-        initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
-            initial_parameters, low_bounds, high_bounds, occupied, 0.5)
+    responses = smax_idx if shared_smax else range(len(time_lst_assoc))
+    fit_initial_state_at = _trace_indices(fit_initial_state_at)
+    ratio = initial_parameters[start - 1] if fit_signal_ratio and fit_initial_state_at else signal_ratio_value
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, start + n_t0s, responses, signal_scale=(1 + ratio) / 2)
 
     # Pre-compute slice boundaries for output array
     _n_traces  = len(time_lst_assoc)
@@ -2340,8 +2370,8 @@ def fit_induced_fit_sites_assoc_and_disso(
             smax = args[start + smax_idx[i] + n_t0s] if shared_smax else args[start + i + n_t0s]
 
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
-            if i == fit_initial_state_at:
-                occupied, induced_fraction = args[-2:]
+            if i in state_layout:
+                occupied, induced_fraction = args[state_layout[i]]
                 sP1L = smax * occupied * (1 - induced_fraction)
                 sP2l = smax * occupied * induced_fraction
             elif chained[i]:
@@ -2450,7 +2480,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         evaluated once at each; a second fit starts from the one with the
         lowest sum of squared residuals, and the better of the two fits is
         returned, default is None.
-    fit_initial_state_at : int, optional
+    fit_initial_state_at : int or sequence of int, optional
         Association index at which to fit a new starting state. Appends the
         initial fraction of bound ligand.
 
@@ -2501,15 +2531,13 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     ktr_start = start + n_t0s
     smax_start = ktr_start + n_groups - (fixed_ktr_group is not None)
 
-    if fit_initial_state_at is not None:
-        trace = fit_initial_state_at
-        group = smax_idx[trace] if shared_smax else trace
-        smax = initial_parameters[smax_start + group]
-        occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, smax)
-        initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
-            initial_parameters, low_bounds, high_bounds, occupied)
-        if start_candidates:
-            start_candidates = [[*candidate, occupied] for candidate in start_candidates]
+    responses = smax_idx if shared_smax else range(len(time_lst_assoc))
+    base_count = len(initial_parameters)
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, smax_start, responses, fractions=(None,))
+    if start_candidates and base_count < len(initial_parameters):
+        start_candidates = [[*candidate, *initial_parameters[base_count:]] for candidate in start_candidates]
 
     # Pre-compute slice boundaries
     _n_traces  = len(time_lst_assoc)
@@ -2553,8 +2581,9 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             s_max = args[smax_start + (group if shared_smax else i)]
 
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
-            if i == fit_initial_state_at:
-                s0 = s_max * args[-1]
+            if i in state_layout:
+                occupied, = args[state_layout[i]]
+                s0 = s_max * occupied
             elif chained[i]:
                 s0 = prev_disso_end
             else:
@@ -2984,7 +3013,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
 
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                      params, low_bounds, high_bounds, *, reference_start=None):
+                      params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf):
     """Profile the derived second-arm Kd2 while respecting both rate bounds."""
     ratio_params, ratio_lower, ratio_upper = (
         np.array(values, dtype=float, copy=True) for values in (params, low_bounds, high_bounds)
@@ -3026,7 +3055,7 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     return _kinetic_ci95(
         fit_model, signal_groups, fitted_groups, mask_groups,
         ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
-        reference_start=reference_start, adapt_model=adapt_ratio_model,
+        reference_start=reference_start, high_limits=high_limits, adapt_model=adapt_ratio_model,
     )['Kd2']
 
 
@@ -3352,7 +3381,7 @@ def fit_bivalent_analyte_assoc_and_disso(
         finite-difference step, so a looser rtol does not make the Jacobian noisy.
         Used by the grid search, where the fit only ranks starting points.
         Default is False.
-    fit_initial_state_at : int, optional
+    fit_initial_state_at : int or sequence of int, optional
         Index of an association trace whose starting state should be fitted
         from the data, for example after an omitted single-cycle injection.
         Initial guesses and bounds for the two additional fractions are
@@ -3391,15 +3420,10 @@ def fit_bivalent_analyte_assoc_and_disso(
     n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
     rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
 
-    if fit_initial_state_at is not None:
-        if not 0 <= fit_initial_state_at < n_traces:
-            raise ValueError("fit_initial_state_at must index an association trace.")
-        trace = fit_initial_state_at
-        rmax = initial_parameters[rmax_indices[trace]]
-        # With half of the occupied ligand in AL2, the signal is 3/4 of the occupancy.
-        occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, 0.75 * rmax)
-        initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
-            initial_parameters, low_bounds, high_bounds, occupied, 0.5)
+    responses = smax_idx if shared_smax else range(n_traces)
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, n_kinetic + n_t0s, responses, signal_scale=0.75)
 
     _a_offsets = np.concatenate([[0], np.cumsum([len(t) for t in time_lst_assoc])]).astype(int)
     _d_offsets = (_a_offsets[-1] + np.concatenate([[0], np.cumsum([len(t) for t in time_lst_disso])])).astype(int)
@@ -3426,8 +3450,8 @@ def fit_bivalent_analyte_assoc_and_disso(
             t0 = 0.0 if fixed_t0 else args[n_kinetic + group]
             Rmax = args[rmax_indices[i]]
 
-            if i == fit_initial_state_at:
-                occupied_fraction, double_fraction = args[-2:]
+            if i in state_layout:
+                occupied_fraction, double_fraction = args[state_layout[i]]
                 occupied = Rmax * occupied_fraction
                 x1_0 = occupied * (1 - double_fraction)
                 x2_0 = occupied * double_fraction / 2

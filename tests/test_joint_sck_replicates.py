@@ -334,3 +334,129 @@ def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch
     ci = fitter.fit_params_kinetics_ci95
     assert np.all(ci["95% CI lower"] < [fitter.Kd, fitter.k_off])
     assert np.all(ci["95% CI upper"] > [fitter.Kd, fitter.k_off])
+
+
+def _exclude_leading_injections(data, counts):
+    concentration = next(name for name in data if "[Analyte]" in name)
+    for sensor, count in zip(SENSORS, counts, strict=True):
+        sensor_rows = data["Sensor"] == sensor
+        doses = data.loc[sensor_rows, concentration].sort_values().unique()
+        data.loc[sensor_rows & data[concentration].isin(doses[:count]), "Select"] = False
+    return data
+
+
+@pytest.mark.parametrize(("selection", "shared_smax"), [
+    ("inferred", True),
+    ("explicit", True),
+    ("prefiltered", True),
+    ("inferred", False),
+])
+def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selection, shared_smax):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (3, 2, 0))
+    if selection == "explicit":
+        data["Cycle_ID"] = data["Sensor"]
+    elif selection == "prefiltered":
+        data = data[data["Select"]]
+    analyzer.generate_fittings(data)
+    fitter = analyzer.fittings["sample"]
+
+    assert fitter.initial_state_traces == (0, 2)
+    assert fitter.lig_conc_lst == CONCS[3:] + CONCS[2:] + CONCS
+    fitter.fit_one_site_assoc_and_disso(shared_smax=shared_smax)
+
+    np.testing.assert_allclose([fitter.Kd, fitter.k_off], [KD, KOFF], rtol=0.01)
+    for trace in fitter.initial_state_traces:
+        assert fitter.assoc_lst[trace][0] > 0.08
+        assert fitter.signal_assoc_fit[trace][0] == pytest.approx(fitter.assoc_lst[trace][0], abs=0.003)
+    assert fitter.signal_assoc_fit[5][0] == 0.0
+
+    if selection == "inferred" and shared_smax:
+        _, _, refitted, _ = surface.fit_one_site_assoc_and_disso(
+            fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst, fitter.params, fitter.low_bounds, fitter.high_bounds,
+            smax_idx=fitter.smax_id, shared_smax=shared_smax, cycle_id=fitter.cycle_id,
+            guess_s0_at=fitter.initial_state_traces,
+            s0_guesses=[None] * len(fitter.assoc_lst),
+        )
+        np.testing.assert_allclose(refitted, fitter.signal_assoc_fit, atol=1e-8)
+        fitter.calculate_ci95()
+        ci = fitter.fit_params_kinetics_ci95
+        assert np.all(ci["95% CI lower"] < [fitter.Kd, fitter.k_off])
+        assert np.all(ci["95% CI upper"] > [fitter.Kd, fitter.k_off])
+        fitter.calc_leave_one_out_errors()
+        assert len(fitter.Kd_loo) == len(fitter.lig_conc_lst)
+        np.testing.assert_allclose(fitter.Kd_loo, KD, rtol=0.03)
+        fitter.initial_state_traces = ()
+        with pytest.raises(ValueError, match="Fitting data have changed"):
+            fitter.validate_fit_result()
+
+
+@pytest.mark.parametrize(("case", "state_width"), [
+    ("association", 0),
+    ("one_to_one_mtl", 1),
+    ("two_to_one_cooperative", 2),
+    ("heterogeneous_ligand", 2),
+    ("one_to_one_if", 2),
+    ("bivalent_analyte", 2),
+])
+def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_path, case, state_width):
+    analyzer = _experiment(tmp_path, "one_to_one" if case == "association" else case)
+    data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (2, 1, 0))
+    analyzer.generate_fittings(data, trim_time=4)
+    fitter = analyzer.fittings["sample"]
+    assert fitter.initial_state_traces == (0, 3)
+
+    if case == "bivalent_analyte":
+        fitter.fit_bivalent_analyte_assoc_and_disso(
+            ka2_rmax_values=[0.01, 0.1, 1.0], kd2_factors=[1.0], koff1_factors=[1.0, 10.0],
+        )
+        truth = [BIVALENT_TRUTH[key] for key in ("Kd1", "koff1", "ka2", "kd2")]
+        np.testing.assert_allclose(fitter.params[:4], truth, rtol=0.05)
+    else:
+        options = {"fitting_region": "association"} if case == "association" else CASES[case]["fit"]
+        fitted, failed = analyzer.submit_kinetics_fitting(
+            shared_smax=True, compute_k_obs=False, force=True, **options,
+        )
+        assert fitted == [fitter] and not failed
+        expected = {"Kd [µM]": KD, "k_off [1/s]": KOFF} if case == "association" else CASES[case]["expected"]
+        for name, value in expected.items():
+            actual = fitter.fit_params_kinetics[name].to_numpy()
+            if name == "Ktr":
+                np.testing.assert_allclose(sorted(actual), sorted(value * np.asarray(SCALES)), rtol=0.05)
+            else:
+                np.testing.assert_allclose(actual, value, rtol=0.05)
+
+    for trace in fitter.initial_state_traces:
+        tolerance = 0.03 if case == "bivalent_analyte" else 0.003
+        assert fitter.signal_assoc_fit[trace][0] == pytest.approx(fitter.assoc_lst[trace][0], abs=tolerance)
+    assert fitter.signal_assoc_fit[7][0] == 0.0
+
+    fitter.create_fitting_bounds_table()
+    states = fitter.fit_params_kinetics_bounds[
+        fitter.fit_params_kinetics_bounds["Parameter"].str.startswith("Initial state")
+    ]
+    assert len(states) == 2 * state_width
+    assert (states["Lower bound"] == 0.0).all()
+    assert (states["Upper bound"] == 1.0).all()
+    assert len(fitter.Smax) == 3 * (2 if case == "two_to_one_cooperative" else 1)
+    assert len(fitter.params) == len(fitter.p0) == len(fitter.low_bounds) == len(fitter.high_bounds)
+
+    if case in ("one_to_one_mtl", "bivalent_analyte"):
+        fitter.calculate_ci95()
+        ci = fitter.fit_params_kinetics_ci95[["95% CI lower", "95% CI upper"]]
+        assert np.isfinite(ci.to_numpy()).all()
+    if case == "one_to_one_mtl":
+        fitter.calc_leave_one_out_errors()
+        assert len(fitter.Kd_loo) == len(fitter.lig_conc_lst)
+        np.testing.assert_allclose(fitter.Kd_loo, KD, rtol=0.03)
+
+
+def test_omitting_only_a_leading_blank_preserves_empty_sck_start(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (1, 0, 0))
+    concentration = next(name for name in data if "[Analyte]" in name)
+    data.loc[~data["Select"], concentration] = 0.0
+    analyzer.generate_fittings(data)
+
+    assert analyzer.fittings["sample"].initial_state_traces == ()

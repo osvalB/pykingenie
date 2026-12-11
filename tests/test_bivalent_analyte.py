@@ -193,16 +193,21 @@ def test_fit_function_default_smax_index():
     np.testing.assert_allclose(fit_assoc[-1], assoc_lst[-1], atol=1e-4)
 
 
-def test_fit_initial_state_index_must_be_a_trace():
+@pytest.mark.parametrize(("traces", "state_values", "error"), [
+    (len(CONCS), [], "fit_initial_state_at"),
+    ((0, 0), [], "distinct association traces"),
+    ((0, 1), [0.3, 0.5], "complete initial-state block"),
+])
+def test_fit_rejects_invalid_initial_state_setup(traces, state_values, error):
     from pykingenie.utils.fitting_surface import fit_bivalent_analyte_assoc_and_disso
 
     t_assoc_lst, assoc_lst, t_disso_lst, disso_lst = _simulate()
-    p0 = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2'], TRUTH['Rmax']]
-    with pytest.raises(ValueError, match="fit_initial_state_at"):
+    p0 = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2'], TRUTH['Rmax'], *state_values]
+    with pytest.raises(ValueError, match=error):
         fit_bivalent_analyte_assoc_and_disso(
             assoc_lst, t_assoc_lst, CONCS, disso_lst, t_disso_lst,
             p0, [x / 10 for x in p0], [x * 10 for x in p0],
-            smax_idx=[0] * len(CONCS), fit_initial_state_at=len(CONCS))
+            smax_idx=[0] * len(CONCS), fit_initial_state_at=traces)
 
 
 def test_initial_occupancy_guess():
