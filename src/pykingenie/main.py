@@ -1,5 +1,7 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
+from dataclasses import replace
+from typing import Literal
 import warnings
 
 import pandas as pd
@@ -7,6 +9,7 @@ import numpy as np
 
 from .fitter_surface  import KineticsFitter
 from .fitter_solution import KineticsFitterSolution
+from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC
 
 from .utils.processing import get_plotting_df
 from .utils.quality_checks import (
@@ -19,21 +22,59 @@ from .solution_exp import SolutionBasedExp
 
 
 # Added with AI assistance.
-_PREFIT_MIN_SIGNAL_TO_NOISE = 30
-_PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE = 25
+def _updated_qc_config(current, config, default, changes):
+    """Resolve a QC configuration and apply field overrides.
+
+    Parameters
+    ----------
+    current : PreFitQCConfig, PostFitQCConfig, or False
+        Active configuration or the disabled flag.
+    config : PreFitQCConfig, PostFitQCConfig, bool, or None
+        Replacement configuration, True for defaults, False to disable QC, or
+        None to retain the active configuration.
+    default : PreFitQCConfig or PostFitQCConfig
+        Default settings and expected configuration type.
+    changes : dict
+        Configuration field names and replacement values.
+
+    Returns
+    -------
+    PreFitQCConfig, PostFitQCConfig, or False
+        Resolved configuration with the overrides applied, or False if disabled.
+    """
+    if config is False and changes:
+        raise ValueError("Pass False alone to disable QC")
+    if config is None:
+        config = default if current is False and changes else current
+    if config is False:
+        return False
+    if config is True:
+        config = default
+    if not isinstance(config, type(default)):
+        raise TypeError(f"config must be a {type(default).__name__} or a boolean")
+    return replace(config, **changes) if changes else config
 
 
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
-    def __init__(self):
-        """
-        Initialize the KineticsAnalyzer instance.
-        
+    # Class defaults also cover analyzers saved before QC settings were introduced.
+    _prefit_qc = _DEFAULT_PREFIT_QC
+    _postfit_qc = _DEFAULT_POSTFIT_QC
+
+    def __init__(self, *, prefit_qc: PreFitQCConfig | bool | None = True,
+                 postfit_qc: PostFitQCConfig | bool | None = True):
+        """Initialize the KineticsAnalyzer instance.
+
         Parameters
         ----------
-        None
-        
+        prefit_qc : PreFitQCConfig, bool, or None, optional
+            Surface pre-fit settings. Omit or pass True or None to use the default
+            settings. Pass False to disable pre-fit QC.
+        postfit_qc : PostFitQCConfig, bool, or None, optional
+            Surface post-fit settings. Omit or pass True or None to run post-fit QC
+            with the default settings. Pass False to disable post-fit QC.
+
         Attributes
         ----------
         experiments : dict
@@ -44,11 +85,106 @@ class KineticsAnalyzer:
             Dictionary of fitting objects with fitting names as keys.
         fittings_names : list
             List of fitting names.
+
+        Returns
+        -------
+        None
         """
         self.experiments      = {}
         self.experiment_names = []
         self.fittings         = {}
         self.fittings_names   = []
+        self._postfit_qc_results = {}
+        self.set_prefit_qc(prefit_qc)
+        self.set_postfit_qc(postfit_qc)
+
+    @property
+    def prefit_qc(self) -> PreFitQCConfig | Literal[False]:
+        """Get the current surface pre-fit QC settings.
+
+        Returns
+        -------
+        PreFitQCConfig or False
+            The active settings, or False when pre-fit QC is disabled.
+        """
+        return self._prefit_qc
+
+    @property
+    def postfit_qc(self) -> PostFitQCConfig | Literal[False]:
+        """Get the current surface post-fit QC settings.
+
+        Returns
+        -------
+        PostFitQCConfig or False
+            The active settings, or False when post-fit QC is disabled.
+        """
+        return self._postfit_qc
+
+    @property
+    def postfit_qc_results(self) -> dict:
+        """Post-fit QC verdicts by fitting name from the latest kinetic submission.
+
+        The dictionary is empty until a submission runs post-fit QC. Changing
+        the post-fit settings clears previous verdicts. Use
+        ``classify_kinetics_fits()`` to evaluate existing active fits.
+
+        Returns
+        -------
+        dict of str to dict
+            Verdicts by fitting name. Each verdict contains a flag and its reasons.
+        """
+        return getattr(self, '_postfit_qc_results', {})
+
+    # Added with AI assistance.
+    def set_prefit_qc(self, config: PreFitQCConfig | bool | None = None,
+                      **changes) -> PreFitQCConfig | Literal[False]:
+        """Set the surface pre-fit QC configuration.
+
+        Parameters
+        ----------
+        config : PreFitQCConfig, bool, or None, optional
+            Replacement settings. True selects the defaults. False disables the
+            check. None uses the current settings as the starting point.
+        **changes : dict
+            Pre-fit configuration fields and replacement values. Overrides apply
+            to the supplied or current settings. When QC is disabled, overrides
+            start from the defaults. Pass False by itself to disable QC.
+
+        Returns
+        -------
+        PreFitQCConfig or False
+            The settings installed on the analyzer, or False if disabled.
+        """
+        self._prefit_qc = _updated_qc_config(self.prefit_qc, config, _DEFAULT_PREFIT_QC, changes)
+        return self._prefit_qc
+
+    # Added with AI assistance.
+    def set_postfit_qc(self, config: PostFitQCConfig | bool | None = None,
+                       **changes) -> PostFitQCConfig | Literal[False]:
+        """Set the surface post-fit QC configuration.
+
+        Changing the settings clears the stored verdicts.
+
+        Parameters
+        ----------
+        config : PostFitQCConfig, bool, or None, optional
+            Replacement settings. True selects the defaults. False disables the
+            check. None uses the current settings as the starting point.
+        **changes : dict
+            Post-fit configuration fields and replacement values. Overrides apply
+            to the supplied or current settings. When QC is disabled, overrides
+            start from the defaults. Pass False by itself to disable QC.
+
+        Returns
+        -------
+        PostFitQCConfig or False
+            The settings installed on the analyzer, or False if disabled.
+        """
+        updated = _updated_qc_config(self.postfit_qc, config, _DEFAULT_POSTFIT_QC, changes)
+        if updated != self.postfit_qc:
+            self._postfit_qc_results = {}
+        self._postfit_qc = updated
+        return self._postfit_qc
 
     def delete_experiment(self, experiment_names):
         """
@@ -177,21 +313,20 @@ class KineticsAnalyzer:
         return None
 
     def init_fittings(self):
-        """
-        Initialize (reset) the fittings dictionary and names list.
+        """Reset the stored fittings, their names, and the post-fit QC verdicts.
 
-        Parameters
-        ----------
+        Returns
+        -------
         None
         """
         self.fittings       = {}
         self.fittings_names = []
+        self._postfit_qc_results = {}
 
         return None
 
     def add_fitting(self, fitting, fitting_name):
-        """
-        Add a fitting object to the analyzer.
+        """Add a fitting object to the analyzer.
 
         Parameters
         ----------
@@ -199,10 +334,17 @@ class KineticsAnalyzer:
             Fitting object to add.
         fitting_name : str
             Name of the fitting.
+
+        Returns
+        -------
+        None
+            Stores the fitting under the supplied name and clears any verdict for
+            a fitting replaced under that name.
         """
         if fitting_name in self.fittings_names:
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
+            self.postfit_qc_results.pop(fitting_name, None)
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
         return None
@@ -250,11 +392,19 @@ class KineticsAnalyzer:
         columns_to_convert     = ["Analyte_location", "Loading_location", "Replicate"]
         df[columns_to_convert] = df[columns_to_convert].apply(lambda col: col.astype(int))
 
-        # For each combination of SampleID, Experiment, and Replicate, create a unique ID
-        df['Smax_ID'] = (df['SampleID'].astype(str) +
-                         df['Experiment'].astype(str) +
-                         df['Replicate'].astype(str))
-        df['Smax_ID'] = pd.factorize(df['Smax_ID'])[0].astype(int)
+        # Single-cycle sensors have distinct capacities even when they share a sample ID.
+        sck_sensor = pd.Series('', index=df.index)
+        for name, experiment in self.experiments.items():
+            steps = getattr(experiment, 'df_steps', None)
+            if steps is not None and 'Type' in steps:
+                types = steps['Type'].tolist()
+                if any(types[i:i + 4] == ['ASSOC', 'DISASSOC', 'ASSOC', 'DISASSOC']
+                       for i in range(len(types) - 3)):
+                    rows = df['Experiment'] == name
+                    sck_sensor.loc[rows] = df.loc[rows, 'Sensor']
+        groups = pd.MultiIndex.from_arrays(
+            [df['SampleID'], df['Experiment'], df['Replicate'], sck_sensor])
+        df['Smax_ID'] = groups.factorize()[0]
 
         # Move specified columns to the end
         columns_to_move = ['Analyte_location', 'Loading_location', 'Replicate', 'Experiment']
@@ -322,7 +472,12 @@ class KineticsAnalyzer:
         Parameters
         ----------
         df : pandas.DataFrame
-            DataFrame containing experiment data.
+            Experiment data with one row per injection. An optional
+            ``Cycle_ID`` groups injections within an experiment independently
+            of ``Smax_ID``. When omitted, known single-cycle sequences are
+            identified from the sensor and acquisition steps. If you provide
+            cycle IDs, keep excluded rows with ``Select=False`` so the fitter
+            can identify leading injections omitted from each cycle.
         trim_time : float, optional
             Seconds, from the start of each association and each dissociation,
             left out of the kinetic fits. For example, 1 leaves out the first
@@ -348,6 +503,8 @@ class KineticsAnalyzer:
         time_assoc_all =  []
         assoc_all      =  []
         baseline_all   =  []
+        cycles_all     =  []
+        at_acquisition_start = []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -396,6 +553,21 @@ class KineticsAnalyzer:
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
 
+            cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
+            cycle_start = getattr(experiment, '_association_cycle_start', None)
+            first_step = None
+            if pd.notna(cycle):
+                cycles_all.append((exp, cycle))
+            elif cycle_start is not None:
+                start = cycle_start(loading_loc, analyte_loc, replicate)
+                cycles_all.append((exp, sensor, start) if start is not None else None)
+                if start is not None:
+                    step = experiment._association_step_index(loading_loc, analyte_loc, replicate)
+                    first_step = step == start
+            else:
+                cycles_all.append(None)
+            at_acquisition_start.append(first_step)
+
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
 
@@ -405,83 +577,67 @@ class KineticsAnalyzer:
         # Group by sample
         for unq in unique_sample:
 
-            assoc_lst = []
-            diss_lst  = []
-
-            time_assoc_lst = []
-            time_diss_lst  = []
-
-            lig_conc_vec = []
-            smax_id_vec  = []
-            baseline_lst = []
-
-            ids = df.index[(df['SampleID'] == unq) & (df['Select'])].tolist()
-            
-            # Iterate over the Smax IDs
-            unq_smax_id = df.loc[ids, 'Smax_ID'].unique()
-
-            message_for_sample = False
-
-            for smax_id in unq_smax_id:
-                ids = df.index[
-                    (df['SampleID'] == unq) &
-                    (df['Smax_ID'] == smax_id) &
-                    (df['Concentration_micromolar'] > 0) &
-                    (df['Select'])
-                ].tolist()
-
-                if len(ids) == 0:
-                    continue
-
-                if not message_for_sample:
-                    messages.append("Creating a new fitting object for sample: " + unq)
-                    message_for_sample = True
-
-                assoc_sel = [assoc_all[i] for i in ids]
-                diss_sel  = [diss_all[i]  for i in ids]
-
-                time_assoc_sel = [time_assoc_all[i] for i in ids]
-                time_diss_sel  = [time_diss_all[i]  for i in ids]
-                lig_conc       = df.loc[ids, 'Concentration_micromolar'].tolist()
-                smax_ids       = df.loc[ids, 'Smax_ID'].tolist()
-
-                # Append to the lists
-                assoc_lst.extend(assoc_sel)
-                diss_lst.extend(diss_sel)
-                time_assoc_lst.extend(time_assoc_sel)
-                time_diss_lst.extend(time_diss_sel)
-                lig_conc_vec.extend(lig_conc)
-                smax_id_vec.extend(smax_ids)
-                baseline_lst.extend(baseline_all[i] for i in ids)
-
-            if len(assoc_lst) == 0:
+            sample_rows = df[df['SampleID'] == unq]
+            sample = sample_rows[sample_rows['Select']]
+            unq_smax_id = sample['Smax_ID'].unique()
+            selected = sample[sample['Concentration_micromolar'] > 0]
+            if selected.empty:
                 continue
 
-            # Find initial times of the association signal
-            time_inits = [t[0] for t in time_assoc_lst]
+            messages.append("Creating a new fitting object for sample: " + unq)
+            ids = [row for smax in unq_smax_id
+                   for row in selected.index[selected['Smax_ID'] == smax]]
+            cycle_indices = {}
+            for row in ids:
+                cycle = cycles_all[row]
+                if cycle is not None:
+                    cycle_indices.setdefault(cycle, len(cycle_indices))
 
-            # Find the index that sorts them
-            sorted_indices = [index for index, _ in sorted(enumerate(time_inits), key=lambda x: x[1])]
+            def sort_key(row):
+                cycle = cycles_all[row]
+                return cycle_indices.get(cycle, len(cycle_indices)), time_assoc_all[row][0]
 
-            # Sort them
-            time_assoc_lst = [time_assoc_lst[i] for i in sorted_indices]
-            assoc_lst      = [assoc_lst[i]      for i in sorted_indices]
-            time_diss_lst  = [time_diss_lst[i]  for i in sorted_indices]
-            diss_lst       = [diss_lst[i]       for i in sorted_indices]
-            lig_conc_vec   = [lig_conc_vec[i]   for i in sorted_indices]
-            smax_id_vec    = [smax_id_vec[i]    for i in sorted_indices]
+            ids.sort(key=sort_key)
+            time_assoc_lst = [time_assoc_all[i] for i in ids]
+            cycle_id = [cycle_indices.get(cycles_all[i]) for i in ids] if cycle_indices else None
+
+            initial_state_traces = []
+            if cycle_indices:
+                first_positive_time = {}
+                complete_cycles = set()
+                for row, concentration in sample_rows['Concentration_micromolar'].items():
+                    cycle = cycles_all[row]
+                    if cycle not in cycle_indices:
+                        continue
+                    if at_acquisition_start[row]:
+                        complete_cycles.add(cycle)
+                    if concentration > 0:
+                        time = time_assoc_all[row][0]
+                        first_positive_time[cycle] = min(first_positive_time.get(cycle, np.inf), time)
+
+                for index, row in enumerate(ids):
+                    current = cycle_id[index]
+                    if current is None or (index and current == cycle_id[index - 1]):
+                        continue
+                    cycle = cycles_all[row]
+                    missing_prefix = at_acquisition_start[row] is False and cycle not in complete_cycles
+                    if missing_prefix or time_assoc_all[row][0] > first_positive_time[cycle]:
+                        initial_state_traces.append(index)
 
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
-                association_signal_lst=assoc_lst,
-                lig_conc_lst=lig_conc_vec,
-                time_diss_lst=time_diss_lst,
-                dissociation_signal_lst=diss_lst,
-                smax_id=smax_id_vec,
-                name_lst=[f"{unq}_id_{smax}" for smax in unq_smax_id],
-                is_single_cycle=any([t[0] > 1 for t in time_assoc_lst]) or len(time_assoc_lst) == 1,
+                association_signal_lst=[assoc_all[i] for i in ids],
+                lig_conc_lst=selected.loc[ids, 'Concentration_micromolar'].tolist(),
+                time_diss_lst=[time_diss_all[i] for i in ids],
+                dissociation_signal_lst=[diss_all[i] for i in ids],
+                smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
+                name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
+                is_single_cycle=(cycle_id is not None or any(t[0] > 1 for t in time_assoc_lst)
+                                 or len(time_assoc_lst) == 1),
                 trim_time=trim_time,
-                dissociation_baselines=[baseline_lst[i] for i in sorted_indices],
+                dissociation_baselines=[baseline_all[i] for i in ids],
+                cycle_id=cycle_id,
+                initial_state_traces=initial_state_traces,
             )
 
             fit.get_steady_state()
@@ -590,9 +746,8 @@ class KineticsAnalyzer:
 
         return messages
 
-    def check_dissociation_fraction(self, threshold=0.05):
-        """
-        Check that the highest concentration of each surface fitting dissociates measurably.
+    def check_dissociation_fraction(self, threshold=None, *, _fitting_names=None):
+        """Check that the highest concentration of each surface fitting dissociates measurably.
 
         If the signal barely decays during dissociation, k_off (and the Kd derived
         from it) is only an upper limit. Only the highest concentration sets the flag,
@@ -603,7 +758,11 @@ class KineticsAnalyzer:
         ----------
         threshold : float, optional
             Fraction of the start signal that the highest concentration must lose.
-            Default is 0.05 (5%).
+            Omit to use ``postfit_qc.dissociation_fraction_threshold`` (0.05
+            by default).
+        _fitting_names : iterable of str, optional
+            Limit the check to these fitting names. When omitted, check all
+            fittings that provide the required data.
 
         Returns
         -------
@@ -617,19 +776,24 @@ class KineticsAnalyzer:
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
               the step is too short or its start signal is not positive) and Above
-              threshold (bool). The start and end signals are the medians of the first
-              and last 5 fitted points of the dissociation.
+              threshold (bool). The start and end signals are the medians of up to
+              5 measured points at each end, after trim_time and removal of
+              nonfinite responses.
 
         Raises
         ------
         ValueError
             If threshold is not between 0 and 1.
         """
+        if threshold is None:
+            config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+            threshold = config.dissociation_fraction_threshold
         if not 0 < threshold < 1:
             raise ValueError("threshold must be a fraction between 0 and 1, got " + repr(threshold))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             df = self.fittings[name].get_dissociated_fractions()
@@ -643,7 +807,7 @@ class KineticsAnalyzer:
 
         return results
 
-    def check_fast_decay(self, min_points=5, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE):
+    def check_fast_decay(self, min_points=None, min_signal_to_noise=None):
         """
         Check that the highest concentration of each surface fitting does not decay too fast.
 
@@ -655,20 +819,21 @@ class KineticsAnalyzer:
 
         Use aligned and reference-subtracted data. Correcting the jump between association
         and dissociation hides a very fast decay, because the decay itself is removed as if
-        it were a jump. An uncorrected jump only looks like a fast decay if the curve loses
-        at least half of its signal.
-
-        A curve with a fast and a slow phase passes if the slow one can still be fitted: after
-        4 * min_points dissociation points, it must lose at least 10% of the association end.
+        it were a jump. With the default pre-fit QC settings, an uncorrected jump can
+        warn if the trace loses at least half its association end. A remaining slow
+        phase clears the check when the trace still loses at least 10% of its
+        association end after 4 * min_points dissociation points.
 
         Parameters
         ----------
         min_points : int, optional
             Dissociation points the highest concentration must keep before losing half of
-            the signal. Default is 5.
+            the signal. Omit to use ``prefit_qc.fast_dissociation_min_points``
+            (5 by default).
         min_signal_to_noise : float, optional
             Curves that lose less than this multiple of the noise are not evaluated.
-            Default is 30.
+            Omit to use ``prefit_qc.fast_dissociation_min_signal_to_noise``
+            (30 by default).
 
         Returns
         -------
@@ -690,6 +855,11 @@ class KineticsAnalyzer:
         ValueError
             If min_points is less than 1 or min_signal_to_noise is not positive.
         """
+        config = self.prefit_qc or _DEFAULT_PREFIT_QC
+        if min_points is None:
+            min_points = config.fast_dissociation_min_points
+        if min_signal_to_noise is None:
+            min_signal_to_noise = config.fast_dissociation_min_signal_to_noise
         if not min_points >= 1:
             raise ValueError("min_points must be at least 1, got " + repr(min_points))
         if not min_signal_to_noise > 0:
@@ -699,7 +869,7 @@ class KineticsAnalyzer:
         for name in self.fittings_names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
-            df = dissociation_decays(self.fittings[name], min_points, min_signal_to_noise)
+            df = dissociation_decays(self.fittings[name], min_points, min_signal_to_noise, config)
             top = set(df.loc[df['Concentration [µM]'] == df['Concentration [µM]'].max(), 'Flag'])
             flag = next((f for f in ('warn', 'pass') if f in top), 'not_evaluated')
             results[name] = {'flag': flag, 'curves': df}
@@ -715,144 +885,83 @@ class KineticsAnalyzer:
         least the signal of a lower one. A lower signal usually points to a problem in the
         data. No fit is needed, only generate_fittings.
 
-        It is compared with the highest concentration that is at most half of it, over the
-        first half of the dissociation time they share. The signal of the highest one may be up
-        to 12% lower, so that a sensor with up to 12% less Smax than the other one does not
-        warn, even near saturation, where both signals are almost the same.
+        The concentration ratio, duration fraction and response tolerance come
+        from ``prefit_qc``. By default, the comparison concentration is at most
+        half the highest concentration. The check compares the first half of
+        the shared dissociation time and tolerates a 12% lower response at the
+        highest dose.
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flag': 'warn' if the signal of the highest concentration is lower by more than
-              that 12%, 'pass' if it is not, or 'not_evaluated' if the data are single-cycle, if
-              no positive concentration is at most half of the highest one, or if one of the two
-              has no usable dissociation.
+            - 'flag': 'warn' if the median difference exceeds the allowed deficit,
+              'pass' otherwise, or 'not_evaluated' for single-cycle data, no
+              qualifying lower concentration, or unusable dissociation data.
             - 'highest_concentration_micromolar': highest analyte concentration, in µM.
             - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
             - 'window_end_seconds': end of the compared time, in seconds from the first
               dissociation point.
             - 'median_response_difference': median over that time of the signal of the highest
-              concentration minus the signal of the other one, without the 12% margin.
+              concentration minus the signal of the other one, before applying the tolerance.
 
             Values that were not calculated are None.
         """
-        return {name: dissociation_dose_order(fit) for name, fit in self.fittings.items()
-                if isinstance(fit, KineticsFitter)}
+        config = self.prefit_qc or _DEFAULT_PREFIT_QC
+        return {name: dissociation_dose_order(fit, config)
+                for name, fit in self.fittings.items() if isinstance(fit, KineticsFitter)}
 
     def classify_fittings(self):
         """
         Classify each surface fitting by the fits that its data allow.
 
-        The classification is done before fitting and needs only generate_fittings.
-        submit_steady_state_fitting and submit_kinetics_fitting use it to skip the
-        fittings that do not allow the requested fit.
-
-        The fast-association exception requires a highest-dose trace that both
-        loses at least half of its signal and passes the fast-dissociation check.
-
-        Use aligned and reference-subtracted data. Correcting the jump between association
-        and dissociation hides a very fast decay: such data may be blocked after correcting
-        the association, or sometimes allow kinetics after aligning the dissociation.
-
-        A sustained rise in the highest-dose dissociation (multi-cycle) or final-injection
-        dissociation (single-cycle) also blocks kinetics. The median response over 75–95%
-        of the dissociation must exceed the median over 5–20% by at least five times the
-        dissociation noise and 10% of the association end response.
-
-        Kinetics is blocked if the median response over 75–95% of dissociation
-        falls at least ten times the dissociation noise below the recorded
-        baseline. Compare the highest dose in multi-cycle data or the final
-        dissociation with the pre-first-injection baseline in single-cycle data.
-        With a provisional first-sample reference, a below-baseline result warns.
-
-        Kinetics is also blocked when every association at the highest positive dose
-        rises by less than 25 times its noise. Rise is relative to the first five samples
-        of the injection.
-        The noise estimate includes differences over one second to capture fluctuations
-        that successive points can miss.
+        Run after generate_fittings or after adding surface fitters directly.
+        Standard fitting submissions use this classification to decide which
+        datasets they can fit. Use set_prefit_qc to change the thresholds.
+        See :ref:`surface-prefit-qc` for the default MCK and SCK rules,
+        their precedence, and single-curve cases. Returns an empty dictionary
+        when pre-fit QC is disabled.
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flags': list with one steady-state flag and one kinetics flag.
-
-              - 'steady_state_possible': the data were not measured in a single cycle, and
-                all the curves with enough signal level off by the end of the association.
-                If some do not, at least 3 concentrations must, and one curve of each Smax
-                group. The limit is permissive, to keep the data that can be fitted: for 1:1
-                binding, it is about 80% of the equilibrium signal. A slow phase after a fast
-                one can be missed.
-              - 'steady_state_blocked': the data do not allow a steady-state fit. This is also
-                the case if all the curves are close to saturation, because the Kd can then only
-                be an upper limit. That is when the plateau of the lowest concentration is at
-                least 95% of the plateau of the highest one, among the curves of the
-                steady-state fit, in every Smax group that can be evaluated (see the
-                'saturation' entry). The Kd is not estimated. Data with two binding sites pass
-                if one of the sites saturates within the concentrations.
-              - 'kinetics_possible': the data allow a kinetic fit.
-              - 'kinetics_blocked': the data do not allow a kinetic fit. The
-                highest concentration may decay too fast to determine k_off (see the 'Decay
-                flag' column), or all the curves with enough signal reach half of their
-                association end (half of their rise in single-cycle data) in fewer than 5
-                points (see the 'Points to half' column; curves where it is NaN are left
-                out, and if all of them are, this does not block) and
-                the highest concentration does not lose half of its signal during the
-                dissociation. Multi-cycle data are also blocked if the highest concentration has
-                a lower signal early in the dissociation than one at least twofold lower.
-
-              Both fits are blocked if the highest concentration ends the association with
-              less than 30 times the noise.
-
-            - 'excluded_curves': numbers (from 1) of the curves that did not reach
-              equilibrium, which are left out of the steady-state fit.
-            - 'reasons': dict with the reason why each fit is not allowed, keyed by
-              'steady_state' and 'kinetics'. Empty if both are allowed.
-            - 'saturation': DataFrame with one row per Smax group and the columns Smax group,
-              Lowest concentration [µM], Highest concentration [µM], Saturation ratio (plateau
-              of the lowest concentration divided by the plateau of the highest one) and Flag
-              ('saturated' if the ratio is at least 0.95, 'pass' if it is not, or 'not_evaluated'
-              if fewer than two concentrations can be compared).
-            - 'dose_order_inversion': result from check_dose_order_inversion for this fitting.
-            - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
-              Concentration [µM], Association end (median of the last 5 points),
-              Association noise, Normalised slope (slope of the last 20% of the association,
-              multiplied by its duration and divided by its end signal, NaN if not
-              evaluated), Slope error (caused by the noise), Points to half (association
-              points before the signal reaches half of its end; in single-cycle data, half
-              of its rise from the first association point, because each injection starts
-              on the signal left by the earlier ones. NaN if not evaluated, or in
-              single-cycle data if that rise is below the multiple of the noise that the
-              association end of the highest concentration needs),
-              Equilibrium flag ('warn' if the normalised slope is above 0.5 by more than its
-              error, 'pass' if it is not, or 'not_evaluated' if the signal is too low or
-              there are too few points) and Decay flag ('warn' if the curve loses at least
-              half of its signal, fewer than 5 dissociation points pass before half of the
-              loss, and no slow phase is left, 'pass' if not, or
-              'not_evaluated' if too little signal is lost or there are too few points).
-              Below-baseline flag ('fail' if the late dissociation of the highest
-              concentration, or of the final injection in single-cycle data, is below a
-              recorded baseline by at least 10 times the noise and 10% of its association
-              end, 'warn' for such a drop below a provisional reference, 'pass' within
-              tolerance, or 'not_evaluated').
+            - 'flags': one steady-state flag ('steady_state_possible' or
+              'steady_state_blocked') followed by one kinetic flag
+              ('kinetics_possible' or 'kinetics_blocked').
+            - 'excluded_curves': one-based curve numbers flagged 'warn' by
+              the equilibrium check. The steady-state submission leaves
+              these out of an allowed fit.
+            - 'reasons': the first reason for each blocked fit type, keyed by
+              'steady_state' or 'kinetics'.
+            - 'saturation': the low-to-high association-end ratio and flag
+              for each Smax group.
+            - 'dose_order_inversion': the result of check_dose_order_inversion
+              for this fitting.
+            - 'curves': one row per curve, with the one-based curve number,
+              concentration, association end and noise, normalised slope
+              and slope error, points to half, and the equilibrium, decay,
+              and below-baseline flags.
         """
+        config = self.prefit_qc
+        if config is False:
+            return {}
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()
 
         results = {}
         for name, decay in decays.items():
             fit = self.fittings[name]
-            df = association_equilibria(fit, min_signal_to_noise=_PREFIT_MIN_SIGNAL_TO_NOISE, max_slope=0.5)
+            df = association_equilibria(fit, config.association_min_signal_to_noise, config.equilibrium_max_slope)
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
-            df['Below-baseline flag'] = dissociation_baseline_flags(fit)
+            df['Below-baseline flag'] = dissociation_baseline_flags(fit, config)
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
             excluded = df['Equilibrium flag'] == 'warn'
             levelled = df.loc[df['Equilibrium flag'] == 'pass', 'Concentration [µM]'].nunique()
             smax_id = np.asarray(fit.smax_id)
-            saturation = plateau_saturation(df, smax_id, limit=0.95)
+            saturation = plateau_saturation(df, smax_id, limit=config.steady_state_saturation_ratio)
 
             reasons = {}
             if (top['Equilibrium flag'] == 'not_evaluated').all():
@@ -861,7 +970,8 @@ class KineticsAnalyzer:
             else:
                 if fit.is_single_cycle:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
-                elif excluded.any() and (levelled < 3 or set(smax_id) != set(smax_id[~excluded])):
+                elif excluded.any() and (levelled < config.steady_state_min_concentrations
+                                         or set(smax_id) != set(smax_id[~excluded])):
                     reasons['steady_state'] = 'too few curves level off in the association'
                 elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
                     reasons['steady_state'] = ('all the curves are close to saturation, '
@@ -869,24 +979,26 @@ class KineticsAnalyzer:
                 timed = df['Points to half'].dropna()
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
                 ends = ends.loc[ends['Flag'] == 'pass']
-                loses_half = (ends['Dissociation end'] <= ends['Association end'] / 2).any()
+                end_limit = ends['Association end'] * (1 - config.fast_association_exception_loss_fraction)
+                has_decay_exception = (ends['Dissociation end'] <= end_limit).any()
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
-                elif len(timed) and (timed < 5).all() and not loses_half:
+                elif len(timed) and (timed < config.fast_association_min_points).all() and not has_decay_exception:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
 
-            if 'kinetics' not in reasons and has_rising_dissociation(fit, df):
+            if 'kinetics' not in reasons and has_rising_dissociation(fit, df, config):
                 reasons['kinetics'] = 'the signal rises during dissociation'
 
             if (df['Below-baseline flag'] == 'fail').any():
                 reasons.setdefault('kinetics', 'the signal falls below the recorded baseline during dissociation')
 
-            if 'kinetics' not in reasons and has_weak_association(fit, _PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE):
+            rise_threshold = config.weak_association_min_signal_to_noise
+            if 'kinetics' not in reasons and has_weak_association(fit, config=config):
                 reasons['kinetics'] = (
                     f'the highest concentration has an association rise below '
-                    f'{_PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE} times the noise'
+                    f'{rise_threshold:g} times the noise'
                 )
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
@@ -943,7 +1055,8 @@ class KineticsAnalyzer:
             Only used when fitting_model='two_to_one'. If True, fit a shared
             cooperativity factor (sigma). Default is False.
         force : bool, optional
-            Fit all the fittings and curves, whatever their classification. Default is False.
+            Bypass pre-fit QC and curve exclusions for multi-cycle fittings.
+            Single-cycle fittings are always skipped. Default is False.
 
         Returns
         -------
@@ -956,7 +1069,7 @@ class KineticsAnalyzer:
         if fitting_model not in ['one_to_one', 'two_to_one'] + heterogeneous_ligand_models:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        classification = {} if force else self.classify_fittings()
+        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
@@ -1039,8 +1152,11 @@ class KineticsAnalyzer:
         """
         Fit models to surface-based kinetics data.
 
-        Fittings that classify_fittings flags as 'kinetics_blocked' are not fitted. They
-        are returned as failed, with a warning.
+        Fittings that pre-fit QC flags as 'kinetics_blocked' are skipped and
+        returned as failed, with a warning. After each successful surface fit,
+        post-fit QC records a verdict in ``postfit_qc_results``. The successful
+        and failed lists describe fitting outcomes regardless of post-fit verdicts.
+        Each QC stage can be disabled independently on the analyzer.
 
         Parameters
         ----------
@@ -1075,8 +1191,8 @@ class KineticsAnalyzer:
             still be computed later with ``fit_single_exponentials()``. Ignored by
             the other models. Default is True.
         force : bool, optional
-            Fit all the fittings, whatever their classification. Useful for data with a
-            fast and a slow dissociation, which can be flagged as too fast. Default is False.
+            Bypass pre-fit QC for this submission. Post-fit QC still runs when
+            enabled. Default is False.
 
         Returns
         -------
@@ -1093,8 +1209,10 @@ class KineticsAnalyzer:
 
         successful_fits = []
         failed_fits = []
+        self._postfit_qc_results = {}
 
-        not_allowed = set() if force else self._fittings_not_allowed(self.classify_fittings(), 'kinetics')
+        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
+        not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         for name, kf in self.fittings.items():
 
             if name in not_allowed:
@@ -1139,11 +1257,19 @@ class KineticsAnalyzer:
                     kf.fit_bivalent_analyte_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0)
 
                 kf.create_fitting_bounds_table()
-                successful_fits.append(kf)
-
-            except Exception as e:
-
+            except Exception:
                 failed_fits.append(kf)
+                continue
+
+            successful_fits.append(kf)
+            if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
+                try:
+                    verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
+                except Exception as error:
+                    verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+                if verdict is None:
+                    verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
+                self._postfit_qc_results[name] = verdict
 
         return successful_fits, failed_fits
 
@@ -1202,10 +1328,14 @@ class KineticsAnalyzer:
             
         Notes
         -----
-        This method calculates asymmetric confidence intervals for the kinetic 
-        parameters (kon, koff, Kd) for each fitting object. The confidence intervals
-        are stored in the fitting objects and can be accessed through the 
-        get_fitting_results method.
+        One-site association-only and joint association/dissociation fits report
+        Kd and k_off intervals. Dissociation-only fits report k_off. Joint
+        two-to-one fits also report sigma when cooperativity was fitted.
+        Heterogeneous-ligand fits report both Kd and k_off pairs and the site-1 fraction.
+        Mass-transport fits report one Ktr interval per Smax group. Induced
+        fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
+        Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
+        Read the results from each fitting object's fit_params_kinetics_ci95 table.
         """
         for kf in self.fittings.values():
 
@@ -1281,11 +1411,10 @@ class KineticsAnalyzer:
 
         return matrices
 
-    def check_parameter_bounds(self, kind='kinetics', threshold=0.01):
-        """
-        Flag surface fits whose parameters ended up at a fitting bound.
+    def check_parameter_bounds(self, kind='kinetics', threshold=None, *, _fitting_names=None):
+        """Flag surface fits whose parameters ended up at a fitting bound.
 
-        A parameter is near a bound when |value - bound| <= threshold * |bound|,
+        A parameter is near a bound when ``|value - bound| <= threshold * |bound|``,
         so a bound of 0 is only reached by a value of exactly 0.
 
         Parameters
@@ -1294,7 +1423,11 @@ class KineticsAnalyzer:
             'kinetics' (default) for the latest kinetics fit, or 'steady_state'
             for the latest steady-state fit.
         threshold : float, optional
-            Relative distance to a bound counted as near it. Default is 0.01 (1%).
+            Relative distance to a bound counted as near it. Omit to use
+            ``postfit_qc.bounds_relative_tolerance`` (0.01 by default).
+        _fitting_names : iterable of str, optional
+            Limit the check to these fitting names. When omitted, check all
+            fittings that provide the required data.
 
         Returns
         -------
@@ -1320,11 +1453,15 @@ class KineticsAnalyzer:
                       'steady_state': 'fit_params_ss_bounds'}
         if kind not in attributes:
             raise ValueError("kind must be 'kinetics' or 'steady_state', got " + repr(kind))
+        if threshold is None:
+            config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+            threshold = config.bounds_relative_tolerance
         if not 0 < threshold < np.inf:
             raise ValueError("threshold must be a positive number, got " + repr(threshold))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             bounds = getattr(self.fittings[name], attributes[kind], None)
             if bounds is None:
                 continue
@@ -1418,10 +1555,9 @@ class KineticsAnalyzer:
 
         return results
 
-    def check_kinetics_fit_rmse(self, threshold_percent=5.0, min_response=0.0,
-                                fail_threshold_percent=10.0, min_signal_to_noise=20.0):
-        """
-        Check the residual error of the active kinetics fit, per trace and fitted step.
+    def check_kinetics_fit_rmse(self, threshold_percent=None, min_response=None,
+                                fail_threshold_percent=..., min_signal_to_noise=None, *, _fitting_names=None):
+        """Check the residual error of the active kinetics fit, per trace and fitted step.
 
         The normalised RMSE is the RMSE of the fitted points, as a percentage of the
         association response span of the trace. The span is the 95th percentile of the
@@ -1434,15 +1570,22 @@ class KineticsAnalyzer:
         Parameters
         ----------
         threshold_percent : float, optional
-            Normalised RMSE from which a step warns. Default is 5.
+            Normalised RMSE from which a step warns. Omit to use
+            ``postfit_qc.rmse_warn_threshold_percent`` (5 by default).
         min_response : float, optional
             Steps whose response span is at or below this value, in signal units, are
-            not scored. Default is 0.
+            not scored. Omit to use ``postfit_qc.rmse_min_response`` (0 by default).
         fail_threshold_percent : float or None, optional
-            Normalised RMSE above which a step fails. Default is 10. None for warnings only.
+            Normalised RMSE above which a step fails. Omit to use
+            ``postfit_qc.rmse_fail_threshold_percent`` (10 by default). Pass
+            ``None`` to allow warnings only for this check.
         min_signal_to_noise : float, optional
             Steps whose response span divided by the noise is below this value are not
-            scored. Default is 20. Use 0 to disable it.
+            scored. Omit to use ``postfit_qc.rmse_min_signal_to_noise``
+            (20 by default). Use 0 to disable the noise cutoff.
+        _fitting_names : iterable of str, optional
+            Limit the check to these fitting names. When omitted, check all
+            fittings that provide the required data.
 
         Returns
         -------
@@ -1467,6 +1610,15 @@ class KineticsAnalyzer:
             negative, if fail_threshold_percent is below threshold_percent, or if any of
             them is not finite.
         """
+        config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+        if threshold_percent is None:
+            threshold_percent = config.rmse_warn_threshold_percent
+        if fail_threshold_percent is ...:
+            fail_threshold_percent = config.rmse_fail_threshold_percent
+        if min_response is None:
+            min_response = config.rmse_min_response
+        if min_signal_to_noise is None:
+            min_signal_to_noise = config.rmse_min_signal_to_noise
         if not 0 < threshold_percent < np.inf:
             raise ValueError("threshold_percent must be a positive percentage, got " + repr(threshold_percent))
         if not 0 <= min_response < np.inf:
@@ -1478,7 +1630,8 @@ class KineticsAnalyzer:
             raise ValueError("min_signal_to_noise must be finite and nonnegative, got " + repr(min_signal_to_noise))
 
         results = {}
-        for name in self.fittings_names:
+        names = self.fittings_names if _fitting_names is None else _fitting_names
+        for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             traces = kinetics_fit_errors(
@@ -1495,44 +1648,42 @@ class KineticsAnalyzer:
 
         return results
 
-    def classify_kinetics_fits(self):
+    def classify_kinetics_fits(self, *, fitting_names=None):
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
         Combines check_parameter_bounds, check_kinetics_fit_rmse and
-        check_dissociation_fraction, with their default limits. Run it after
-        submit_kinetics_fitting.
+        check_dissociation_fraction using the analyzer's postfit_qc configuration.
+        Kinetic submissions call this method for successful surface fits. Call
+        it directly to evaluate active fits. Returns an empty dictionary when
+        post-fit QC is disabled. See :ref:`surface-postfit-qc` for the default
+        decision rules, including how scored curves are counted in MCK and SCK.
 
-        A 'pass' does not guarantee that the binding model is correct. A wrong model can
-        fit the data well, for example a one-to-one model fitted to two binding phases.
+        Parameters
+        ----------
+        fitting_names : iterable of str, optional
+            Names to classify. Omit to classify all active kinetic fits.
 
         Returns
         -------
         dict of str to dict
-            One entry per surface fitting with an active kinetic fit, keyed by fitting
-            name, with:
-
-            - 'flag': 'fail', 'warn' or 'pass'.
-
-              - 'fail': a binding parameter (Kd, a rate constant or sigma) is at a fitting
-                bound, or at least half of the curves have a normalised RMSE above 10%.
-              - 'warn': another parameter is at a bound, at least half of the curves have
-                a normalised RMSE of at least 5%, no curve has enough signal to evaluate
-                it, or the highest concentration loses 5% of its signal or less in the
-                dissociation. In that case, k_off and Kd may only be upper limits, and
-                they only warn if they are at their lower bound.
-              - 'pass': none of these.
-
-            - 'reasons': list of the reasons for the flag, the ones that fail first. Empty
-              for 'pass'.
+            One entry per surface fitting with a stored kinetic bounds table,
+            keyed by fitting name. 'flag' is 'fail' if any check contributes a
+            failure, 'warn' if any check contributes a warning in the absence
+            of a failure, and 'pass' otherwise. 'reasons' lists failures before
+            warnings and is empty for 'pass'.
         """
-        bounds = self.check_parameter_bounds()
-        fractions = self.check_dissociation_fraction()
+        config = self.postfit_qc
+        if config is False:
+            return {}
+        fail_threshold = config.rmse_fail_threshold_percent
+        flagged_fraction = config.rmse_min_flagged_curve_fraction
+        flagged_amount = 'half' if flagged_fraction == 0.5 else f'{flagged_fraction * 100:g}%'
+        bounds = self.check_parameter_bounds(_fitting_names=fitting_names)
+        fractions = self.check_dissociation_fraction(_fitting_names=bounds)
 
         results = {}
-        for name, errors in self.check_kinetics_fit_rmse().items():
-            if name not in bounds:
-                continue
+        for name, errors in self.check_kinetics_fit_rmse(_fitting_names=bounds).items():
             fail, warn = [], []
             upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
 
@@ -1545,16 +1696,18 @@ class KineticsAnalyzer:
                     names = parameters['Parameter'].str.split().str[0].unique()
                     reasons.append(f"at a fitting bound: {', '.join(names)}")
 
-            # Weak curves can have a high error in a good fit, so it takes half of the curves
+            # Only curves with at least one scored phase contribute to the fraction.
             traces = errors['traces']
             scored = traces.loc[traces['Flag'].isin(['pass', 'warn', 'fail']), 'Trace'].nunique()
             high = [curve['Flag'] for curve in errors['flagged_curves']]
             if not scored:
                 warn.append('the fit error could not be evaluated')
-            elif high.count('fail') >= scored / 2:
-                fail.append('fit error above 10% in at least half of the curves')
-            elif len(high) >= scored / 2:
-                warn.append('fit error of at least 5% in at least half of the curves')
+            elif fail_threshold is not None and high.count('fail') / scored >= flagged_fraction:
+                fail.append(f'fit error above {fail_threshold:g}% '
+                            f'in at least {flagged_amount} of the curves')
+            elif len(high) / scored >= flagged_fraction:
+                warn.append(f'fit error of at least {config.rmse_warn_threshold_percent:g}% '
+                            f'in at least {flagged_amount} of the curves')
 
             if upper_limit:
                 warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')

@@ -892,6 +892,21 @@ class SurfaceBasedExperiment:
             selected &= self.df_steps['Loading_location'] == str(location_loading)
         return self.df_steps.index[selected][replicate - 1]
 
+    def _association_cycle_start(self, location_loading, location_sample, replicate):
+        """Return the first step index of a series of consecutive injections.
+
+        An association without adjacent association/dissociation pairs is
+        independent and has no single-cycle ID.
+        """
+        types = self.df_steps['Type'].to_numpy()
+        step = self._association_step_index(location_loading, location_sample, replicate)
+        start = step
+        while start >= 2 and list(types[start - 2:start]) == ['ASSOC', 'DISASSOC']:
+            start -= 2
+        if start != step or list(types[step + 1:step + 4]) == ['DISASSOC', 'ASSOC', 'DISASSOC']:
+            return start
+        return None
+
     def get_dissociation_baseline(self, sensor_name, location_loading, location_sample, replicate):
         """Return (reference response, recorded) for the final dissociation of a cycle.
 

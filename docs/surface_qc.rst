@@ -1,0 +1,460 @@
+.. _surface-qc:
+
+Surface fitting quality control
+===============================
+
+These rules apply to surface-based SPR and BLI fits in multi-cycle kinetics
+(MCK) and single-cycle kinetics (SCK). Pre-fit QC classifies the
+measured sensorgrams for steady-state and kinetic fitting independently. Post-fit
+QC classifies the active kinetic fit for a dataset. The same QC thresholds apply
+to all surface binding models, including 1:1, mass transport, induced fit,
+two-site models, heterogeneous ligand, and bivalent analyte.
+
+Pre-fit and post-fit QC are enabled by default. The analyzer accepts
+``PreFitQCConfig`` and ``PostFitQCConfig`` objects at initialization.
+Use ``set_prefit_qc()`` and ``set_postfit_qc()`` to change the settings.
+Pass ``False`` for either stage at initialization or to its setter to
+disable that stage. The corresponding classification method then
+returns an empty dictionary. The rules below use the default settings.
+
+What counts as a curve
+----------------------
+
+**In both MCK and SCK, one association and its paired dissociation count as
+one curve.** An association without a dissociation also counts as one curve.
+Injections or replicates at the same concentration count separately. A phase
+is the association or dissociation of one curve. Curve and trace numbers in QC
+tables start at 1 and follow the order stored on the fitter.
+
+``generate_fittings()`` groups the selected rows by sample and keeps only positive
+concentrations. It groups curves by supplied or inferred cycle ID and orders
+injections within each cycle by association start time. Without cycle IDs,
+it sorts all curves by association start time. It creates no fitter for a
+sample with zero qualifying curves.
+
+How the fitter selects MCK or SCK rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The fitter's ``is_single_cycle`` flag selects which rules apply to the existing
+set of curves. A generated fitter sets the flag using cycle IDs, curve
+selection, and association start times.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 48 52
+
+   * - Input
+     - Mode used by QC
+   * - Generated fitter with at least one supplied or inferred cycle ID
+     - SCK.
+   * - Generated fitter with exactly one qualifying curve in the selection
+     - SCK rules for that curve, including a curve from an MCK experiment.
+   * - Generated fitter without cycle IDs, two or more selected curves, and any
+       association start time strictly greater than 1 second
+     - SCK.
+   * - Generated fitter without cycle IDs, two or more selected curves, and all
+       association start times at or below 1 second
+     - MCK.
+   * - Fitter constructed directly with ``KineticsFitter(...)``
+     - SCK if ``is_single_cycle=True`` or at least one curve has a cycle ID.
+       Otherwise MCK, including for one curve.
+
+The start times in this table are the times passed to the fitter after import.
+Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
+how post-fit QC counts curves.
+
+When earlier SCK injections are excluded, the kinetic fit estimates the
+starting binding state from the first retained association of each affected
+cycle. The fit and RSS profile use only retained observations. When supplying
+explicit ``Cycle_ID`` values, keep excluded injections in the input table with
+``Select=False`` so their cycle membership is available.
+
+.. _surface-prefit-qc:
+
+Pre-fit QC
+----------
+
+Call ``KineticsAnalyzer.classify_fittings()`` after generating or adding surface
+fitters. It returns one result per dataset. The first entry in ``flags`` is
+``steady_state_possible`` or ``steady_state_blocked``. The second is
+``kinetics_possible`` or ``kinetics_blocked``. ``reasons`` contains the first
+blocking reason per fit type. Use the curve table, ``saturation``, and
+``dose_order_inversion`` for the underlying diagnostics.
+
+Pre-fit QC operates on the measured arrays in the fitter, including samples
+that ``trim_time`` leaves out of kinetic fitting. Reference subtraction and
+alignment change those arrays and can change the flags. For example, aligning
+dissociation to the association endpoint can remove a loss that occurred before
+the first dissociation sample.
+
+The thresholds below are the defaults used by ``classify_fittings()``. Unless
+otherwise stated, a check uses the highest stored concentration, including every
+replicate tied at that concentration. For a time window such as 75–95%, use the
+observed samples for which ``(t - t_first) / (t_last - t_first)`` is in the
+closed interval ``[0.75, 0.95]``. Sample-count rules count points regardless of
+sampling interval.
+
+Noise, association end, and points to half
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Point-to-point noise** is the median absolute deviation (MAD) of successive
+  signal differences, divided by ``0.6744897501960817 * sqrt(2)``. It is
+  unavailable with fewer than four samples. For pre-fit checks, calculate it on
+  the measured phase named in the rule.
+* **Association end** is the median of the last five association samples. A
+  curve's equilibrium check is evaluable if it has at least 10 association
+  samples, its association end is strictly positive, and that end is at least
+  30 times its association noise. Otherwise its ``Equilibrium flag`` is
+  ``not_evaluated`` and its ``Points to half`` is unavailable.
+* **Equilibrium flag** for an evaluable curve uses a straight-line fit to the
+  last ``n = max(floor(N / 5), 3)`` samples, where ``N`` is the number of
+  association samples. Let ``scale = (t_last - t_first) / association_end``.
+  The normalised slope is ``abs(line_slope) * scale`` and its noise error is
+  ``association_noise * scale / (population_std(t_last_n) * sqrt(n))``. The
+  flag is ``warn`` if ``normalised_slope - noise_error > 0.5`` and ``pass``
+  otherwise. Positive and negative slopes are treated alike.
+* **Points to half** uses a start level of zero in MCK and the first measured
+  association sample of that injection in SCK. For an evaluable association,
+  time the rise only if ``association_end - start_level >= 30 * noise``.
+  Find the first two consecutive samples strictly above the midpoint of the
+  start level and association end. The number of samples before that pair
+  is ``Points to half``. A qualifying pair at the first sample gives 0.
+  An insufficient rise or a missing pair leaves the count unavailable.
+
+Decision shared by both fit types
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If **every** curve at the highest concentration has ``Equilibrium flag =
+not_evaluated``, both fit types are blocked with the reason ``the highest
+concentration has too little association signal``. An evaluable ``warn`` or
+``pass`` at that concentration clears this gate. A lower concentration cannot
+clear it. This gate also blocks a one-curve dataset with fewer than 10
+association samples. When it blocks, its reason takes precedence for both
+fit types.
+
+Steady-state fit decision
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After the shared association gate, apply these rules in order.
+
+1. For SCK, block steady-state fitting. A single curve generated by the
+   analyzer enters this rule.
+2. Mark every curve with ``Equilibrium flag = warn`` for exclusion. If at least
+   one curve is marked, block unless there are at least **three distinct
+   concentrations** with flag ``pass`` and every original ``Smax_ID`` group
+   retains at least one curve after the exclusions. A ``not_evaluated`` curve
+   can keep a group represented, but does not count toward the three passing
+   concentrations. When there are zero exclusions, the three-concentration
+   requirement is inactive.
+3. Check saturation within each ``Smax_ID`` group using positive concentrations
+   and all curves except those marked ``warn``. At each concentration, take the
+   median association end across replicate curves. At least two distinct
+   concentrations and a positive median end at the highest are required to
+   calculate the ratio. Divide the median end at the lowest included
+   concentration by the median end at the highest. A ratio **at or above
+   0.95** gives ``saturated``. When the highest median is positive and the
+   lowest median is unavailable, the comparison returns ``pass``. A group
+   flagged ``not_evaluated`` is ignored by the dataset saturation rule.
+   Block if at least one group is ``saturated`` and every other group is
+   ``saturated`` or ``not_evaluated``.
+4. Otherwise, report ``steady_state_possible`` and use ``excluded_curves`` to
+   leave the marked curves out of the steady-state fit only.
+
+A directly constructed one-curve MCK fitter with ``Equilibrium flag = pass``
+therefore gets ``steady_state_possible``. Its saturation check is unevaluable.
+A one-curve MCK fitter with ``Equilibrium flag = warn`` is blocked by rule 2.
+``steady_state_possible`` indicates eligibility only. The optimizer still needs
+sufficient observations for the requested model.
+
+Kinetic fit decision
+~~~~~~~~~~~~~~~~~~~~
+
+After the shared association gate, run the following blocking rules in this
+order. The first applicable rule supplies ``reasons['kinetics']``. If all clear
+or are skipped, the result is ``kinetics_possible``.
+
+1. **Fast dissociation.** At each curve, let ``A`` be its association end,
+   ``D`` the median of its last five dissociation samples, and ``L = A - D``.
+   The check requires at least 10 dissociation samples, ``L > 0``, and
+   ``L >= 30 * dissociation_noise``. It is ``not_evaluated`` otherwise.
+   Within the evaluated curves, flag ``warn`` if all of the following hold.
+
+   * The first two consecutive dissociation samples strictly below
+     ``D + L / 2`` occur after fewer than five samples have elapsed. A
+     missing pair does not meet this condition.
+   * The total loss satisfies ``L >= A / 2``.
+   * There is no qualifying slow phase. A slow phase qualifies when at least
+     one sample remains after the first 20 dissociation samples and the
+     median of the next up to five samples minus ``D`` is at least ``A / 10``.
+
+   An evaluated curve that does not warn is ``pass``. In **both MCK and SCK**,
+   any ``warn`` at the highest concentration blocks kinetics. If no highest-dose
+   curve warns and at least one is ``pass``, the dataset decay flag is ``pass``.
+   Otherwise it is ``not_evaluated``. That flag alone leaves kinetics eligible.
+   In SCK this check uses the highest concentration even when a different
+   concentration was injected last.
+
+2. **Fast association.** Block when there is at least one available ``Points
+   to half`` count and **all** available counts across all doses and
+   replicates are strictly below five. An available count of exactly five
+   clears this rule, as does having zero available counts. There is one
+   exception to the block. At least one curve at the highest concentration
+   must have a per-curve decay flag of ``pass`` **and** finish dissociation
+   at or below half its association end, ``D <= A / 2``. Both requirements
+   must hold on the **same curve**. A fast dissociation warning from rule 1
+   takes precedence over this exception.
+
+3. **Inverted dissociation dose order (MCK only).** Compare the highest
+   finite positive concentration with the highest finite positive concentration
+   at or below half of it. For example, for ``40, 60, 100 nM``, compare 100
+   with 40 nM. If there is no qualifying pair of concentrations or either
+   selected dose has zero usable curves, the result is ``not_evaluated``.
+   The rule does not fall back to a different dose. A usable dissociation has
+   at least two finite time and response samples, matching array shapes,
+   and strictly increasing 1-D times.
+
+   Rebase every usable dissociation at each of the two doses to its first
+   sample. The window ends at half the shortest usable dissociation duration
+   across the two doses. Use a uniform grid including both ends with
+   ``max(2, smallest in-window sample count across the usable curves)``
+   points. Linearly interpolate each curve onto the grid and take the
+   median across replicates at each grid time for each dose. With those
+   two median responses ``high(t)`` and ``low(t)``, block if
+   ``median(high(t) - (low(t) - 0.12 * abs(low(t)))) < 0``.
+   Equality clears the rule. ``median_response_difference`` reports the
+   unadjusted ``median(high(t) - low(t))``. SCK always returns
+   ``not_evaluated`` for dose order.
+
+4. **Rising dissociation.** In MCK, select all highest-dose curves. In SCK
+   with cycle IDs, select the final injection of each cycle. Without cycle
+   IDs, select all curves tied for the latest finite association start time.
+   A selected curve must have an evaluable equilibrium
+   flag (``pass`` or ``warn``), finite dissociation responses, and a finite,
+   strictly increasing 1-D dissociation time array matching its response array. Require at least
+   six dissociation samples overall and at least three samples in each of
+   the 5–20% and 75–95% time windows. Subtract the early median from the
+   late median. Any selected, evaluable curve blocks kinetics if the rise
+   is at least **5 times** its dissociation noise and at least **10%** of
+   its association end. Both equalities count. With no evaluable candidate
+   there is no block from this rule.
+
+5. **Dissociation below baseline.** In MCK, check the highest-dose curves
+   with a baseline reference. In SCK, check every curve with a baseline
+   reference. For generated fitters this selects the final dissociation
+   of each recorded cycle. The experiment supplies no reference for an
+   intermediate dissociation. For a direct fitter, the supplied
+   ``dissociation_baselines`` list determines which references are available.
+
+   A recorded reference is the median of at least three finite samples
+   from the ``BASELINE`` step immediately before the first association of
+   that cycle. The first sample of that first association supplies a
+   provisional reference if the recorded reference is unavailable and
+   the sample is finite. A cycle here is a consecutive set of association
+   and dissociation pairs in the imported steps.
+
+   Require a finite reference ``B`` and at least four finite dissociation
+   samples with strictly increasing 1-D times and matching response shape.
+   At least three samples must fall in the 75–95% time window. Let ``M`` be
+   that window's median. Flag a drop when ``B - M > 0``,
+   ``B - M >= 10 * dissociation_noise``, and ``B - M >= 0.10 * (A - B)``,
+   where ``A`` is the median of up to the last five association samples of the
+   same curve. For a recorded reference that drop is ``fail`` and blocks
+   kinetics. For a provisional reference the drop is ``warn`` and leaves
+   kinetics eligible. A checked recorded reference with no qualifying drop
+   is ``pass``. An unavailable check or a provisional reference with no
+   qualifying drop is ``not_evaluated``.
+
+6. **Weak association rise.** In both modes, check only the highest **finite,
+   positive** concentration, even if the last SCK injection has a different
+   dose. For each replicate there, require at least 10 finite association
+   samples, strictly increasing 1-D times matching the response array, and
+   at least three samples in the 75–95% time window. Rise is the median in
+   that window minus the median of the first five association samples.
+   Noise is the larger of point-to-point noise from the entire association
+   and the following one-second noise estimate, when available.
+
+   Within the 5–95% time window, for each start sample, find the first
+   observed sample at or after ``t_start + 1 s``. If there is none, omit
+   that start. Choose the immediately preceding sample instead if it is
+   later than the start and strictly closer to the target. Keep pairs within
+   0.25 seconds of the target lag. With at least 10 pairs, use the scaled
+   MAD of their response differences with the same divisor as for
+   point-to-point noise. With fewer pairs, use point-to-point noise alone.
+
+   A replicate clears this rule when rise is strictly positive and
+   ``rise >= 25 * noise``. Block only when there is a highest positive
+   dose, **every** replicate at that dose is usable, and **none** clears
+   the rule. A lower-dose rise cannot clear it. A missing positive dose
+   or an unusable highest-dose replicate leaves this rule without a block.
+
+One-curve and missing-phase cases
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Exactly one curve selected for a generated fitter.** The fitter applies
+  SCK rules and blocks steady-state fitting. Kinetic QC checks the selected
+  curve as both the highest dose and the latest selected injection. Points to
+  half are measured from the first association sample. Dose order is skipped.
+  Each applicable highest-dose or final-injection rule can block on that curve
+  alone.
+* **One directly constructed MCK curve.** The steady-state cases are given
+  above. Kinetic QC uses zero as the association timing start level. The
+  only curve is the highest dose. Dose order is skipped because there is
+  no comparison dose. A sole concentration with multiple replicates also
+  skips dose order, even though the replicates count as separate curves.
+* **Association only.** Without dissociation data, fast decay and dose
+  order are ``not_evaluated``, and rising dissociation and the below-baseline
+  rule do not block. The fast-association exception requires a resolved
+  dissociation loss, so it is unavailable. The association gates can still
+  block. ``kinetics_possible`` can describe an association-only dataset.
+  Choose a fit region supported by the available phases.
+* **Dissociation that cannot be evaluated.** A short or small-loss
+  dissociation can leave fast decay ``not_evaluated``. No rule blocks
+  kinetics solely because all dissociations are unevaluable for fast decay.
+
+Submitting fits
+~~~~~~~~~~~~~~~
+
+``submit_kinetics_fitting()`` skips a blocked dataset, emits a warning, and
+puts it on the failed list. It uses the same classification for every fit
+region. ``force=True`` bypasses that gate. ``submit_steady_state_fitting()``
+skips blocked datasets and excludes listed curves from allowed fits, with a
+warning in each case. For a blocked MCK steady-state fit with
+``kinetics_possible``, it still attempts a starting KD for kinetics without
+reporting a steady-state fit. ``force=True`` bypasses the steady-state gates
+and curve exclusions for MCK. The steady-state submission method skips SCK
+fitters even with ``force=True``.
+
+.. _surface-postfit-qc:
+
+Post-fit QC for kinetics
+------------------------
+
+By default, ``submit_kinetics_fitting()`` runs post-fit QC after a
+successful surface fit and stores its verdict in ``postfit_qc_results``.
+A fit that converges stays on the successful list even if the verdict is
+``fail``.
+
+``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
+fit with a stored kinetic parameter-bounds table. Fitters without such a
+kinetic fit are omitted. The result contains ``flag`` (``pass``, ``warn``,
+or ``fail``) and ``reasons``. Failure reasons come before warning reasons.
+The calculation is identical for MCK and SCK, including how each injection
+or replicate is counted. A pass means these checks found no reason to warn
+or fail. Model choice and parameter identifiability require separate review.
+
+Normalised RMSE per phase
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+1. **Association response span.** Use the median of the first three measured
+   association samples before trimming as the reference. The span is the 95th
+   percentile of the absolute distances to that reference over association
+   samples with ``t - t_first >= trim_time``. At least three such samples are
+   needed. The same span is used for association and dissociation of the
+   curve, including when the fit predicts dissociation only.
+2. **Residuals.** For each fitted phase, subtract the predicted response
+   from the measured response. Restrict the observations to the length of
+   the prediction and keep only samples with ``t - t_first >= trim_time``.
+   A time-limited dissociation fit therefore only contributes its predicted
+   interval. Phases with no prediction have no QC row. Compute
+   ``RMSE = sqrt(mean(residual**2))``. Estimate phase noise from the successive
+   differences of those residuals with the point-to-point formula above.
+3. **Scoring eligibility.** An empty residual window, nonfinite RMSE or
+   unavailable span gives ``not_evaluated``. A span at or below zero gives
+   ``low_signal``. With the default noise check, a missing noise estimate
+   (including fewer than four residuals) gives ``not_evaluated``. With
+   positive noise, ``span / noise < 20`` gives ``low_signal``. Exactly 20
+   is eligible. Zero noise with a positive usable span is also eligible.
+4. **Phase flag.** An eligible phase uses ``nRMSE (%) = 100 * RMSE / span``.
+   The default flags are ``pass`` below 5%, ``warn`` from **5% through
+   10% inclusive**, and ``fail`` strictly above 10%.
+
+The standalone ``check_kinetics_fit_rmse()`` result is ``fail`` if any phase
+fails and ``warn`` if any phase warns in the absence of a failure. It is
+``pass`` when at least one phase passes and all other phases pass or have
+``low_signal``. Otherwise it is ``not_evaluated``. Read its ``traces`` table
+for phase scores. Its ``flagged_curves`` list contains one record per curve with
+at least one warning or failed phase. That standalone summary and the
+final dataset verdict use different aggregation rules.
+
+Dataset RMSE decision
+~~~~~~~~~~~~~~~~~~~~~
+
+Count a curve once if at least one phase is scored. Its worst scored phase
+sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
+If both phases are unscored, the curve is excluded from the denominator.
+Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 65 35
+
+   * - Condition, in order
+     - Dataset RMSE contribution
+   * - ``N = 0``
+     - ``warn``. The fit error could not be evaluated.
+   * - At least ``T`` curves fail
+     - ``fail``.
+   * - At least ``T`` curves warn or fail in total
+     - ``warn``.
+   * - None of the above
+     - No RMSE reason.
+
+For **one scored curve**, either scored phase above 10% makes the dataset
+fail on RMSE. If its worst scored phase is from 5% through 10%, it warns.
+If only one phase is scored, that phase decides. For **two scored curves**,
+one failing curve is enough to fail. For **three scored curves**, two failures
+are needed to fail. One failure and one warning produce a warning. One
+failure with two passes contributes no RMSE reason. Three selected curves
+with only one scored curve use the one-scored-curve rule.
+
+Dissociation fraction and parameter bounds
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Dissociation fraction.** Use the measured dissociation after removing
+  samples excluded by ``trim_time`` and all nonfinite responses. Let
+  ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
+  ``start`` and ``end`` of the first and last ``m`` samples. The fraction
+  ``(start - end) / start`` is available only when ``m >= 1`` and
+  ``start > 0``. This uses the measured step, including measurements after
+  a time-limited fit's prediction ends. At the highest concentration
+  in either mode, one replicate strictly above **5%** makes the diagnostic
+  ``pass``. If at least one fraction is available and none exceeds 5%,
+  it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
+  classifier adds an upper-limit warning for ``k_off`` and KD only when
+  the fraction diagnostic warns **and** the active fit includes a
+  dissociation prediction. A missing fraction adds no reason by itself.
+* **Parameter bounds.** For each fitted parameter and each bound, the
+  parameter is near that bound when ``abs(value - bound) <= 0.01 *
+  abs(bound)``. A zero bound requires an exact zero. The lower bound is
+  used if both match. Parameters whose names begin with ``Kd``, ``k_``,
+  or ``sigma`` fail at a bound. Other parameters at a bound, such as a
+  fitted Smax or t0, warn. With the upper-limit warning above, a parameter
+  beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
+  a warning instead of a failure. Upper bounds and other binding
+  parameters still fail.
+
+The final verdict is ``fail`` if any check contributes a failure. Otherwise
+it is ``warn`` if any check contributes a warning. With neither it is
+``pass``. A passing RMSE cannot clear a bound failure. A warning or failure
+verdict describes the active fit and leaves its results available for
+inspection. The submission method returns optimizer outcomes and pre-fit
+skips separately from these post-fit verdicts.
+
+Other QC diagnostics
+--------------------
+
+* ``check_parameter_bounds(kind='steady_state')`` applies the same
+  bound-distance and parameter-name rules to the stored steady-state fit.
+  It returns ``error`` for any binding parameter near a bound, ``warn``
+  for other near-bound parameters only, and ``pass`` otherwise. There is
+  no combined post-fit steady-state classifier.
+* ``check_inter_step_correction()`` is a standalone diagnostic for a jump
+  between the last association sample and first dissociation sample. Its
+  default warning requires the absolute jump to exceed both 5% of the
+  absolute association endpoint and three times the estimated local jump
+  noise. Missing endpoints or missing noise for a jump above the relative
+  cutoff give ``not_evaluated``. A jump within the relative cutoff passes.
+  This diagnostic does not feed either classifier.
+* Both classifiers use the defaults documented here when called. Passing
+  custom thresholds to a standalone check changes that call's diagnostic
+  only.
