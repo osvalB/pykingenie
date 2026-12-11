@@ -3,7 +3,7 @@
 
 import itertools
 import copy
-from functools import wraps
+from functools import partial, wraps
 
 import numpy as np
 import pandas as pd
@@ -21,8 +21,8 @@ from .utils.fitting_surface import (
     fit_one_site_assoc_and_disso_ktr,
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
-    one_site_assoc_and_disso_asymmetric_ci95,
-    one_site_assoc_and_disso_asymmetric_ci95_koff,
+    _one_site_kinetic_ci95,
+    initial_signal_guesses_where_needed,
     trim_masks,
     get_smax_upper_bound_factor,
     fit_single_exponential_fast
@@ -2731,121 +2731,115 @@ class KineticsFitter(KineticsFitterGeneral):
 
     @update_fit_result
     def calculate_ci95(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
-        """
-        Calculate 95% confidence intervals for the fitted parameters.
-        
-        This method computes asymmetrical 95% confidence intervals for the
-        equilibrium dissociation constant (Kd) and the dissociation rate constant (k_off)
-        of the one-site association and dissociation fit.
-        
+        """Calculate asymmetric 95% RSS-profile limits for the active kinetic fit.
+
         Parameters
         ----------
         shared_smax : bool, optional
-            Whether Smax was shared across curves with the same Smax ID. Default is
-            None: use the setting of the fit.
+            Whether the fit shares Smax across traces. Defaults to the active
+            fit's setting.
         fixed_t0 : bool, optional
-            Whether the time offset (t0) was fixed to zero. Default is None: use the
-            setting of the fit.
+            Whether the fit fixes the start time. Defaults to the active fit's
+            setting.
         fit_ktr : bool, optional
-            Whether mass transport rate constants were included in the model. Default
-            is None: use the setting of the fit.
-            
+            Whether the fit includes a mass transport parameter. Defaults to
+            the active fit's setting.
+
         Returns
         -------
         None
-            Updates the fit_params_kinetics_ci95 attribute with a DataFrame containing
-            the 95% confidence intervals for Kd and k_off.
-        
+            Stores a table in ``fit_params_kinetics_ci95`` with the columns
+            ``Parameter``, ``95% CI lower``, and ``95% CI upper``. Association-only
+            and joint association/dissociation fits have rows for Kd (µM) and
+            k_off (1/s). Dissociation-only fits have a row for k_off. Unresolved
+            endpoints are NaN. Unsupported fits, including mass transport,
+            get an empty table.
+
         Raises
         ------
         ValueError
-            If a setting is given and differs from the one used by the fit. The
-            fitted parameters would otherwise be read in the wrong order.
-            
+            If a supplied setting differs from the corresponding setting of
+            the active fit.
+
         Notes
         -----
-        This method will create an empty DataFrame if the confidence interval
-        calculation fails, if the last fit is not the one-site association and
-        dissociation fit, or if it included mass transport.
+        The RSS profile uses the fitted rate bounds. When a response amplitude
+        reaches its bound, the profile retries with amplitude bounds expanded
+        from their fitted values by factors of 5, 50, and up to 1000. Each
+        retry refits its RSS reference, so the reference parameters can differ
+        from the stored fit.
         """
-        # Edited with AI assistance: use the settings of the fit instead of the caller's.
+        model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
-                        'fixed_t0':    getattr(self, 'fixed_t0', None),
-                        'fit_ktr':     getattr(self, 'fit_ktr', None)}
-        given = {'shared_smax': shared_smax, 'fixed_t0': fixed_t0, 'fit_ktr': fit_ktr}
+                        'fixed_t0': getattr(self, 'fixed_t0', None),
+                        'fit_ktr': getattr(self, 'fit_ktr', None)}
+        if model in ('one_site_association', 'one_site_dissociation'):
+            fit_settings.update(fixed_t0=True, fit_ktr=False)
 
+        given = {'shared_smax': shared_smax, 'fixed_t0': fixed_t0, 'fit_ktr': fit_ktr}
         for name, value in given.items():
-            if value is not None and fit_settings[name] is not None and value != fit_settings[name]:
+            fitted_value = fit_settings[name]
+            if value is not None and fitted_value is not None and value != fitted_value:
                 raise ValueError(
-                    f"{name}={value} differs from the fit, which used {name}={fit_settings[name]}. "
+                    f"{name}={value} differs from the fit, which used {fitted_value}. "
                     f"Leave it out to use the setting of the fit.")
 
-        # Only the one-site association and dissociation fit is supported. Other
-        # models have other parameters, and the mass transport case is not done.
-        if getattr(self, 'model', None) != "one_site_association_and_dissociation" or fit_settings['fit_ktr']:
+        if fit_settings['fit_ktr'] or model not in (
+            'one_site_association', 'one_site_dissociation', 'one_site_association_and_dissociation',
+        ):
             self.fit_params_kinetics_ci95 = pd.DataFrame()
             return None
 
-        shared_smax = fit_settings['shared_smax']
-        fixed_t0    = fit_settings['fixed_t0']
+        if model == 'one_site_dissociation':
+            signal = self.disso_lst_subset
+            time = self.time_disso_lst_subset
+            mask = trim_masks(time, self.trim_time)
+            fit_model = partial(fit_one_site_dissociation, signal, time, mask_lst=mask)
+            signal_groups = (signal,)
+            fitted_groups = (self.signal_disso_fit,)
+            mask_groups = (mask,)
+            rate_names = ('koff',)
+            amplitude_start = 1
+        elif model == 'one_site_association':
+            mask = trim_masks(self.time_assoc_lst, self.trim_time)
+            fit_model = partial(
+                fit_one_site_association, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
+                smax_idx=self.smax_id, shared_smax=fit_settings['shared_smax'], mask_lst=mask,
+            )
+            signal_groups = (self.assoc_lst,)
+            fitted_groups = (self.signal_assoc_fit,)
+            mask_groups = (mask,)
+            rate_names = ('Kd', 'koff')
+            amplitude_start = 2
+        else:
+            masks = self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
+            s0_guesses = initial_signal_guesses_where_needed(
+                self.time_assoc_lst, self.assoc_lst, self.time_disso_lst,
+                assoc_mask_lst=masks['assoc_mask_lst'],
+            )
+            fit_model = partial(
+                fit_one_site_assoc_and_disso, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
+                self.disso_lst, self.time_disso_lst, smax_idx=self.smax_id,
+                shared_smax=fit_settings['shared_smax'], fixed_t0=fit_settings['fixed_t0'],
+                s0_guesses=s0_guesses, **masks,
+            )
+            signal_groups = (self.assoc_lst, self.disso_lst)
+            fitted_groups = (self.signal_assoc_fit, self.signal_disso_fit)
+            mask_groups = (masks['assoc_mask_lst'], masks['disso_mask_lst'])
+            rate_names = ('Kd', 'koff')
+            amplitude_start = self.smax_param_start
 
-        try:
-
-        # Compute asymmetrical 95% confidence intervals
-            if not fit_ktr:
-
-                exp_signal_concat = concat_signal_lst(self.assoc_lst+self.disso_lst)
-                fit_signal_concat = concat_signal_lst(self.signal_assoc_fit+self.signal_disso_fit)
-
-                # Edited with AI assistance: only the points to fit count (trim_time)
-                masks = self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
-                if self.trim_time:
-                    keep = np.concatenate(masks['assoc_mask_lst'] + masks['disso_mask_lst'])
-                    exp_signal_concat = exp_signal_concat[keep]
-                    fit_signal_concat = fit_signal_concat[keep]
-
-                n                 = len(exp_signal_concat)
-                p                 = len(self.p0)
-
-                rss_desired = get_desired_rss(exp_signal_concat,
-                                              fit_signal_concat,
-                                              n, p)
-
-                Kd_min, Kd_max = one_site_assoc_and_disso_asymmetric_ci95(
-                    self.Kd,rss_desired,
-                    self.assoc_lst,self.time_assoc_lst,
-                    self.lig_conc_lst,
-                    self.disso_lst,self.time_disso_lst,
-                    self.p0[1:],self.low_bounds[1:],self.high_bounds[1:],
-                    self.smax_id,shared_smax=shared_smax,fixed_t0=fixed_t0,**masks)
-
-                p0 = self.p0[:1] + self.p0[2:]
-                low_bounds = self.low_bounds[:1] + self.low_bounds[2:]
-                high_bounds = self.high_bounds[:1] + self.high_bounds[2:]
-
-                koff_min, koff_max  = one_site_assoc_and_disso_asymmetric_ci95_koff(
-                    self.k_off,rss_desired,
-                    self.assoc_lst,self.time_assoc_lst,
-                    self.lig_conc_lst,
-                    self.disso_lst,self.time_disso_lst,
-                    p0,low_bounds,high_bounds,
-                    self.smax_id,shared_smax=shared_smax,fixed_t0=fixed_t0,**masks)
-
-                # Convert ci95_Kd and ci95_koff to a nice Table
-                header = ['Parameter','95% CI lower','95% CI upper']
-                row1   = ['Kd [µM]',Kd_min,Kd_max]
-                row2   = ['k_off [1/s]',koff_min,koff_max]
-
-                df = pd.DataFrame([row1,row2],columns=header)
-
-                self.fit_params_kinetics_ci95 = df
-
-        except:
-
-            # Generate an empty dataframe if the procedure did not work
-            self.fit_params_kinetics_ci95 = pd.DataFrame()
-
-        return  None
+        intervals = _one_site_kinetic_ci95(
+            fit_model, signal_groups, fitted_groups, mask_groups,
+            self.params, self.low_bounds, self.high_bounds, rate_names,
+            amplitude_start=amplitude_start,
+        )
+        labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]'}
+        self.fit_params_kinetics_ci95 = pd.DataFrame(
+            [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
+            columns=['Parameter', '95% CI lower', '95% CI upper'],
+        )
+        return None
 
     @store_fit_result('one_site_if_assoc_and_disso', fit_signal_ratio='one_site_if_variable_signal')
     def fit_one_site_if_assoc_and_disso(self, shared_smax=True, calc_loo=False,
