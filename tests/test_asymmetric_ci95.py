@@ -351,6 +351,21 @@ def test_kinetic_retry_keeps_the_physical_limit_on_a_nuisance_fraction():
     np.testing.assert_allclose(reference_bounds, [(0.002, 1.0), (0.0002, 1.0), (0.00001, 1.0)])
 
 
+def test_kinetic_profile_stops_at_a_bound_on_the_profiled_parameter():
+    observed = np.zeros(10)
+    fitted = np.ones_like(observed)
+
+    def fit_model(*args, **kwargs):
+        pytest.fail("The profiled parameter is already at its fixed lower bound")
+
+    intervals = _kinetic_ci95(
+        fit_model, ([observed],), ([fitted],), (None,),
+        [0.25, 1.0], [0.25, 0.1], [6.0, 10.0], {'Kd': 0},
+    )
+
+    assert np.isnan(intervals['Kd']).all()
+
+
 def test_fixed_threshold_profile_rejects_a_reference_thats_always_at_a_bound():
     attempted = []
 
