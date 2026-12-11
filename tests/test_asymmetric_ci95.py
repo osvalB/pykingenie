@@ -8,9 +8,12 @@ import numpy as np
 import pytest
 
 import pykingenie.utils.fitting_surface as fitting_surface
+from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _asymmetric_ci95_limits,
     fit_one_site_assoc_and_disso,
+    fit_one_site_association,
+    fit_one_site_dissociation,
     one_site_assoc_and_disso_asymmetric_ci95,
     one_site_assoc_and_disso_asymmetric_ci95_koff,
 )
@@ -62,14 +65,35 @@ def test_limits_beyond_the_test_factors_use_the_wide_search():
     assert lower == pytest.approx(ESTIMATE / 1000, rel=1e-4)
 
 
-def test_rounding_above_the_target_at_the_estimate():
-    """Noise-free data: the RSS is at rounding level, and the refit at the estimate can
-    land above the target. The estimate is the optimum, so it still counts as below the
-    target, and the limits stay on each side of it, close to it."""
+def test_flat_profile_returns_nan_for_both_limits():
+    def fit_fixed(value, start):
+        return 1.0, start
+
+    assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 2.0, [], FACTORS)).all()
+
+
+def test_missing_crossing_on_one_side_preserves_the_other_limit():
+    def fit_fixed(value, start):
+        return 1.0 + max(0, np.log(value / ESTIMATE)) ** 2, start
+
+    lower, upper = _asymmetric_ci95_limits(fit_fixed, ESTIMATE, 1.0 + np.log(3.0) ** 2, [], FACTORS)
+    assert np.isnan(lower)
+    assert upper == pytest.approx(3 * ESTIMATE)
+
+
+def test_crossing_beyond_a_fit_bound_is_unresolved():
+    fit_fixed, calls = _profile()
+    lower, upper = _asymmetric_ci95_limits(
+        fit_fixed, ESTIMATE, np.log(3.0) ** 2, [0.0], FACTORS, bounds=(0.1, 4.0),
+    )
+    assert lower == pytest.approx(ESTIMATE / 3)
+    assert np.isnan(upper)
+    assert max(value for value, _ in calls) == 4.0
+
+
+def test_reference_above_target_does_not_bracket_a_crossing():
     fit_fixed, _ = _profile(rss_at_estimate=1.0)
-    lower, upper = _asymmetric_ci95_limits(fit_fixed, ESTIMATE, 0.5, [0.0], FACTORS)
-    assert lower <= ESTIMATE <= upper
-    assert upper == pytest.approx(ESTIMATE, rel=1e-6) and lower == pytest.approx(ESTIMATE, rel=1e-6)
+    assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 0.5, [0.0], FACTORS)).all()
 
 
 # One-to-one data with noise
@@ -135,3 +159,82 @@ def test_refit_at_each_limit_reaches_the_desired_rss(noisy_fit, parameter, monke
         # Refit from the global optimum, independent of the warm starts
         rss = _rss_with_fixed(data, rest, **fixed(limit))
         assert rss == pytest.approx(rss_desired, rel=1e-6)
+
+
+@pytest.mark.parametrize("shared_smax", [False, True], ids=["per-trace", "shared"])
+def test_association_only_limits_use_fitted_points_and_smax_groups(shared_smax):
+    rng = np.random.default_rng(81)
+    elapsed = np.arange(0, 302, 2.0)
+    time = [elapsed + 12 * i for i in range(len(CONCS))]
+    groups = [0, 1, 0, 1]
+    signals = [
+        one_site_association_analytical(elapsed, 0.0, [4.2, 6.0][group], KOFF, KD, conc)
+        + rng.normal(0, 0.035, elapsed.size)
+        + 10 * (elapsed < 8)
+        for conc, group in zip(CONCS, groups)
+    ]
+    fitter = KineticsFitter(time, signals, CONCS, smax_id=groups, trim_time=8)
+    fitter.get_steady_state()
+    fitter.Kd_ss = KD
+    fitter.fit_one_site_association(shared_smax=shared_smax)
+
+    fitter.calculate_ci95()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == ["Kd [µM]", "k_off [1/s]"]
+    mask = elapsed >= 8
+    observed = np.concatenate([y[mask] for y in signals])
+    fitted = np.concatenate([y[mask] for y in fitter.signal_assoc_fit])
+    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    for index, name in enumerate(("Kd", "koff")):
+        lower, upper = ci.loc[index, ["95% CI lower", "95% CI upper"]]
+        assert lower < fitter.params[index] < upper
+        free = np.arange(len(fitter.params)) != index
+        for value in (lower, upper):
+            _, _, prediction = fit_one_site_association(
+                signals, time, CONCS, fitter.params[free], np.asarray(fitter.low_bounds)[free],
+                np.asarray(fitter.high_bounds)[free], smax_idx=groups, shared_smax=shared_smax,
+                mask_lst=[mask] * len(signals), **{f"fixed_{name}": True, f"{name}_value": value},
+            )
+            rss = get_rss(observed, np.concatenate([y[mask] for y in prediction]))
+            assert rss == pytest.approx(target, rel=1e-6)
+
+
+def test_dissociation_only_limit_uses_time_limit_and_trimming():
+    rng = np.random.default_rng(21)
+    t_assoc = np.arange(0, 81, 2.0)
+    elapsed = np.arange(0, 302, 2.0)
+    times = [elapsed + 120 + 10 * i for i in range(len(CONCS))]
+    traces = [
+        one_site_dissociation_analytical(elapsed, response, KOFF)
+        + rng.normal(0, 0.035, elapsed.size) + 10 * ((elapsed < 14) | (elapsed >= 130))
+        for response in [2.0, 3.0, 5.0, 6.0]
+    ]
+    fitter = KineticsFitter([t_assoc] * len(CONCS), [np.zeros_like(t_assoc)] * len(CONCS), CONCS,
+                            times, traces, trim_time=14)
+    fitter.fit_one_site_dissociation(time_limit=130)
+
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings["dissociation"] = fitter
+    analyzer.calculate_asymmetric_error()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == ["k_off [1/s]"]
+    assert fitter.fit_results["one_site_dissociation"]["fit_params_kinetics_ci95"].equals(ci)
+    lower, upper = ci.loc[0, ["95% CI lower", "95% CI upper"]]
+    assert lower < fitter.k_off < upper
+
+    truncated = elapsed < 130
+    mask = (elapsed >= 14)[truncated]
+    signal = [y[truncated] for y in traces]
+    time = [t[truncated] for t in times]
+    observed = np.concatenate([y[mask] for y in signal])
+    fitted = np.concatenate([y[mask] for y in fitter.signal_disso_fit])
+    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    for value in (lower, upper):
+        _, _, prediction = fit_one_site_dissociation(
+            signal, time, fitter.params[1:], fitter.low_bounds[1:], fitter.high_bounds[1:],
+            fixed_koff=True, koff_value=value, mask_lst=[mask] * len(signal),
+        )
+        rss = get_rss(observed, np.concatenate([y[mask] for y in prediction]))
+        assert rss == pytest.approx(target, rel=1e-6)

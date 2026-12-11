@@ -26,7 +26,7 @@ from .signal_surface import (
     solve_bivalent_analyte_dissociation,
 )
 
-from .math import get_rss
+from .math import get_rss, rss_p
 
 from .fitting_general import curve_fit_log_scale
 
@@ -2110,90 +2110,113 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
-def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors):
+_KD_CI_FACTORS = (1.1, 1.5, 2, 5, 10, 25, 50, 100)
+_KOFF_CI_FACTORS = (1.02, *_KD_CI_FACTORS)
+
+
+def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+                            *, bounds=None, best_rss=None):
+    """Find RSS threshold crossings on either side of a positive fitted parameter.
+
+    Each trial fixes the parameter and calls fit_fixed(value, start), which
+    returns the RSS and the refitted nuisance parameters. Reuse the nuisance
+    parameters from the nearest evaluated trial as the next starting point.
+    With no explicit bounds, search up to a factor of 10,000 in either direction.
+    A side without a bracketed crossing is NaN.
     """
-    Lower and upper 95% confidence limits of one parameter, from the profile of the RSS.
+    limits = (np.nan, np.nan)
+    if not (np.isfinite(estimate) and estimate > 0 and np.isfinite(rss_desired) and rss_desired > 0):
+        return limits
 
-    Each limit is where the RSS of the global fit, with the parameter fixed, reaches
-    rss_desired. The parameter is moved away from the estimate by the test factors until
-    the RSS passes rss_desired, then the crossing inside that bracket is found with
-    brentq. Each refit starts from the refit at the nearest value already tried. The
-    estimate itself counts as below rss_desired, since it is the optimum.
+    lower, upper = bounds if bounds is not None else (estimate / 1e4, estimate * 1e4)
+    if not 0 <= lower <= estimate <= upper < np.inf:
+        return limits
+    if lower == 0:
+        # Approach a zero lower bound without evaluating a rate or Kd at zero.
+        lower = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
 
-    If the RSS does not pass rss_desired within the test factors, the limit is searched
-    between 100 and 10,000 times the estimate (or 1/10,000 and 1/100 of it) by minimising
-    the distance to rss_desired, as before.
+    refits = {} if best_rss is None else {estimate: (best_rss, initial_parameters)}
 
-    Parameters
-    ----------
-    fit_fixed : callable
-        fit_fixed(value, start) refits with the parameter fixed at value, starting from
-        the other parameters start, and returns (rss, fitted parameters).
-    estimate : float
-        Fitted value of the parameter.
-    rss_desired : float
-        RSS at the confidence limits.
-    initial_parameters : list
-        Start of the first refit, without the fixed parameter.
-    test_factors : list of float
-        Increasing factors (above 1) applied to the estimate to bracket each limit.
-
-    Returns
-    -------
-    float
-        Lower limit.
-    float
-        Upper limit.
-    """
-    # This function is AI generated.
-    refits = {}  # value -> (rss, parameters)
-
-    def rss_at(value):
+    def excess(value):
         if value not in refits:
+            start = initial_parameters
             if refits:
                 nearest = min(refits, key=lambda tried: abs(np.log(tried / value)))
                 start = refits[nearest][1]
-            else:
-                start = initial_parameters
-            refits[value] = fit_fixed(value, start)
-        return refits[value][0]
+            rss, fitted = fit_fixed(value, start)
+            if not np.isfinite(rss):
+                raise ValueError("The profile refit returned a non-finite RSS.")
+            refits[value] = rss, fitted
+        return refits[value][0] - rss_desired
 
-    def excess(value):
-        excess = rss_at(value) - rss_desired
-        # The estimate is the optimum, so its RSS is below the target. A refit there can
-        # only exceed it by rounding, when the RSS is at rounding level (noise-free data).
-        return min(excess, -1e-12 * rss_desired) if value == estimate else excess
+    try:
+        center = excess(estimate)
+        if not np.isfinite(center) or center > 0:
+            return limits
+    except (RuntimeError, ValueError):
+        return limits
 
-    def distance_to_target(scaled_value):
-        return np.abs(rss_at(scaled_value / 1e3) - rss_desired)
-
-    limits = []
-    for direction in (1, -1):  # upper limit, then lower limit
-
-        # The inner end is the estimate or a value whose RSS is not above the target
-        bracket = None
+    log_estimate = np.log(estimate)
+    log_steps = np.log(test_factors)
+    endpoints = []
+    for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
-        for factor in test_factors:
-            outer = estimate * factor ** direction
-            if rss_at(outer) > rss_desired:
-                bracket = sorted((inner, outer))
+        limit = np.nan
+        distance = abs(np.log(bound) - log_estimate)
+        steps = np.minimum(log_steps, distance)
+        # Extend the search using log-spaced brackets, all the way to the bound.
+        extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
+        steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
+        for step in np.unique(steps):
+            outer = bound if step == distance else np.exp(log_estimate + direction * step)
+            if outer == inner:
+                continue
+            try:
+                if excess(outer) >= 0:
+                    limit = brentq(excess, *sorted((inner, outer)), xtol=1e-12 * estimate, rtol=1e-8)
+                    break
+            except (RuntimeError, ValueError):
+                # An unsuccessful refit cannot establish a crossing on this side.
                 break
             inner = outer
+        endpoints.append(limit)
 
-        if bracket is not None:
-            limit = brentq(excess, *bracket, xtol=1e-12 * estimate, rtol=1e-8)
-        else:
-            # No crossing up to the last test factor: minimise the distance to rss_desired
-            # between 100 and 10,000 times the estimate (or the inverse), scaled by 1e3 as before
-            bracket = sorted((estimate * 1e2 ** direction, estimate * 1e4 ** direction))
-            result = minimize_scalar(distance_to_target, bounds=np.array(bracket) * 1e3, method='bounded')
-            limit = result.x / 1e3
+    return tuple(endpoints)
 
-        limits.append(limit)
 
-    upper, lower = limits
+def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
+                           params, low_bounds, high_bounds, rate_names):
+    """Profile Kd and/or k_off using the observations and bounds of the final fit."""
+    mask = _concat_masks(mask_groups, signal_groups)
+    if mask is None:
+        mask = slice(None)
+    observed = concat_signal_lst([trace for group in signal_groups for trace in group])[mask]
+    fitted = concat_signal_lst([trace for group in fitted_groups for trace in group])[mask]
+    best_rss = get_rss(observed, fitted)
+    rss_target = rss_p(best_rss, observed.size, len(params), 0.05) if observed.size > len(params) else np.nan
 
-    return lower, upper
+    params, low_bounds, high_bounds = map(np.asarray, (params, low_bounds, high_bounds))
+    intervals = {}
+    for index, name in enumerate(rate_names):
+        free = np.arange(len(params)) != index
+        lower, upper = low_bounds[free], high_bounds[free]
+
+        def fit_fixed(value, start):
+            refitted, _, *predictions = fit_model(
+                initial_parameters=np.clip(start, lower, upper), low_bounds=lower, high_bounds=upper,
+                **{f'fixed_{name}': True, f'{name}_value': value},
+            )
+            predicted = concat_signal_lst([trace for group in predictions for trace in group])[mask]
+            return get_rss(observed, predicted), refitted
+
+        factors = _KD_CI_FACTORS if name == 'Kd' else _KOFF_CI_FACTORS
+        intervals[name] = _asymmetric_ci95_limits(
+            fit_fixed, params[index], rss_target, params[free], factors,
+            bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
+        )
+
+    return intervals
+
 
 def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -2248,9 +2271,9 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
     Returns
     -------
     float
-        Minimum Kd value for the 95% confidence interval.
+        Minimum Kd value for the 95% confidence interval, or NaN without a crossing.
     float
-        Maximum Kd value for the 95% confidence interval.
+        Maximum Kd value for the 95% confidence interval, or NaN without a crossing.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2284,7 +2307,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         return rss, params
 
     return _asymmetric_ci95_limits(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
-                                   test_factors=[1.1, 1.5, 2, 5, 10, 25, 50, 100])
+                                   test_factors=_KD_CI_FACTORS)
 
 def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -2334,9 +2357,9 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
     Returns
     -------
     float
-        Minimum koff value for the 95% confidence interval.
+        Minimum koff value for the 95% confidence interval, or NaN without a crossing.
     float
-        Maximum koff value for the 95% confidence interval.
+        Maximum koff value for the 95% confidence interval, or NaN without a crossing.
     """
     # This function contains AI-generated changes (PR #15).
     # Edited with AI assistance: the limits are found with a root search and warm-started
@@ -2369,7 +2392,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         return rss, params
 
     return _asymmetric_ci95_limits(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
-                                   test_factors=[1.02, 1.1, 1.5, 2, 5, 10, 25, 50, 100])
+                                   test_factors=_KOFF_CI_FACTORS)
 
 
 def fit_bivalent_analyte_assoc_and_disso(
