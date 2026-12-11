@@ -373,18 +373,20 @@ def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
     observed = retained(fitter.assoc_lst, fitter.disso_lst)
     fitted = retained(fitter.signal_assoc_fit, fitter.signal_disso_fit)
     target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    # Measure endpoint accuracy against the RSS increase used to define the interval.
+    rss_tolerance = 0.005 * (target - get_rss(observed, fitted))
+    refit_options = dict(shared_smax=True, smax_idx=fitter.smax_id, rtol=1e-11, **masks)
     lower, upper = np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds)
     for index, name in enumerate(('Kd1', 'koff1', 'ka2', 'kd2')):
         endpoints = ci.loc[index, ['95% CI lower', '95% CI upper']]
         assert lower[index] <= endpoints.iloc[0] < fitter.params[index] < endpoints.iloc[1] <= upper[index]
         free = np.arange(len(fitter.params)) != index
-        for value in endpoints:
+        for side, value in endpoints.items():
             _, _, assoc, disso = fit_bivalent_analyte_assoc_and_disso(
                 *data, fitter.params[free], lower[free], upper[free],
-                shared_smax=True, smax_idx=fitter.smax_id, **masks,
-                **{f'fixed_{name}': True, f'{name}_value': value},
+                **refit_options, **{f'fixed_{name}': True, f'{name}_value': value},
             )
-            assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, rel=3e-5)
+            assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, abs=rss_tolerance), (name, side)
 
     kd2_limits = ci.loc[4, ['95% CI lower', '95% CI upper']]
     assert kd2_limits.iloc[0] < fitter.k_d2 / fitter.k_a2 < kd2_limits.iloc[1]
@@ -395,12 +397,11 @@ def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
         trial_upper[2] = min(trial_upper[2], upper[3] / ratio)
         refitted, _, assoc, disso = fit_bivalent_analyte_assoc_and_disso(
             *data, np.clip(fitter.params[free], trial_lower, trial_upper),
-            trial_lower, trial_upper, shared_smax=True, smax_idx=fitter.smax_id,
-            Kd2_value=ratio, **masks,
+            trial_lower, trial_upper, Kd2_value=ratio, **refit_options,
         )
         assert lower[2] <= refitted[2] <= upper[2]
         assert lower[3] <= refitted[2] * ratio <= upper[3]
-        assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, rel=3e-5)
+        assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, abs=rss_tolerance), ratio
 
 
 def test_bivalent_ratio_profile_respects_the_rate_corners_after_amplitude_expansion():

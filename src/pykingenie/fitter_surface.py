@@ -2851,7 +2851,8 @@ class KineticsFitter(KineticsFitterGeneral):
                     linear_profiles = ('signal_ratio',)
             elif model == 'bivalent_analyte_association_and_dissociation':
                 joint_fit = fit_bivalent_analyte_assoc_and_disso
-                fit_options = {}
+                # Small RSS changes near a profile crossing need stable numerical derivatives.
+                fit_options = {'rtol': 1e-10}
                 reference_start = self.p0
                 amplitude_start = len(self.params) - len(self.Smax)
                 profile_indices = {'Kd1': 0, 'koff1': 1, 'ka2': 2, 'kd2': 3}
