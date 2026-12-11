@@ -21,6 +21,13 @@ and simulating and visualizing binding kinetics models with PyKinGenie.
 
 .. toctree::
    :maxdepth: 1
+   :caption: Joint single-cycle kinetics examples:
+
+   Joint SCK fit with a 1:1 model <notebooks/17_joint_sck_one_to_one>
+   Joint SCK fit with an induced-fit model <notebooks/18_joint_sck_induced_fit>
+
+.. toctree::
+   :maxdepth: 1
    :caption: Binding model examples:
 
    One-site association and dissociation <notebooks/1_one_site_assoc_disso_simulation>
