@@ -742,9 +742,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
         This function fits the steady state signal to a two-site binding model
         to estimate the intrinsic equilibrium dissociation constant (Kd), plus
-        two response amplitudes per Smax group:
-        - Rmax_PL  : singly-bound state
-        - Rmax_LPL : doubly-bound state
+        two response amplitudes per Smax group. ``Rmax_PL`` is the amplitude of
+        the singly bound state and ``Rmax_LPL`` is that of the doubly bound state.
 
         Optionally, a shared cooperativity factor (sigma) can be fitted.
         Profile-RSS 95% confidence limits are reported for Kd and fitted sigma.
@@ -758,15 +757,14 @@ class KineticsFitter(KineticsFitterGeneral):
         Returns
         -------
         None
-            Updates the following instance attributes:
-            - params: The fitted parameters
-            - signal_ss_fit: The fitted steady state signals
-            - fit_params_ss: DataFrame with fitted parameters, ``Kd_min95``,
-          and ``Kd_max95``. With ``fit_sigma=True``, it also includes
-          ``sigma_min95`` and ``sigma_max95``. Unresolved endpoints are NaN.
-            - Kd_ss: The fitted intrinsic dissociation constant
-            - sigma_ss: The fitted cooperativity factor (if fit_sigma=True)
-            - Smax_upper_bound_factor: Factor to determine upper Smax bounds
+            Stores the fitted parameters in ``params`` and the fitted signals in
+            ``signal_ss_fit``. The ``fit_params_ss`` table includes ``Kd_min95``
+            and ``Kd_max95``. With ``fit_sigma=True``, it also includes
+            ``sigma_min95`` and ``sigma_max95``. Unresolved endpoints are NaN.
+
+            The fitted Kd and sigma values are available in ``Kd_ss`` and
+            ``sigma_ss``, respectively. ``Smax_upper_bound_factor`` records the
+            factor used to determine the upper amplitude bounds.
         """
         # This function contains AI-generated changes (PR #19).
 
