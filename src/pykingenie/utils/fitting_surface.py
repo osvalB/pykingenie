@@ -2116,13 +2116,36 @@ _KOFF_CI_FACTORS = (1.02, *_KD_CI_FACTORS)
 
 def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
                             *, bounds=None, best_rss=None):
-    """Find RSS threshold crossings on either side of a positive fitted parameter.
+    """Find RSS threshold crossings around a positive fitted parameter.
 
-    Each trial fixes the parameter and calls fit_fixed(value, start), which
-    returns the RSS and the refitted nuisance parameters. Reuse the nuisance
-    parameters from the nearest evaluated trial as the next starting point.
-    With no explicit bounds, search up to a factor of 10,000 in either direction.
-    A side without a bracketed crossing is NaN.
+    Refits start from the nuisance parameters of the nearest evaluated
+    trial, measured in log parameter space.
+
+    Parameters
+    ----------
+    fit_fixed : callable
+        Function called as ``fit_fixed(value, start)`` to fix the profiled
+        parameter at a trial value and refit the remaining parameters. It
+        returns the residual sum of squares (RSS) and the refitted parameters.
+    estimate : float
+        Fitted value of the profiled parameter.
+    rss_desired : float
+        RSS threshold for the interval.
+    initial_parameters : array_like
+        Starting values for the parameters that will be refitted.
+    test_factors : sequence of float
+        Increasing multipliers greater than one used to bracket the crossings.
+    bounds : tuple of float, optional
+        Lower and upper search bounds. Defaults to ``estimate / 1e4`` and
+        ``estimate * 1e4``.
+    best_rss : float, optional
+        RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
+
+    Returns
+    -------
+    lower, upper : float
+        Interval endpoints in the units of ``estimate``. A side without
+        a bracketed crossing is NaN.
     """
     limits = (np.nan, np.nan)
     if not (np.isfinite(estimate) and estimate > 0 and np.isfinite(rss_desired) and rss_desired > 0):
@@ -2138,6 +2161,24 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
     refits = {} if best_rss is None else {estimate: (best_rss, initial_parameters)}
 
     def excess(value):
+        """Evaluate the profile RSS relative to its threshold.
+
+        Parameters
+        ----------
+        value : float
+            Trial value of the profiled parameter, in its original units.
+
+        Returns
+        -------
+        float
+            RSS of the refit minus the threshold. Reuses a cached refit at the same
+            value if available.
+
+        Raises
+        ------
+        ValueError
+            If the refit returns a non-finite RSS.
+        """
         if value not in refits:
             start = initial_parameters
             if refits:
@@ -2186,7 +2227,33 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
 
 def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                            params, low_bounds, high_bounds, rate_names):
-    """Profile Kd and/or k_off using the observations and bounds of the final fit."""
+    """Profile Kd and k_off for a one-site kinetic model.
+
+    Parameters
+    ----------
+    fit_model : callable
+        Fitter with the experimental data and fit settings already supplied.
+        Accepts starting values, bounds, and the flag and value for the
+        parameter to fix. Returns fitted parameters, covariance, and
+        predictions grouped by phase.
+    signal_groups, fitted_groups : sequence of sequences of array_like
+        Observed and fitted traces grouped by phase, in matching order.
+    mask_groups : sequence of sequences of array_like or None
+        One group per phase, with a boolean mask per trace or None to include
+        every point in that phase. Only included points count toward the RSS.
+    params, low_bounds, high_bounds : array_like
+        Fitted parameters and their final lower and upper fit bounds.
+    rate_names : sequence of str
+        Names of the leading parameters in ``params`` to profile, in the
+        same order. Use ``("koff",)`` for dissociation-only fits and
+        ``("Kd", "koff")`` for fits that include association data.
+
+    Returns
+    -------
+    dict
+        Maps each requested parameter name to its lower and upper 95% RSS
+        profile endpoints. Unresolved endpoints are NaN.
+    """
     mask = _concat_masks(mask_groups, signal_groups)
     if mask is None:
         mask = slice(None)
@@ -2202,6 +2269,22 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         lower, upper = low_bounds[free], high_bounds[free]
 
         def fit_fixed(value, start):
+            """Refit the model at a fixed value of the profiled parameter.
+
+            Parameters
+            ----------
+            value : float
+                Fixed value of the profiled parameter.
+            start : array_like
+                Starting values of the free parameters, clipped to their bounds.
+
+            Returns
+            -------
+            rss : float
+                Residual sum of squares over the observations used in the fit.
+            refitted : numpy.ndarray
+                Optimized values of the free parameters, in fit order.
+            """
             refitted, _, *predictions = fit_model(
                 initial_parameters=np.clip(start, lower, upper), low_bounds=lower, high_bounds=upper,
                 **{f'fixed_{name}': True, f'{name}_value': value},
@@ -2227,9 +2310,8 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              fixed_t0=True,
                                              fixed_koff=False, koff_value=None,
                                              assoc_mask_lst=None, disso_mask_lst=None):
-    """
-    Calculate the asymmetric confidence interval for the Kd value, given a desired RSS value.
-    
+    """Calculate the Kd profile interval for a supplied RSS threshold.
+
     Parameters
     ----------
     kd_estimated : float
@@ -2247,11 +2329,11 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
     disso_time_lst : list
         List of dissociation time arrays.
     initial_parameters : list
-        Initial guess for the parameters, without the Kd value!
+        Starting values of the free parameters, excluding Kd and any fixed k_off.
     low_bounds : list
-        Lower bounds for the parameters, without the Kd value!
+        Lower bounds in the same order as ``initial_parameters``.
     high_bounds : list
-        Upper bounds for the parameters, without the Kd value!
+        Upper bounds in the same order as ``initial_parameters``.
     smax_idx : list, optional
         List of indices for the s_max parameters, used if shared_smax is True.
     shared_smax : bool, optional
@@ -2317,9 +2399,8 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              shared_smax=False,
                                              fixed_t0=True,
                                              assoc_mask_lst=None, disso_mask_lst=None):
-    """
-    Calculate the asymmetric confidence interval for the koff value, given a desired RSS value.
-    
+    """Calculate the k_off profile interval for a supplied RSS threshold.
+
     Parameters
     ----------
     koff_estimated : float
@@ -2337,11 +2418,11 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
     disso_time_lst : list
         List of dissociation time arrays.
     initial_parameters : list
-        Initial guess for the parameters, without the Kd value!
+        Starting values of the free parameters, including Kd and excluding k_off.
     low_bounds : list
-        Lower bounds for the parameters, without the Kd value!
+        Lower bounds in the same order as ``initial_parameters``.
     high_bounds : list
-        Upper bounds for the parameters, without the Kd value!
+        Upper bounds in the same order as ``initial_parameters``.
     smax_idx : list, optional
         List of indices for the s_max parameters, used if shared_smax is TRUE
     shared_smax : bool, optional

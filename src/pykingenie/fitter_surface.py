@@ -2731,16 +2731,35 @@ class KineticsFitter(KineticsFitterGeneral):
 
     @update_fit_result
     def calculate_ci95(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
-        """Calculate asymmetric 95% RSS-profile limits for one-site kinetic fits.
+        """Calculate asymmetric 95% RSS-profile limits for the active kinetic fit.
 
-        Association-only and joint association/dissociation fits have rows
-        for Kd and k_off. Dissociation-only fits have a row for k_off. A side
-        without a threshold crossing within the fitted bounds is NaN.
+        Parameters
+        ----------
+        shared_smax : bool, optional
+            Whether the fit shares Smax across traces. Defaults to the active
+            fit's setting.
+        fixed_t0 : bool, optional
+            Whether the fit fixes the start time. Defaults to the active fit's
+            setting.
+        fit_ktr : bool, optional
+            Whether the fit includes a mass transport parameter. Defaults to
+            the active fit's setting.
 
-        Optional shared_smax, fixed_t0, and fit_ktr arguments are checked
-        against the active fit for backward compatibility. Results are stored
-        in fit_params_kinetics_ci95. Unsupported fits, including mass
-        transport, get an empty table.
+        Returns
+        -------
+        None
+            Stores a table in ``fit_params_kinetics_ci95`` with the columns
+            ``Parameter``, ``95% CI lower``, and ``95% CI upper``. Association-only
+            and joint association/dissociation fits have rows for Kd (µM) and
+            k_off (1/s). Dissociation-only fits have a row for k_off. Unresolved
+            endpoints are NaN. Unsupported fits, including mass transport,
+            get an empty table.
+
+        Raises
+        ------
+        ValueError
+            If a supplied setting differs from the corresponding setting of
+            the active fit.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
