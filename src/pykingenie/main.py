@@ -504,7 +504,8 @@ class KineticsAnalyzer:
         assoc_all      =  []
         baseline_all   =  []
         cycles_all     =  []
-        at_acquisition_start = []
+        acquisitions   = []
+        transitions    = []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -555,18 +556,17 @@ class KineticsAnalyzer:
 
             cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
             cycle_start = getattr(experiment, '_association_cycle_start', None)
-            first_step = None
-            if pd.notna(cycle):
-                cycles_all.append((exp, cycle))
-            elif cycle_start is not None:
-                start = cycle_start(loading_loc, analyte_loc, replicate)
-                cycles_all.append((exp, sensor, start) if start is not None else None)
-                if start is not None:
-                    step = experiment._association_step_index(loading_loc, analyte_loc, replicate)
-                    first_step = step == start
-            else:
-                cycles_all.append(None)
-            at_acquisition_start.append(first_step)
+            start = cycle_start(loading_loc, analyte_loc, replicate) if cycle_start is not None else None
+            acquisition = (exp, sensor, start) if start is not None else None
+            cycles_all.append((exp, cycle) if pd.notna(cycle) else acquisition)
+            step, transition = None, None
+            if acquisition is not None:
+                step = experiment._association_step_index(loading_loc, analyte_loc, replicate)
+                get_transition = getattr(experiment, '_sck_transition', None)
+                if step > start and get_transition is not None:
+                    transition = get_transition(sensor, step)
+            acquisitions.append((acquisition, step))
+            transitions.append(transition)
 
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
@@ -602,26 +602,42 @@ class KineticsAnalyzer:
             cycle_id = [cycle_indices.get(cycles_all[i]) for i in ids] if cycle_indices else None
 
             initial_state_traces = []
+            cycle_transitions = [None] * len(ids)
             if cycle_indices:
-                first_positive_time = {}
-                complete_cycles = set()
-                for row, concentration in sample_rows['Concentration_micromolar'].items():
+                previous_positive = {}
+                last_positive = {}
+                acquisition_starts = set()
+                for row in sorted(sample_rows.index, key=sort_key):
                     cycle = cycles_all[row]
                     if cycle not in cycle_indices:
                         continue
-                    if at_acquisition_start[row]:
-                        complete_cycles.add(cycle)
-                    if concentration > 0:
-                        time = time_assoc_all[row][0]
-                        first_positive_time[cycle] = min(first_positive_time.get(cycle, np.inf), time)
+                    acquisition, step = acquisitions[row]
+                    if cycle == acquisition and step == acquisition[-1]:
+                        acquisition_starts.add(cycle)
+                    if sample_rows.at[row, 'Concentration_micromolar'] > 0:
+                        previous_positive[row] = last_positive.get(cycle)
+                        last_positive[cycle] = row
 
                 for index, row in enumerate(ids):
-                    current = cycle_id[index]
-                    if current is None or (index and current == cycle_id[index - 1]):
-                        continue
                     cycle = cycles_all[row]
-                    missing_prefix = at_acquisition_start[row] is False and cycle not in complete_cycles
-                    if missing_prefix or time_assoc_all[row][0] > first_positive_time[cycle]:
+                    if cycle is None:
+                        continue
+                    acquisition, step = acquisitions[row]
+                    if not index or cycle_id[index] != cycle_id[index - 1]:
+                        missing_prefix = (cycle == acquisition and cycle not in acquisition_starts
+                                          and step > acquisition[-1])
+                        if missing_prefix or previous_positive[row] is not None:
+                            initial_state_traces.append(index)
+                        continue
+
+                    previous_row = ids[index - 1]
+                    previous_acquisition, previous_step = acquisitions[previous_row]
+                    if acquisition is not None and acquisition == previous_acquisition:
+                        if step == previous_step + 2:
+                            cycle_transitions[index] = transitions[row]
+                        elif step > previous_step + 2:
+                            initial_state_traces.append(index)
+                    elif previous_positive[row] != previous_row:
                         initial_state_traces.append(index)
 
             fit = KineticsFitter(
@@ -638,6 +654,7 @@ class KineticsAnalyzer:
                 dissociation_baselines=[baseline_all[i] for i in ids],
                 cycle_id=cycle_id,
                 initial_state_traces=initial_state_traces,
+                cycle_transitions=cycle_transitions if any(cycle_transitions) else None,
             )
 
             fit.get_steady_state()

@@ -69,6 +69,16 @@ cycle. The fit and RSS profile use only retained observations. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
+For consecutive injections in a recorded SCK cycle, the model carries binding
+state through a sampling gap using the recorded switch time. It evaluates the
+dissociation up to the switch and the next association from that switch. Only
+measured points enter the residuals. If an entire injection is omitted, the
+next retained injection gets a new starting-state estimate. RSS and
+leave-one-out refits use the same rules. If the injection order is recorded
+but the switch time is unavailable, the first measured association time is
+used as the switch. Without recorded injection order, the fitter uses its
+existing timing heuristic.
+
 .. _surface-prefit-qc:
 
 Pre-fit QC

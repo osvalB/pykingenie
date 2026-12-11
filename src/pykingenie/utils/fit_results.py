@@ -37,6 +37,10 @@ def fitting_data_fingerprint(fitter):
     if cycle_id is not None:
         digest.update(b'cycle_id')
         digest.update(repr(tuple(cycle_id)).encode('utf-8'))
+    cycle_transitions = getattr(fitter, 'cycle_transitions', None)
+    if cycle_transitions is not None:
+        digest.update(b'cycle_transitions')
+        digest.update(repr(cycle_transitions).encode('utf-8'))
     initial_state_traces = getattr(fitter, 'initial_state_traces', ())
     if initial_state_traces:
         digest.update(b'initial_state_traces')

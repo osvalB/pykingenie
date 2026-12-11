@@ -477,3 +477,15 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         self.fns = [str(file)]
         self.create_unique_sensor_names()
         self.traces_loaded = True
+
+    def _association_start_time(self, sensor, step):
+        # Unlike the aggregate steps table, the import metadata also retains
+        # each curve's boundaries when the sensor clocks differ.
+        per_curve = self.exp_info.get("association_start_seconds_by_curve", {})
+        times = per_curve.get(self.sensor_names[sensor])
+        if times is None and per_curve:
+            times = next((per_curve.get(name) for i, name in enumerate(self.sensor_names)
+                          if self.xs[i] is self.xs[sensor] and name in per_curve), None)
+        if times is not None:
+            return times[(step - 1) // 2]
+        return super()._association_start_time(sensor, step)

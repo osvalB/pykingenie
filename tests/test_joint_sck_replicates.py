@@ -54,7 +54,7 @@ def _bivalent(scale):
     return assoc, disso, (0.0, 0.0)
 
 
-def _experiment(tmp_path, case, scales=SCALES):
+def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None):
     concentrations = [0.25, 0.5, 2.0, 8.0, 16.0] if case == 'bivalent_analyte' else CONCS
     starts = 40 + np.arange(len(concentrations)) * (T_ASSOC + T_DISSO)
     ends = starts + T_ASSOC
@@ -62,7 +62,7 @@ def _experiment(tmp_path, case, scales=SCALES):
     time_assoc = np.arange(0, T_ASSOC, step)
     columns = []
     rng = np.random.default_rng(20)
-    for scale in scales:
+    for scale, offset in zip(scales, clock_offsets or (0,) * len(scales)):
         if case == 'bivalent_analyte':
             assoc, disso, state = _bivalent(scale)
             scale = 1.0
@@ -73,19 +73,32 @@ def _experiment(tmp_path, case, scales=SCALES):
         for index, concentration in enumerate(concentrations):
             signal, state = assoc(time_assoc, concentration, state)
             phases.append(signal)
-            time_disso = np.arange(0, T_DISSO_END if index == len(concentrations) - 1 else T_DISSO, step)
+            last = index == len(concentrations) - 1
+            time_disso = np.arange(0, (T_DISSO_END if last else T_DISSO) + step, step)
             signal, state = disso(time_disso, state)
-            phases.append(signal)
+            # The state at the recorded switch is carried into the next injection.
+            phases.append(signal[:-1])
         signal = np.concatenate(phases) * scale
         signal += rng.normal(0, 0.0003 * max(1, signal.max()), signal.size)
-        columns.extend([np.arange(signal.size) * step, signal])
+        time = np.arange(signal.size) * step
+        if sparse:
+            keep = np.ones(time.size, dtype=bool)
+            for start in starts[1:]:
+                keep &= (time < start - 2 * step) | (time >= start + 2 * step)
+            time, signal = time[keep], signal[keep]
+        columns.extend([time + offset, signal])
 
     path = tmp_path / "replicates.txt"
     np.savetxt(path, np.column_stack(columns), delimiter="\t",
                header="\t".join(f"{name}_{axis}" for name in SENSORS for axis in "XY"), comments="")
     experiment = SprTextExperiment("replicates")
+    if clock_offsets is not None:
+        start_times = {sensor: (starts + offset).tolist() for sensor, offset in zip(SENSORS, clock_offsets)}
+        end_times = {sensor: (ends + offset).tolist() for sensor, offset in zip(SENSORS, clock_offsets)}
+    else:
+        start_times, end_times = starts.tolist(), ends.tolist()
     experiment.read_file(path, single_cycle=True, sample_id="sample",
-                         association_start=starts.tolist(), association_end=ends.tolist(),
+                         association_start=start_times, association_end=end_times,
                          concentrations=concentrations)
     experiment.align_association()
     analyzer = KineticsAnalyzer()
@@ -193,16 +206,37 @@ def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
 
 @pytest.mark.parametrize("region", ["association", "joint"])
 @pytest.mark.parametrize("trim_time", [0, 4])
-def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, region, trim_time):
-    analyzer = _experiment(tmp_path, "one_to_one")
+def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, monkeypatch, region, trim_time):
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=True)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=trim_time)
     fitter = analyzer.fittings["sample"]
 
     if region == "association":
         fitter.fit_one_site_association(shared_smax=True)
+        solver_name = "fit_one_site_association"
     else:
         fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+        solver_name = "fit_one_site_assoc_and_disso"
+    solver = getattr(surface, solver_name)
+    tested = []
+
+    def record_refit(*args, **kwargs):
+        omitted = len(tested)
+        expected = list(fitter.cycle_transitions)
+        del expected[omitted]
+        if omitted < len(expected):
+            expected[omitted] = None
+        assert kwargs["cycle_transitions"] == tuple(expected)
+        if omitted + 1 < len(fitter.cycle_id) and fitter.cycle_id[omitted] == fitter.cycle_id[omitted + 1]:
+            assert kwargs["guess_s0_at"] == (omitted,)
+        else:
+            assert "guess_s0_at" not in kwargs
+        tested.append(omitted)
+        return solver(*args, **kwargs)
+
+    monkeypatch.setattr(surface, solver_name, record_refit)
     fitter.calc_leave_one_out_errors()
+    assert len(tested) == len(fitter.cycle_id)
 
     # Omitting the first injection of any cycle leaves a nonzero initial
     # signal at the next injection. Its state must come from the observations.
@@ -262,9 +296,11 @@ def test_cycle_aware_association_requires_dissociation_times():
     ("bivalent_analyte", "fit_bivalent_analyte_assoc_and_disso"),
 ])
 def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatch, case, solver_name):
-    analyzer = _experiment(tmp_path, case)
+    analyzer = _experiment(tmp_path, case, sparse=True, clock_offsets=(0, 4, 8))
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=4)
     fitter = analyzer.fittings["sample"]
+    assert fitter.cycle_transitions == (None, *((6.0, 4.0),) * 4) * 3
+    assert fitter.initial_state_traces == ()
 
     # A reset to a nonzero time cannot identify the cycle start from timing alone.
     fitter.time_assoc_lst = [time + 20 for time in fitter.time_assoc_lst]
@@ -287,6 +323,7 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
 
     def record_refit(*args, **kwargs):
         assert kwargs["cycle_id"] == fitter.cycle_id
+        assert kwargs["cycle_transitions"] == fitter.cycle_transitions
         result = original(*args, **kwargs)
         starts = np.array([trace[0] for trace in result[2]])
         np.testing.assert_allclose(starts[first_steps], 0, atol=1e-8)
@@ -376,7 +413,7 @@ def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selectio
             fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
             fitter.disso_lst, fitter.time_disso_lst, fitter.params, fitter.low_bounds, fitter.high_bounds,
             smax_idx=fitter.smax_id, shared_smax=shared_smax, cycle_id=fitter.cycle_id,
-            guess_s0_at=fitter.initial_state_traces,
+            cycle_transitions=fitter.cycle_transitions, guess_s0_at=fitter.initial_state_traces,
             s0_guesses=[None] * len(fitter.assoc_lst),
         )
         np.testing.assert_allclose(refitted, fitter.signal_assoc_fit, atol=1e-8)
@@ -460,3 +497,80 @@ def test_omitting_only_a_leading_blank_preserves_empty_sck_start(tmp_path):
     analyzer.generate_fittings(data)
 
     assert analyzer.fittings["sample"].initial_state_traces == ()
+
+
+@pytest.mark.parametrize("selection", ["inferred", "prefiltered", "table_only"])
+def test_sparse_sck_does_not_chain_across_an_omitted_middle_injection(tmp_path, selection):
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=True)
+    data = analyzer.combined_ligand_conc_df.copy()
+    concentration = next(name for name in data if "[Analyte]" in name)
+    data.loc[(data["Sensor"] == SENSORS[0]) & (data[concentration] == CONCS[1]), "Select"] = False
+    if selection == "prefiltered":
+        data = data[data["Select"]]
+    elif selection == "table_only":
+        raw = analyzer.experiments["replicates"]
+        analyzer.add_experiment(SimpleNamespace(get_step_xy=raw.get_step_xy), "replicates")
+        data["Cycle_ID"] = data["Sensor"]
+    analyzer.generate_fittings(data)
+    fitter = analyzer.fittings["sample"]
+
+    assert fitter.initial_state_traces == (1,)
+    if selection == "table_only":
+        assert fitter.cycle_transitions is None
+    else:
+        assert fitter.cycle_transitions[:3] == (None, None, (6.0, 4.0))
+    fitter.fit_one_site_assoc_and_disso()
+    assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.003)
+    assert fitter.Kd == pytest.approx(KD, rel=0.02)
+
+
+def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(tmp_path):
+    analyzer = _experiment(tmp_path, "bivalent_analyte", sparse=True)
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    fitter = analyzer.fittings["sample"]
+
+    assert fitter.cycle_transitions[1] == (6.0, 4.0)
+    assert fitter.initial_state_traces == ()
+    fitter.fit_bivalent_analyte_assoc_and_disso(
+        ka2_rmax_values=[0.01, 0.1, 1.0], kd2_factors=[1.0], koff1_factors=[1.0, 10.0],
+    )
+    assert fitter.Kd1 == pytest.approx(BIVALENT_TRUTH["Kd1"], rel=0.02)
+    assert fitter.assoc_lst[1][0] > 4.0
+    assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.04)
+    assert [len(s) for s in fitter.signal_assoc_fit] == [len(s) for s in fitter.assoc_lst]
+    assert [len(s) for s in fitter.signal_disso_fit] == [len(s) for s in fitter.disso_lst]
+    fitter.calc_leave_one_out_errors()
+    assert len(fitter.Kd1_loo) == len(fitter.cycle_id)
+    np.testing.assert_allclose(fitter.Kd1_loo, BIVALENT_TRUTH["Kd1"], rtol=0.02)
+    fitter.cycle_transitions = None
+    with pytest.raises(ValueError, match="Fitting data have changed"):
+        fitter.validate_fit_result()
+
+
+@pytest.mark.parametrize(("cycles", "transitions", "error"), [
+    (None, (None, (6.0, 4.0)), "cycle_id is required"),
+    ((0, 0), (None,), "one entry per association trace"),
+    ((0, 1), (None, (6.0, 4.0)), "preceding trace in the same cycle"),
+])
+def test_recorded_transitions_cannot_cross_cycle_boundaries(cycles, transitions, error):
+    assoc = [np.array([0, 1]), np.array([14, 15])]
+    disso = [np.array([2, 4]), np.array([16, 17])]
+    with pytest.raises(ValueError, match=error):
+        association_state_flags(assoc, disso, cycles, cycle_transitions=transitions)
+
+
+def test_sck_transition_timing_for_derived_sensor_and_unavailable_boundary(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=True, clock_offsets=(0, 4, 8))
+    experiment = analyzer.experiments["replicates"]
+    experiment.align_association(sensor_names=[SENSORS[1]], inplace=False)
+    derived = experiment.sensor_names[-1]
+    assert experiment._sck_transition(derived, 3) == (6.0, 4.0)
+
+    # The source still records the injection order when a switch time is unavailable.
+    experiment.exp_info.pop("association_start_seconds_by_curve")
+    experiment.df_steps = experiment.df_steps.drop(columns="Start")
+    assert experiment._sck_transition(derived, 3) == (10.0, 0.0)
+
+    # A reset between trace clocks gives no defensible elapsed time.
+    experiment.xs[-1][3] = experiment.xs[-1][3] - 20
+    assert experiment._sck_transition(derived, 3) == (0.0, 0.0)

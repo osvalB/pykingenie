@@ -235,7 +235,7 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     return continuos
 
 
-def association_state_flags(assoc_times, disso_times, cycle_id=None):
+def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_transitions=None):
     """Identify associations starting empty and those continuing a prior step.
 
     Parameters
@@ -245,6 +245,10 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None):
     cycle_id : sequence, optional
         Consecutive injections share a cycle ID. None marks an independent
         injection. Without IDs, use the historical timing rules.
+    cycle_transitions : sequence, optional
+        One entry per trace. A (dissociation tail, association head) pair
+        confirms adjacency to the preceding trace in the same cycle. With
+        None, use the timing heuristic for that transition.
 
     Returns
     -------
@@ -255,6 +259,8 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None):
     """
     continuous = np.asarray(detect_time_list_continuos(assoc_times, disso_times), dtype=bool)
     if cycle_id is None:
+        if cycle_transitions is not None:
+            raise ValueError("cycle_id is required with recorded transitions.")
         starts = np.asarray([i == 0 or time[0] < 2 for i, time in enumerate(assoc_times)],
                             dtype=bool)
         return continuous & starts, continuous & ~starts
@@ -272,6 +278,13 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None):
                 raise ValueError("Injections with the same cycle_id must be consecutive.")
             seen.add(current)
         previous = current
+    if cycle_transitions is not None:
+        if len(cycle_transitions) != len(cycle_id):
+            raise ValueError("cycle_transitions must have one entry per association trace.")
+        recorded = np.asarray([transition is not None for transition in cycle_transitions])
+        if np.any(recorded & starts):
+            raise ValueError("Recorded transitions require a preceding trace in the same cycle.")
+        continuous |= recorded
     return starts, continuous & ~starts
 
 

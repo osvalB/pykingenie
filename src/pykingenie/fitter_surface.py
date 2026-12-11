@@ -125,9 +125,10 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
     return *selected, remapped_ids, retained_groups
 
 
-def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None):
+def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None, cycle_transitions=None):
     """Find omissions whose successor needs a new starting state at the vacated index."""
-    _, chained = association_state_flags(assoc_times, disso_times, cycle_id)
+    _, chained = association_state_flags(
+        assoc_times, disso_times, cycle_id, cycle_transitions=cycle_transitions)
     return {i - 1 for i in np.flatnonzero(chained)}
 
 
@@ -203,11 +204,13 @@ class KineticsFitter(KineticsFitterGeneral):
     steady_state_excluded = ()
     cycle_id = None
     initial_state_traces = ()
+    cycle_transitions = None
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
                  smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
-                 dissociation_baselines=None, cycle_id=None, initial_state_traces=()):
+                 dissociation_baselines=None, cycle_id=None, initial_state_traces=(),
+                 cycle_transitions=None):
         """
         Initialize the KineticsFitter class.
         
@@ -232,8 +235,8 @@ class KineticsFitter(KineticsFitterGeneral):
         trim_time : float, optional
             Time, in seconds from the first point of each association and each
             dissociation, left out of the kinetic fits, their errors and
-            confidence intervals. The models still start at the first point of
-            each step, so the fitted parameters are not shifted. Default is 0
+            confidence intervals. Trimming does not move the modeled phase
+            boundaries. Default is 0
             (every point is fitted).
         dissociation_baselines : list, optional
             A (reference response, recorded) pair for each dissociation with a
@@ -248,6 +251,9 @@ class KineticsFitter(KineticsFitterGeneral):
         initial_state_traces : sequence of int, optional
             Zero-based indices whose preceding injections were excluded.
             Estimate their starting state from the retained association.
+        cycle_transitions : sequence, optional
+            Each entry is None or the (dissociation tail, association head)
+            in seconds at a recorded transition from the preceding injection.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -265,6 +271,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.time_disso_lst   = time_diss_lst
         self.cycle_id = tuple(cycle_id) if cycle_id is not None else None
         self.initial_state_traces = tuple(initial_state_traces)
+        self.cycle_transitions = tuple(cycle_transitions) if cycle_transitions is not None else None
         if self.cycle_id is not None and len(self.cycle_id) != len(time_assoc_lst):
             raise ValueError("cycle_id must have one entry per association trace.")
         self.is_single_cycle = (
@@ -322,13 +329,30 @@ class KineticsFitter(KineticsFitterGeneral):
                 traces.add(omitted)
         return {parameter: tuple(sorted(traces))} if traces else {}
 
+    def _cycle_fit_options(self, omitted):
+        if self.cycle_id is None:
+            return {}
+        if omitted is None:
+            options = {'cycle_id': self.cycle_id}
+            if self.cycle_transitions is not None:
+                options['cycle_transitions'] = self.cycle_transitions
+            return options
+
+        options = {'cycle_id': self.cycle_id[:omitted] + self.cycle_id[omitted + 1:]}
+        if self.cycle_transitions is not None:
+            transitions = list(self.cycle_transitions)
+            del transitions[omitted]
+            if omitted < len(transitions):
+                # The next trace can no longer use the omitted dissociation.
+                transitions[omitted] = None
+            options['cycle_transitions'] = tuple(transitions)
+        return options
+
     def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *,
                            state_parameter='fit_initial_state_at', restart=False):
         """Return the point masks, cycle IDs and starting-state setup for a joint refit."""
         options = self._fit_masks(time_assoc_lst, time_disso_lst)
-        if self.cycle_id is not None:
-            options['cycle_id'] = self.cycle_id if omitted is None else (
-                self.cycle_id[:omitted] + self.cycle_id[omitted + 1:])
+        options.update(self._cycle_fit_options(omitted))
         options.update(self._initial_state_options(state_parameter, omitted, restart))
         return options
 
@@ -337,8 +361,7 @@ class KineticsFitter(KineticsFitterGeneral):
         options = {'mask_lst': trim_masks(time_assoc_lst, self.trim_time)}
         if self.cycle_id is not None and time_disso_lst is not None:
             options['disso_time_lst'] = time_disso_lst
-            options['cycle_id'] = self.cycle_id if omitted is None else (
-                self.cycle_id[:omitted] + self.cycle_id[omitted + 1:])
+            options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
         return options
 
@@ -1124,7 +1147,7 @@ class KineticsFitter(KineticsFitterGeneral):
         state_refits = set()
         if self.cycle_id is not None and self.time_disso_lst is not None:
             state_refits = _loo_state_refit_indices(
-                self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+                self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         # Iterate over replicates that may share Smax ID
         for i in range(len(self.assoc_lst)):
@@ -1669,7 +1692,7 @@ class KineticsFitter(KineticsFitterGeneral):
         state_refits = set()
         if fit_ktr or self.cycle_id is not None:
             state_refits = _loo_state_refit_indices(
-                self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+                self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         # Iterate over replicates that may share Smax ID
         for i in range(len(self.assoc_lst)):
@@ -2022,7 +2045,8 @@ class KineticsFitter(KineticsFitterGeneral):
         fit_sigma = self.fit_sigma
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+        state_refits = _loo_state_refit_indices(
+            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         Kd_loo = []
         k_off_loo = []
@@ -2438,7 +2462,8 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd2_loo = []
         k_off2_loo = []
         fraction_site1_loo = []
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+        state_refits = _loo_state_refit_indices(
+            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         for i in range(len(self.assoc_lst)):
 
@@ -2788,7 +2813,8 @@ class KineticsFitter(KineticsFitterGeneral):
         names = ['Kd1', 'k_off1', 'k_a2', 'k_d2']
         columns = ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]']
         estimates = {name: [] for name in names}
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+        state_refits = _loo_state_refit_indices(
+            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         for i in range(len(self.assoc_lst)):
             temp_time_assoc_lst = remove_at(copy.deepcopy(self.time_assoc_lst), i)
@@ -2862,8 +2888,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
         Notes
         -----
-        Refits use the original point masks and cycle IDs when recorded.
-        They carry binding state within a cycle and reset it for each
+        Refits use the original masks, cycle IDs, and recorded transition
+        times. They carry binding state within a cycle and reset it for each
         independent replicate using its fitted starting-state setup when
         earlier injections were excluded. The RSS profile uses the original bounds
         for each profiled parameter.
@@ -2993,6 +3019,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     self.time_assoc_lst, self.assoc_lst, self.time_disso_lst,
                     assoc_mask_lst=options['assoc_mask_lst'], cycle_id=options.get('cycle_id'),
                     guess_s0_at=options.get('guess_s0_at'),
+                    cycle_transitions=options.get('cycle_transitions'),
                 )
                 fit_options = {'s0_guesses': s0_guesses}
 
@@ -3312,7 +3339,8 @@ class KineticsFitter(KineticsFitterGeneral):
         signal_ratio_loo = []
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.cycle_id)
+        state_refits = _loo_state_refit_indices(
+            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         for i in range(len(self.assoc_lst)):
 
