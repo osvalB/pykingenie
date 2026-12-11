@@ -234,6 +234,47 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
 
     return continuos
 
+
+def association_state_flags(assoc_times, disso_times, cycle_id=None):
+    """Identify associations starting empty and those continuing a prior step.
+
+    Parameters
+    ----------
+    assoc_times, disso_times : sequence of array_like
+        Acquisition times for each association and dissociation, in trace order.
+    cycle_id : sequence, optional
+        Consecutive injections share a cycle ID. None marks an independent
+        injection. Without IDs, use the historical timing rules.
+
+    Returns
+    -------
+    starts_empty, chained : numpy.ndarray
+        Boolean flags for starting from zero and for carrying the preceding
+        dissociation's state. A trace with neither flag needs a model-specific
+        initial state.
+    """
+    continuous = np.asarray(detect_time_list_continuos(assoc_times, disso_times), dtype=bool)
+    if cycle_id is None:
+        starts = np.asarray([i == 0 or time[0] < 2 for i, time in enumerate(assoc_times)],
+                            dtype=bool)
+        return continuous & starts, continuous & ~starts
+
+    if len(cycle_id) != len(assoc_times):
+        raise ValueError("cycle_id must have one entry per association trace.")
+
+    seen = set()
+    starts = np.empty(len(cycle_id), dtype=bool)
+    previous = None
+    for index, current in enumerate(cycle_id):
+        starts[index] = current is None or current != previous
+        if starts[index] and current is not None:
+            if current in seen:
+                raise ValueError("Injections with the same cycle_id must be consecutive.")
+            seen.add(current)
+        previous = current
+    return starts, continuous & ~starts
+
+
 def find_loading_column(df, step_number):
     """
     Find the loading column before the given step number.

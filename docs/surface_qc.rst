@@ -10,6 +10,13 @@ QC classifies the active kinetic fit for a dataset. The same QC thresholds apply
 to all surface binding models, including 1:1, mass transport, induced fit,
 two-site models, heterogeneous ligand, and bivalent analyte.
 
+Pre-fit and post-fit QC are enabled by default. The analyzer accepts
+``PreFitQCConfig`` and ``PostFitQCConfig`` objects at initialization.
+Use ``set_prefit_qc()`` and ``set_postfit_qc()`` to change the settings.
+Pass ``False`` for either stage at initialization or to its setter to
+disable that stage. The corresponding classification method then
+returns an empty dictionary. The rules below use the default settings.
+
 What counts as a curve
 ----------------------
 
@@ -19,16 +26,18 @@ Injections or replicates at the same concentration count separately. A phase
 is the association or dissociation of one curve. Curve and trace numbers in QC
 tables start at 1 and follow the order stored on the fitter.
 
-``generate_fittings()`` groups the selected rows by sample, keeps only positive
-concentrations, and orders the curves by association start time. It creates no
-fitter for a sample with zero qualifying curves.
+``generate_fittings()`` groups the selected rows by sample and keeps only positive
+concentrations. It groups curves by supplied or inferred cycle ID and orders
+injections within each cycle by association start time. Without cycle IDs,
+it sorts all curves by association start time. It creates no fitter for a
+sample with zero qualifying curves.
 
 How the fitter selects MCK or SCK rules
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The fitter's ``is_single_cycle`` flag selects which rules apply to the existing
-set of curves. A generated fitter sets the flag using the curve selection and
-the association start times.
+set of curves. A generated fitter sets the flag using cycle IDs, curve
+selection, and association start times.
 
 .. list-table::
    :header-rows: 1
@@ -36,17 +45,19 @@ the association start times.
 
    * - Input
      - Mode used by QC
+   * - Generated fitter with at least one supplied or inferred cycle ID
+     - SCK.
    * - Generated fitter with exactly one qualifying curve in the selection
      - SCK rules for that curve, including a curve from an MCK experiment.
-   * - Generated fitter with two or more selected curves and any association
-       start time strictly greater than 1 second
+   * - Generated fitter without cycle IDs, two or more selected curves, and any
+       association start time strictly greater than 1 second
      - SCK.
-   * - Generated fitter with two or more selected curves and all association
-       start times at or below 1 second
+   * - Generated fitter without cycle IDs, two or more selected curves, and all
+       association start times at or below 1 second
      - MCK.
    * - Fitter constructed directly with ``KineticsFitter(...)``
-     - The supplied ``is_single_cycle`` value. Its default is ``False`` (MCK),
-       including for one curve.
+     - SCK if ``is_single_cycle=True`` or at least one curve has a cycle ID.
+       Otherwise MCK, including for one curve.
 
 The start times in this table are the times passed to the fitter after import.
 Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
@@ -208,9 +219,10 @@ or are skipped, the result is ``kinetics_possible``.
    unadjusted ``median(high(t) - low(t))``. SCK always returns
    ``not_evaluated`` for dose order.
 
-4. **Rising dissociation.** In MCK, select all highest-dose curves. In SCK,
-   select all curves tied for the latest finite association start time
-   across the fitter. A selected curve must have an evaluable equilibrium
+4. **Rising dissociation.** In MCK, select all highest-dose curves. In SCK
+   with cycle IDs, select the final injection of each cycle. Without cycle
+   IDs, select all curves tied for the latest finite association start time.
+   A selected curve must have an evaluable equilibrium
    flag (``pass`` or ``warn``), finite dissociation responses, and a finite,
    strictly increasing 1-D dissociation time array matching its response array. Require at least
    six dissociation samples overall and at least three samples in each of
@@ -310,6 +322,11 @@ fitters even with ``force=True``.
 
 Post-fit QC for kinetics
 ------------------------
+
+By default, ``submit_kinetics_fitting()`` runs post-fit QC after a
+successful surface fit and stores its verdict in ``postfit_qc_results``.
+A fit that converges stays on the successful list even if the verdict is
+``fail``.
 
 ``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
 fit with a stored kinetic parameter-bounds table. Fitters without such a
