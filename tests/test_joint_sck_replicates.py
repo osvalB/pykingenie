@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from pykingenie import KineticsAnalyzer, SprTextExperiment
+import pykingenie.fitter_surface as surface
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import fit_one_site_association
 from pykingenie.utils.processing import association_state_flags
@@ -248,3 +249,88 @@ def test_cycle_aware_association_requires_dissociation_times():
             [time], [time], [1.0], [KD, KOFF, SMAX], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0],
             cycle_id=[0],
         )
+
+
+
+@pytest.mark.parametrize(("case", "solver_name"), [
+    ("one_to_one", "fit_one_site_assoc_and_disso"),
+    ("association", "fit_one_site_association"),
+    ("one_to_one_mtl", "fit_one_site_assoc_and_disso_ktr"),
+    ("one_to_one_if_variable_signal", "fit_induced_fit_sites_assoc_and_disso"),
+    ("two_to_one_cooperative", "fit_two_site_assoc_and_disso"),
+    ("heterogeneous_ligand", "fit_two_site_heterogeneous_ligand_assoc_and_disso"),
+    ("bivalent_analyte", "fit_bivalent_analyte_assoc_and_disso"),
+])
+def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatch, case, solver_name):
+    analyzer = _experiment(tmp_path, case)
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=4)
+    fitter = analyzer.fittings["sample"]
+
+    # A reset to a nonzero time cannot identify the cycle start from timing alone.
+    fitter.time_assoc_lst = [time + 20 for time in fitter.time_assoc_lst]
+    fitter.time_disso_lst = [time + 20 for time in fitter.time_disso_lst]
+    if case == "association":
+        fit_options = {"fitting_region": "association"}
+    elif case == "bivalent_analyte":
+        fit_options = {"fitting_model": "bivalent_analyte"}
+    else:
+        fit_options = CASES.get(case, {}).get("fit", {})
+    successful, failed = analyzer.submit_kinetics_fitting(
+        shared_smax=True, compute_k_obs=False, force=True, **fit_options,
+    )
+    assert successful == [fitter] and not failed
+
+    cycle_ids = np.asarray(fitter.cycle_id)
+    first_steps = np.r_[True, cycle_ids[1:] != cycle_ids[:-1]]
+    original = getattr(surface, solver_name)
+    trials = []
+
+    def record_refit(*args, **kwargs):
+        assert kwargs["cycle_id"] == fitter.cycle_id
+        result = original(*args, **kwargs)
+        starts = np.array([trace[0] for trace in result[2]])
+        np.testing.assert_allclose(starts[first_steps], 0, atol=1e-8)
+        assert np.any(starts[~first_steps] > 0)
+        trials.append(result[0])
+        return result
+
+    monkeypatch.setattr(surface, solver_name, record_refit)
+    analyzer.calculate_asymmetric_error()
+
+    assert trials
+    ci = fitter.fit_params_kinetics_ci95
+    assert np.isfinite(ci[["95% CI lower", "95% CI upper"]]).any().any()
+    assert fitter.fit_results[fitter.active_fit_result]["fit_params_kinetics_ci95"].equals(ci)
+
+
+def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch):
+    analyzer = _experiment(tmp_path, "one_to_one", scales=(1.0, 1.0, 1.0))
+    selected = analyzer.combined_ligand_conc_df.copy()
+    selected["Cycle_ID"] = selected["Sensor"].map(dict(zip(SENSORS, ("first", "second", "third"))))
+    selected["Smax_ID"] = 14
+    analyzer.generate_fittings(selected, trim_time=4)
+    fitter = analyzer.fittings["sample"]
+    fitter.time_assoc_lst = [time + 20 for time in fitter.time_assoc_lst]
+    fitter.time_disso_lst = [time + 20 for time in fitter.time_disso_lst]
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    cap = fitter.params[-1]
+    fitter.high_bounds[-1] = cap
+
+    original = surface.fit_one_site_assoc_and_disso
+    reference_caps, trial_caps = [], []
+
+    def record_refit(*args, **kwargs):
+        assert kwargs["cycle_id"] == fitter.cycle_id
+        caps = trial_caps if kwargs.get("fixed_Kd") or kwargs.get("fixed_koff") else reference_caps
+        caps.append(kwargs["high_bounds"][-1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(surface, "fit_one_site_assoc_and_disso", record_refit)
+    fitter.calculate_ci95()
+
+    assert reference_caps == [5 * cap]
+    assert trial_caps and all(bound == 5 * cap for bound in trial_caps)
+    assert fitter.high_bounds[-1] == cap
+    ci = fitter.fit_params_kinetics_ci95
+    assert np.all(ci["95% CI lower"] < [fitter.Kd, fitter.k_off])
+    assert np.all(ci["95% CI upper"] > [fitter.Kd, fitter.k_off])

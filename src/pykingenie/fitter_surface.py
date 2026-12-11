@@ -2817,7 +2817,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
         Notes
         -----
-        The RSS profile uses the original bounds for each profiled parameter.
+        Refits use the original point masks and cycle IDs when recorded.
+        They carry binding state within a cycle and reset it for each
+        independent replicate. The RSS profile uses the original bounds
+        for each profiled parameter.
         When a response amplitude reaches its bound, the profile retries with
         amplitude bounds expanded by factors of 5, 50, and up to 1000. Each
         retry refits its RSS reference, so the reference parameters can differ
