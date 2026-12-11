@@ -250,11 +250,19 @@ class KineticsAnalyzer:
         columns_to_convert     = ["Analyte_location", "Loading_location", "Replicate"]
         df[columns_to_convert] = df[columns_to_convert].apply(lambda col: col.astype(int))
 
-        # For each combination of SampleID, Experiment, and Replicate, create a unique ID
-        df['Smax_ID'] = (df['SampleID'].astype(str) +
-                         df['Experiment'].astype(str) +
-                         df['Replicate'].astype(str))
-        df['Smax_ID'] = pd.factorize(df['Smax_ID'])[0].astype(int)
+        # Single-cycle sensors have distinct capacities even when they share a sample ID.
+        sck_sensor = pd.Series('', index=df.index)
+        for name, experiment in self.experiments.items():
+            steps = getattr(experiment, 'df_steps', None)
+            if steps is not None and 'Type' in steps:
+                types = steps['Type'].tolist()
+                if any(types[i:i + 4] == ['ASSOC', 'DISASSOC', 'ASSOC', 'DISASSOC']
+                       for i in range(len(types) - 3)):
+                    rows = df['Experiment'] == name
+                    sck_sensor.loc[rows] = df.loc[rows, 'Sensor']
+        groups = pd.MultiIndex.from_arrays(
+            [df['SampleID'], df['Experiment'], df['Replicate'], sck_sensor])
+        df['Smax_ID'] = groups.factorize()[0]
 
         # Move specified columns to the end
         columns_to_move = ['Analyte_location', 'Loading_location', 'Replicate', 'Experiment']
@@ -322,7 +330,10 @@ class KineticsAnalyzer:
         Parameters
         ----------
         df : pandas.DataFrame
-            DataFrame containing experiment data.
+            Experiment data with one row per injection. An optional
+            ``Cycle_ID`` groups injections within an experiment independently
+            of ``Smax_ID``. When omitted, known single-cycle sequences are
+            identified from the sensor and acquisition steps.
         trim_time : float, optional
             Seconds, from the start of each association and each dissociation,
             left out of the kinetic fits. For example, 1 leaves out the first
@@ -348,6 +359,7 @@ class KineticsAnalyzer:
         time_assoc_all =  []
         assoc_all      =  []
         baseline_all   =  []
+        cycles_all     =  []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -396,6 +408,16 @@ class KineticsAnalyzer:
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
 
+            cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
+            cycle_start = getattr(experiment, '_association_cycle_start', None)
+            if pd.notna(cycle):
+                cycles_all.append((exp, cycle))
+            elif cycle_start is not None:
+                start = cycle_start(loading_loc, analyte_loc, replicate)
+                cycles_all.append((exp, sensor, start) if start is not None else None)
+            else:
+                cycles_all.append(None)
+
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
 
@@ -405,83 +427,42 @@ class KineticsAnalyzer:
         # Group by sample
         for unq in unique_sample:
 
-            assoc_lst = []
-            diss_lst  = []
-
-            time_assoc_lst = []
-            time_diss_lst  = []
-
-            lig_conc_vec = []
-            smax_id_vec  = []
-            baseline_lst = []
-
-            ids = df.index[(df['SampleID'] == unq) & (df['Select'])].tolist()
-            
-            # Iterate over the Smax IDs
-            unq_smax_id = df.loc[ids, 'Smax_ID'].unique()
-
-            message_for_sample = False
-
-            for smax_id in unq_smax_id:
-                ids = df.index[
-                    (df['SampleID'] == unq) &
-                    (df['Smax_ID'] == smax_id) &
-                    (df['Concentration_micromolar'] > 0) &
-                    (df['Select'])
-                ].tolist()
-
-                if len(ids) == 0:
-                    continue
-
-                if not message_for_sample:
-                    messages.append("Creating a new fitting object for sample: " + unq)
-                    message_for_sample = True
-
-                assoc_sel = [assoc_all[i] for i in ids]
-                diss_sel  = [diss_all[i]  for i in ids]
-
-                time_assoc_sel = [time_assoc_all[i] for i in ids]
-                time_diss_sel  = [time_diss_all[i]  for i in ids]
-                lig_conc       = df.loc[ids, 'Concentration_micromolar'].tolist()
-                smax_ids       = df.loc[ids, 'Smax_ID'].tolist()
-
-                # Append to the lists
-                assoc_lst.extend(assoc_sel)
-                diss_lst.extend(diss_sel)
-                time_assoc_lst.extend(time_assoc_sel)
-                time_diss_lst.extend(time_diss_sel)
-                lig_conc_vec.extend(lig_conc)
-                smax_id_vec.extend(smax_ids)
-                baseline_lst.extend(baseline_all[i] for i in ids)
-
-            if len(assoc_lst) == 0:
+            sample = df[(df['SampleID'] == unq) & df['Select']]
+            unq_smax_id = sample['Smax_ID'].unique()
+            selected = sample[sample['Concentration_micromolar'] > 0]
+            if selected.empty:
                 continue
 
-            # Find initial times of the association signal
-            time_inits = [t[0] for t in time_assoc_lst]
+            messages.append("Creating a new fitting object for sample: " + unq)
+            ids = [row for smax in unq_smax_id
+                   for row in selected.index[selected['Smax_ID'] == smax]]
+            cycle_indices = {}
+            for row in ids:
+                cycle = cycles_all[row]
+                if cycle is not None:
+                    cycle_indices.setdefault(cycle, len(cycle_indices))
 
-            # Find the index that sorts them
-            sorted_indices = [index for index, _ in sorted(enumerate(time_inits), key=lambda x: x[1])]
+            def sort_key(row):
+                cycle = cycles_all[row]
+                return cycle_indices.get(cycle, len(cycle_indices)), time_assoc_all[row][0]
 
-            # Sort them
-            time_assoc_lst = [time_assoc_lst[i] for i in sorted_indices]
-            assoc_lst      = [assoc_lst[i]      for i in sorted_indices]
-            time_diss_lst  = [time_diss_lst[i]  for i in sorted_indices]
-            diss_lst       = [diss_lst[i]       for i in sorted_indices]
-            lig_conc_vec   = [lig_conc_vec[i]   for i in sorted_indices]
-            smax_id_vec    = [smax_id_vec[i]    for i in sorted_indices]
+            ids.sort(key=sort_key)
+            time_assoc_lst = [time_assoc_all[i] for i in ids]
+            cycle_id = [cycle_indices.get(cycles_all[i]) for i in ids] if cycle_indices else None
 
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
-                association_signal_lst=assoc_lst,
-                lig_conc_lst=lig_conc_vec,
-                time_diss_lst=time_diss_lst,
-                dissociation_signal_lst=diss_lst,
-                smax_id=smax_id_vec,
-                name_lst=[f"{unq}_id_{smax}" for smax in unq_smax_id],
-                is_single_cycle=any([t[0] > 1 for t in time_assoc_lst]) or len(time_assoc_lst) == 1,
+                association_signal_lst=[assoc_all[i] for i in ids],
+                lig_conc_lst=selected.loc[ids, 'Concentration_micromolar'].tolist(),
+                time_diss_lst=[time_diss_all[i] for i in ids],
+                dissociation_signal_lst=[diss_all[i] for i in ids],
+                smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
+                name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
+                is_single_cycle=(cycle_id is not None or any(t[0] > 1 for t in time_assoc_lst)
+                                 or len(time_assoc_lst) == 1),
                 trim_time=trim_time,
-                dissociation_baselines=[baseline_lst[i] for i in sorted_indices],
+                dissociation_baselines=[baseline_all[i] for i in ids],
+                cycle_id=cycle_id,
             )
 
             fit.get_steady_state()
@@ -617,8 +598,9 @@ class KineticsAnalyzer:
             - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
               Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
               the step is too short or its start signal is not positive) and Above
-              threshold (bool). The start and end signals are the medians of the first
-              and last 5 fitted points of the dissociation.
+              threshold (bool). The start and end signals are the medians of up to
+              5 measured points at each end, after trim_time and removal of
+              nonfinite responses.
 
         Raises
         ------
@@ -745,99 +727,31 @@ class KineticsAnalyzer:
         """
         Classify each surface fitting by the fits that its data allow.
 
-        The classification is done before fitting and needs only generate_fittings.
-        submit_steady_state_fitting and submit_kinetics_fitting use it to skip the
-        fittings that do not allow the requested fit.
-
-        The fast-association exception requires a highest-dose trace that both
-        loses at least half of its signal and passes the fast-dissociation check.
-
-        Use aligned and reference-subtracted data. Correcting the jump between association
-        and dissociation hides a very fast decay: such data may be blocked after correcting
-        the association, or sometimes allow kinetics after aligning the dissociation.
-
-        A sustained rise in the highest-dose dissociation (multi-cycle) or final-injection
-        dissociation (single-cycle) also blocks kinetics. The median response over 75–95%
-        of the dissociation must exceed the median over 5–20% by at least five times the
-        dissociation noise and 10% of the association end response.
-
-        Kinetics is blocked if the median response over 75–95% of dissociation
-        falls at least ten times the dissociation noise below the recorded
-        baseline. Compare the highest dose in multi-cycle data or the final
-        dissociation with the pre-first-injection baseline in single-cycle data.
-        With a provisional first-sample reference, a below-baseline result warns.
-
-        Kinetics is also blocked when every association at the highest positive dose
-        rises by less than 25 times its noise. Rise is relative to the first five samples
-        of the injection.
-        The noise estimate includes differences over one second to capture fluctuations
-        that successive points can miss.
+        Run after generate_fittings or after adding surface fitters directly.
+        See :ref:`surface-prefit-qc` for the MCK and SCK rules, thresholds,
+        precedence, and single-curve cases.
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flags': list with one steady-state flag and one kinetics flag.
-
-              - 'steady_state_possible': the data were not measured in a single cycle, and
-                all the curves with enough signal level off by the end of the association.
-                If some do not, at least 3 concentrations must, and one curve of each Smax
-                group. The limit is permissive, to keep the data that can be fitted: for 1:1
-                binding, it is about 80% of the equilibrium signal. A slow phase after a fast
-                one can be missed.
-              - 'steady_state_blocked': the data do not allow a steady-state fit. This is also
-                the case if all the curves are close to saturation, because the Kd can then only
-                be an upper limit. That is when the plateau of the lowest concentration is at
-                least 95% of the plateau of the highest one, among the curves of the
-                steady-state fit, in every Smax group that can be evaluated (see the
-                'saturation' entry). The Kd is not estimated. Data with two binding sites pass
-                if one of the sites saturates within the concentrations.
-              - 'kinetics_possible': the data allow a kinetic fit.
-              - 'kinetics_blocked': the data do not allow a kinetic fit. The
-                highest concentration may decay too fast to determine k_off (see the 'Decay
-                flag' column), or all the curves with enough signal reach half of their
-                association end (half of their rise in single-cycle data) in fewer than 5
-                points (see the 'Points to half' column; curves where it is NaN are left
-                out, and if all of them are, this does not block) and
-                the highest concentration does not lose half of its signal during the
-                dissociation. Multi-cycle data are also blocked if the highest concentration has
-                a lower signal early in the dissociation than one at least twofold lower.
-
-              Both fits are blocked if the highest concentration ends the association with
-              less than 30 times the noise.
-
-            - 'excluded_curves': numbers (from 1) of the curves that did not reach
-              equilibrium, which are left out of the steady-state fit.
-            - 'reasons': dict with the reason why each fit is not allowed, keyed by
-              'steady_state' and 'kinetics'. Empty if both are allowed.
-            - 'saturation': DataFrame with one row per Smax group and the columns Smax group,
-              Lowest concentration [µM], Highest concentration [µM], Saturation ratio (plateau
-              of the lowest concentration divided by the plateau of the highest one) and Flag
-              ('saturated' if the ratio is at least 0.95, 'pass' if it is not, or 'not_evaluated'
-              if fewer than two concentrations can be compared).
-            - 'dose_order_inversion': result from check_dose_order_inversion for this fitting.
-            - 'curves': DataFrame with one row per curve and the columns Curve (from 1),
-              Concentration [µM], Association end (median of the last 5 points),
-              Association noise, Normalised slope (slope of the last 20% of the association,
-              multiplied by its duration and divided by its end signal, NaN if not
-              evaluated), Slope error (caused by the noise), Points to half (association
-              points before the signal reaches half of its end; in single-cycle data, half
-              of its rise from the first association point, because each injection starts
-              on the signal left by the earlier ones. NaN if not evaluated, or in
-              single-cycle data if that rise is below the multiple of the noise that the
-              association end of the highest concentration needs),
-              Equilibrium flag ('warn' if the normalised slope is above 0.5 by more than its
-              error, 'pass' if it is not, or 'not_evaluated' if the signal is too low or
-              there are too few points) and Decay flag ('warn' if the curve loses at least
-              half of its signal, fewer than 5 dissociation points pass before half of the
-              loss, and no slow phase is left, 'pass' if not, or
-              'not_evaluated' if too little signal is lost or there are too few points).
-              Below-baseline flag ('fail' if the late dissociation of the highest
-              concentration, or of the final injection in single-cycle data, is below a
-              recorded baseline by at least 10 times the noise and 10% of its association
-              end, 'warn' for such a drop below a provisional reference, 'pass' within
-              tolerance, or 'not_evaluated').
+            - 'flags': one steady-state flag ('steady_state_possible' or
+              'steady_state_blocked') followed by one kinetic flag
+              ('kinetics_possible' or 'kinetics_blocked').
+            - 'excluded_curves': one-based curve numbers flagged 'warn' by
+              the equilibrium check. The steady-state submission leaves
+              these out of an allowed fit.
+            - 'reasons': the first reason for each blocked fit type, keyed by
+              'steady_state' or 'kinetics'.
+            - 'saturation': the low-to-high association-end ratio and flag
+              for each Smax group.
+            - 'dose_order_inversion': the result of check_dose_order_inversion
+              for this fitting.
+            - 'curves': one row per curve, with the one-based curve number,
+              concentration, association end and noise, normalised slope
+              and slope error, points to half, and the equilibrium, decay,
+              and below-baseline flags.
         """
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()
@@ -943,7 +857,8 @@ class KineticsAnalyzer:
             Only used when fitting_model='two_to_one'. If True, fit a shared
             cooperativity factor (sigma). Default is False.
         force : bool, optional
-            Fit all the fittings and curves, whatever their classification. Default is False.
+            Bypass pre-fit QC and curve exclusions for multi-cycle fittings.
+            Single-cycle fittings are always skipped. Default is False.
 
         Returns
         -------
@@ -1202,10 +1117,14 @@ class KineticsAnalyzer:
             
         Notes
         -----
-        This method calculates asymmetric confidence intervals for the kinetic 
-        parameters (kon, koff, Kd) for each fitting object. The confidence intervals
-        are stored in the fitting objects and can be accessed through the 
-        get_fitting_results method.
+        One-site association-only and joint association/dissociation fits report
+        Kd and k_off intervals. Dissociation-only fits report k_off. Joint
+        two-to-one fits also report sigma when cooperativity was fitted.
+        Heterogeneous-ligand fits report both Kd and k_off pairs and the site-1 fraction.
+        Mass-transport fits report one Ktr interval per Smax group. Induced
+        fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
+        Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
+        Read the results from each fitting object's fit_params_kinetics_ci95 table.
         """
         for kf in self.fittings.values():
 
@@ -1285,7 +1204,7 @@ class KineticsAnalyzer:
         """
         Flag surface fits whose parameters ended up at a fitting bound.
 
-        A parameter is near a bound when |value - bound| <= threshold * |bound|,
+        A parameter is near a bound when ``|value - bound| <= threshold * |bound|``,
         so a bound of 0 is only reached by a value of exactly 0.
 
         Parameters
@@ -1500,31 +1419,18 @@ class KineticsAnalyzer:
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
         Combines check_parameter_bounds, check_kinetics_fit_rmse and
-        check_dissociation_fraction, with their default limits. Run it after
-        submit_kinetics_fitting.
-
-        A 'pass' does not guarantee that the binding model is correct. A wrong model can
-        fit the data well, for example a one-to-one model fitted to two binding phases.
+        check_dissociation_fraction with their default limits. Run after
+        submit_kinetics_fitting. See :ref:`surface-postfit-qc` for the exact
+        decision rules, including how scored curves are counted in MCK and SCK.
 
         Returns
         -------
         dict of str to dict
-            One entry per surface fitting with an active kinetic fit, keyed by fitting
-            name, with:
-
-            - 'flag': 'fail', 'warn' or 'pass'.
-
-              - 'fail': a binding parameter (Kd, a rate constant or sigma) is at a fitting
-                bound, or at least half of the curves have a normalised RMSE above 10%.
-              - 'warn': another parameter is at a bound, at least half of the curves have
-                a normalised RMSE of at least 5%, no curve has enough signal to evaluate
-                it, or the highest concentration loses 5% of its signal or less in the
-                dissociation. In that case, k_off and Kd may only be upper limits, and
-                they only warn if they are at their lower bound.
-              - 'pass': none of these.
-
-            - 'reasons': list of the reasons for the flag, the ones that fail first. Empty
-              for 'pass'.
+            One entry per surface fitting with a stored kinetic bounds table,
+            keyed by fitting name. 'flag' is 'fail' if any check contributes a
+            failure, 'warn' if any check contributes a warning in the absence
+            of a failure, and 'pass' otherwise. 'reasons' lists failures before
+            warnings and is empty for 'pass'.
         """
         bounds = self.check_parameter_bounds()
         fractions = self.check_dissociation_fraction()
