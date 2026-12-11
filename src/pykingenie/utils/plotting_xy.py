@@ -1232,11 +1232,32 @@ def plot_steady_state(
     legend_config: LegendConfig | None = None,
     trace_config: TraceConfig | None = None,
 ):
-    """Plot steady-state observations on log concentration axes.
+    """Plot steady-state observations on log concentration axes by default.
 
-    A gray × marks each observation excluded from the steady-state fit,
-    even when the fitted line is hidden.
-    Enable fitted curves with ``TraceConfig(show_fit=True)``.
+    When observation markers are visible, a gray × marks each observation
+    excluded from the steady-state fit, even when the fitted line is hidden.
+
+    Parameters
+    ----------
+    pyKinetics : KineticsAnalyzer
+        Analyzer with steady-state observations prepared for each fitting.
+    plot_config : PlotConfig, optional
+        Figure title, dimensions, font size, and export format.
+    axis_config : AxisConfig, optional
+        Axis labels, scales, ranges, and grid lines.
+    layout_config : LayoutConfig, optional
+        Panel arrangement, spacing, and axis sharing.
+    legend_config : LegendConfig, optional
+        Legend visibility and placement. The default placement is upper left.
+    trace_config : TraceConfig, optional
+        Observation marker and fitted line styling. Set ``show_fit=True``
+        to draw the fitted curves when available. Markers are visible by default.
+
+    Returns
+    -------
+    xy.facets.FacetGrid
+        A grid with one panel per sample, including exclusion markers and
+        any enabled fitted curves.
     """
     xy = _xy()
     plot = _plot_settings(

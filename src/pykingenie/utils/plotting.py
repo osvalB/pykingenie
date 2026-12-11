@@ -310,8 +310,7 @@ def plot_steady_state(pyKinetics,
                       marker_size=5,
                       line_width=2,
                       plot_fit=False):
-    """
-    Plot steady-state data for a KineticsAnalyzer experiment.
+    """Plot steady-state data for a KineticsAnalyzer experiment.
 
     A gray × marks each observation excluded from the steady-state fit,
     even when the fitted line is hidden.
@@ -319,7 +318,7 @@ def plot_steady_state(pyKinetics,
     Parameters
     ----------
     pyKinetics : KineticsAnalyzer
-        The KineticsAnalyzer instance containing the experiment data.
+        Analyzer with steady-state observations prepared for each fitting.
     plot_width : int, optional
         Width of the plot. Default is 30.
     plot_height : int, optional
@@ -342,7 +341,8 @@ def plot_steady_state(pyKinetics,
     Returns
     -------
     go.Figure
-        A Plotly figure containing steady-state plots.
+        Steady-state subplots with observations, exclusion markers, and
+        fitted curves when enabled and available.
     """
 
     pyKinetics_fittings = pyKinetics.fittings.values()
