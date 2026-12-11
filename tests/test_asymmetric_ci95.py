@@ -72,13 +72,30 @@ def test_flat_profile_returns_nan_for_both_limits():
     assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 2.0, [], FACTORS)).all()
 
 
-def test_missing_crossing_on_one_side_preserves_the_other_limit():
+def test_missing_crossing_at_zero_bound_preserves_the_other_limit():
     def fit_fixed(value, start):
+        assert value > 0
         return 1.0 + max(0, np.log(value / ESTIMATE)) ** 2, start
 
-    lower, upper = _asymmetric_ci95_limits(fit_fixed, ESTIMATE, 1.0 + np.log(3.0) ** 2, [], FACTORS)
+    lower, upper = _asymmetric_ci95_limits(
+        fit_fixed, ESTIMATE, 1.0 + np.log(3.0) ** 2, [], FACTORS, bounds=(0.0, 10 * ESTIMATE),
+    )
     assert np.isnan(lower)
     assert upper == pytest.approx(3 * ESTIMATE)
+
+
+@pytest.mark.parametrize(("estimate", "target", "bounds"), [
+    (0.0, 1.0, None),
+    (ESTIMATE, np.nan, None),
+    (ESTIMATE, 1.0, (1.5 * ESTIMATE, 10 * ESTIMATE)),
+], ids=["zero-estimate", "nonfinite-target", "estimate-outside-bounds"])
+def test_invalid_profile_arguments_return_nan_without_refitting(estimate, target, bounds):
+    fit_fixed, calls = _profile()
+
+    limits = _asymmetric_ci95_limits(fit_fixed, estimate, target, [], FACTORS, bounds=bounds)
+
+    assert np.isnan(limits).all()
+    assert calls == []
 
 
 def test_crossing_beyond_a_fit_bound_is_unresolved():
@@ -91,9 +108,44 @@ def test_crossing_beyond_a_fit_bound_is_unresolved():
     assert max(value for value, _ in calls) == 4.0
 
 
+def test_estimate_at_lower_fit_bound_has_only_an_upper_limit():
+    fit_fixed, calls = _profile()
+
+    lower, upper = _asymmetric_ci95_limits(
+        fit_fixed, ESTIMATE, np.log(3.0) ** 2, [0.0], FACTORS, bounds=(ESTIMATE, 10 * ESTIMATE),
+    )
+
+    assert np.isnan(lower)
+    assert upper == pytest.approx(3 * ESTIMATE)
+    assert all(value > ESTIMATE for value, _ in calls[1:])
+
+
 def test_reference_above_target_does_not_bracket_a_crossing():
     fit_fixed, _ = _profile(rss_at_estimate=1.0)
     assert np.isnan(_asymmetric_ci95_limits(fit_fixed, ESTIMATE, 0.5, [0.0], FACTORS)).all()
+
+
+def test_nonfinite_reference_rss_returns_nan_for_both_limits():
+    fit_fixed, calls = _profile(rss_at_estimate=np.nan)
+
+    limits = _asymmetric_ci95_limits(fit_fixed, ESTIMATE, 1.0, [0.0], FACTORS)
+
+    assert np.isnan(limits).all()
+    assert calls == [(ESTIMATE, [0.0])]
+
+
+def test_failed_refit_on_one_side_preserves_the_other_limit():
+    def fit_fixed(value, start):
+        if value < ESTIMATE:
+            raise RuntimeError("Lower-side refit failed to converge")
+        return np.log(value / ESTIMATE) ** 2, start
+
+    lower, upper = _asymmetric_ci95_limits(
+        fit_fixed, ESTIMATE, np.log(3.0) ** 2, [0.0], FACTORS,
+    )
+
+    assert np.isnan(lower)
+    assert upper == pytest.approx(3 * ESTIMATE)
 
 
 # One-to-one data with noise
