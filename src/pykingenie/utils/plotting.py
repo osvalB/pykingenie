@@ -310,13 +310,15 @@ def plot_steady_state(pyKinetics,
                       marker_size=5,
                       line_width=2,
                       plot_fit=False):
-    """
-    Plot steady-state data for a KineticsAnalyzer experiment.
+    """Plot steady-state data for a KineticsAnalyzer experiment.
+
+    A gray × marks each observation excluded from the steady-state fit,
+    even when the fitted line is hidden.
 
     Parameters
     ----------
     pyKinetics : KineticsAnalyzer
-        The KineticsAnalyzer instance containing the experiment data.
+        Analyzer with steady-state observations prepared for each fitting.
     plot_width : int, optional
         Width of the plot. Default is 30.
     plot_height : int, optional
@@ -339,7 +341,8 @@ def plot_steady_state(pyKinetics,
     Returns
     -------
     go.Figure
-        A Plotly figure containing steady-state plots.
+        Steady-state subplots with observations, exclusion markers, and
+        fitted curves when enabled and available.
     """
 
     pyKinetics_fittings = pyKinetics.fittings.values()
@@ -347,6 +350,7 @@ def plot_steady_state(pyKinetics,
     # Create individual figures and collect traces
     fig_lst        = []
     subplot_titles = []
+    excluded_legend_shown = False
     for fit in pyKinetics_fittings:
         fig = go.Figure()
         yFit  = fit.signal_ss_fit
@@ -355,19 +359,33 @@ def plot_steady_state(pyKinetics,
         selected_name = names[0]
         selected_name = "_".join(selected_name.split("_")[:-1])
         subplot_titles.append(selected_name)
+        excluded_concentrations = []
+        excluded_signals = []
         for i, x in enumerate(fit.lig_conc_lst_per_id):
             x = np.array(x)
-            y = fit.signal_ss[i]
-            fig.add_trace(go.Scatter(x=x, y=y, mode='markers',
-                                     name=names[i], marker=dict(size=marker_size)))
-            if yFit is not None and plot_fit:
-                x_fit = np.array(x)
-                y_fit = np.array(yFit[i])
-                idx = np.argsort(x_fit)
-                fig.add_trace(go.Scatter(x=x_fit[idx], y=y_fit[idx], mode='lines',
+            y = np.asarray(fit.signal_ss[i])
+            y_fit = np.asarray(yFit[i]) if yFit is not None else None
+            # The fitter stores NaN predictions at the excluded observations.
+            excluded = np.isnan(y_fit) if y_fit is not None else np.zeros(x.shape, dtype=bool)
+            if (~excluded).any():
+                fig.add_trace(go.Scatter(x=x[~excluded], y=y[~excluded], mode='markers',
+                                         name=names[i], marker=dict(size=marker_size)))
+            excluded_concentrations.extend(x[excluded])
+            excluded_signals.extend(y[excluded])
+            if y_fit is not None and plot_fit:
+                idx = np.argsort(x)
+                fig.add_trace(go.Scatter(x=x[idx], y=y_fit[idx], mode='lines',
                                          name=names[i],
                                          line=dict(color='black', width=line_width),
                                          showlegend=False))
+        if excluded_concentrations:
+            fig.add_trace(go.Scatter(
+                x=excluded_concentrations, y=excluded_signals, mode='markers',
+                name='Excluded (not at equilibrium)', legendgroup='steady_state_excluded',
+                showlegend=not excluded_legend_shown,
+                marker=dict(symbol='x', color='#666666', size=marker_size * 1.4),
+            ))
+            excluded_legend_shown = True
         fig_lst.append(fig)
 
     n_plots = len(fig_lst)
