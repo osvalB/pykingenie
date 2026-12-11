@@ -459,8 +459,7 @@ def fit_steady_state_two_site(
     fixed_sigma=False,
     sigma_value=None,
 ):
-    """
-    Fit a two-site steady-state binding model with optional cooperativity.
+    """Fit a two-site steady-state binding model with optional cooperativity.
 
     Model parameters are one shared Kd and, for each trace, two response terms:
     Rmax_PL (singly-bound state) and Rmax_LPL (doubly-bound state).
@@ -499,10 +498,11 @@ def fit_steady_state_two_site(
 
     Returns
     -------
-    list
-        Fitted parameters.
-    np.ndarray
-        Covariance matrix of the fitted parameters.
+    numpy.ndarray
+        Fitted parameters in the order described above, with fixed values
+        omitted.
+    numpy.ndarray
+        Covariance matrix in the same parameter order.
     list
         Fitted values for each trace, same dimensions as signal_lst.
     """
@@ -517,7 +517,20 @@ def fit_steady_state_two_site(
         _offsets[_k + 1] = _offsets[_k] + _n
 
     def fit_fx(dummyVariable, *args):
-        """Evaluate the two-site steady-state binding model for the optimizer."""
+        """Evaluate the two-site steady-state model for the optimizer.
+
+        Parameters
+        ----------
+        dummyVariable : object
+            Unused independent variable required by the curve-fitting interface.
+        *args : float
+            Free shape parameters followed by each trace's two response amplitudes.
+
+        Returns
+        -------
+        numpy.ndarray
+            Predicted responses concatenated in the order of the input traces.
+        """
         _ = dummyVariable
 
         idx = 0
@@ -682,7 +695,25 @@ _STEADY_STATE_AMPLITUDE_FACTORS = (5, 50, 1000)
 
 def _relaxed_steady_state_bounds(low_bounds, high_bounds, *, amplitude_start,
                                  amplitude_factor, high_limits=np.inf):
-    """Widen nuisance bounds within physical limits, with extra room for amplitudes."""
+    """Widen nuisance bounds for one profile attempt.
+
+    Parameters
+    ----------
+    low_bounds, high_bounds : array_like
+        Final lower and upper fit bounds in parameter order.
+    amplitude_start : int
+        Index of the first response amplitude. Earlier parameters use a factor
+        of five.
+    amplitude_factor : int
+        Widening factor for response amplitudes, relative to their final bounds.
+    high_limits : float or array_like, optional
+        Physical upper limits applied after widening. Defaults to infinity.
+
+    Returns
+    -------
+    lower, upper : numpy.ndarray
+        Widened bounds in the same parameter order.
+    """
     factors = np.full(len(low_bounds), 5)
     factors[amplitude_start:] = amplitude_factor
     lower = np.array([expand_low_bound(bound, factor) for bound, factor in zip(low_bounds, factors)])
@@ -692,6 +723,21 @@ def _relaxed_steady_state_bounds(low_bounds, high_bounds, *, amplitude_start,
 
 
 def _steady_state_log_bounds(estimate, bounds):
+    """Convert a positive parameter search range to log scale.
+
+    Parameters
+    ----------
+    estimate : float
+        Positive fitted value.
+    bounds : tuple of float
+        Lower and upper bounds in the parameter's original units.
+
+    Returns
+    -------
+    numpy.ndarray
+        Logarithms of the two search endpoints. A zero lower bound is replaced
+        with a small positive floor relative to the estimate.
+    """
     lower, upper = bounds
     # When zero is allowed, the log search can approach it to machine precision
     # relative to the estimate without evaluating singular models at zero.
@@ -700,10 +746,27 @@ def _steady_state_log_bounds(estimate, bounds):
 
 
 def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
-    """Return the two RSS limits and whether an amplitude bound blocked the search.
+    """Find the first usable RSS threshold crossing on each side.
 
-    profile_at(value) returns the RSS and whether any fitted amplitude is on
-    its bound. A crossing is usable only before an amplitude bound is reached.
+    Parameters
+    ----------
+    profile_at : callable
+        Accepts a parameter value and returns its refitted RSS and a Boolean
+        indicating whether any response amplitude is at a bound.
+    estimate : float
+        Positive reference estimate for that parameter.
+    bounds : tuple of float
+        Lower and upper search bounds in the parameter's original units.
+    rss_desired : float
+        Target residual sum of squares for the confidence endpoints.
+
+    Returns
+    -------
+    limits : numpy.ndarray
+        Lower and upper endpoints. A side without a usable crossing is NaN.
+    amplitude_blocked : bool
+        Whether a response amplitude bound prevented a usable crossing or
+        restricted the reference fit.
     """
     limits = np.full(2, np.nan)
     if not np.isfinite(rss_desired) or rss_desired <= 0:
@@ -712,6 +775,20 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
     log_estimate = np.log(estimate)
 
     def trial(log_value):
+        """Evaluate a trial value against the RSS threshold.
+
+        Parameters
+        ----------
+        log_value : float
+            Logarithm of the trial parameter value.
+
+        Returns
+        -------
+        excess : float
+            Refitted RSS minus the threshold.
+        amplitude_at_bound : bool
+            Whether a response amplitude reached a bound at this trial.
+        """
         value = estimate if log_value == log_estimate else np.clip(np.exp(log_value), *bounds)
         rss, amplitude_at_bound = profile_at(value)
         return rss - rss_desired, amplitude_at_bound
@@ -802,6 +879,20 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
         )
 
         def profile_at(kd):
+            """Fit each response amplitude at fixed Kd.
+
+            Parameters
+            ----------
+            kd : float
+                Positive dissociation constant in the input concentration units.
+
+            Returns
+            -------
+            rss : float
+                Total residual sum of squares across response groups.
+            amplitude_at_bound : bool
+                Whether the optimal amplitude reaches or would exceed a bound.
+            """
             rss = 0.0
             amplitude_at_bound = False
             for (signal, concentrations), lo, hi in zip(groups, lower, upper, strict=True):
@@ -821,6 +912,18 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
         rss_target = rss_desired
         if rss_target is None:
             def rss_at(kd):
+                """Evaluate the bounded amplitude fit at a fixed Kd.
+
+                Parameters
+                ----------
+                kd : float
+                    Trial dissociation constant in the input concentration units.
+
+                Returns
+                -------
+                float
+                    Residual sum of squares with the amplitudes refitted.
+                """
                 return profile_at(kd)[0]
 
             log_bounds = _steady_state_log_bounds(kd_estimated, kd_bounds)
@@ -844,7 +947,33 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
 def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
                                   profile_names, *, amplitude_start, high_limits=np.inf,
                                   **fit_options):
-    """Profile the leading named parameters with relaxed nuisance bounds."""
+    """Compute 95% RSS-profile intervals with relaxed nuisance bounds.
+
+    Parameters
+    ----------
+    fit_model : callable
+        Fits the full or constrained model and returns parameters, covariance,
+        and predicted responses. It accepts fixed-parameter flags and values
+        for each name in profile_names.
+    signal_lst, ligand_lst : list of numpy.ndarray
+        Observed steady-state responses and their concentrations by group.
+    params, low_bounds, high_bounds : array_like
+        Final fit values and bounds in the model's parameter order.
+    profile_names : sequence of str
+        Names of the leading parameters to profile, in parameter-vector order.
+    amplitude_start : int
+        Zero-based index of the first response amplitude in the full vector.
+    high_limits : float or array_like, optional
+        Physical upper limits on widened nuisance bounds. Defaults to infinity.
+    **fit_options : dict
+        Extra arguments forwarded to the model fitter.
+
+    Returns
+    -------
+    dict of str to float
+        Lower and upper endpoints under the keys ``<name>_min95`` and
+        ``<name>_max95``. A side without a usable crossing is NaN.
+    """
     observed = concat_signal_lst(signal_lst)
     kwargs = dict(signal_lst=signal_lst, ligand_lst=ligand_lst, **fit_options)
     intervals = {}
@@ -877,6 +1006,20 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                 refits = {best[index]: (rss_best, best[free])}
 
                 def profile_at(value):
+                    """Refit the nuisance parameters at a fixed profile value.
+
+                    Parameters
+                    ----------
+                    value : float
+                        Trial value in the profiled parameter's original units.
+
+                    Returns
+                    -------
+                    rss : float
+                        Residual sum of squares of the constrained refit.
+                    amplitude_at_bound : bool
+                        Whether any refitted amplitude is at a bound.
+                    """
                     if value not in refits:
                         nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
                         fitted_params, _, predictions = fit_model(

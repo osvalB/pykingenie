@@ -503,9 +503,8 @@ class KineticsFitter(KineticsFitterGeneral):
     @without_excluded_curves
     def fit_steady_state_one_site(self):
 
-        """
-        Fit the steady state signal to a one-site binding model.
-        
+        """Fit the steady state signal to a one-site binding model.
+
         This function fits the steady state signal to a one-site binding model
         to estimate the equilibrium dissociation constant (Kd) and maximum signal (Smax).
         It also calculates the 95% confidence interval for Kd. An endpoint
@@ -517,7 +516,8 @@ class KineticsFitter(KineticsFitterGeneral):
             Updates the following instance attributes:
             - params: The fitted parameters [Kd, Smax1, Smax2, ...]
             - signal_ss_fit: The fitted steady state signals
-            - fit_params_ss: DataFrame with the fitted parameters
+            - fit_params_ss: DataFrame with fitted parameters and the
+          ``Kd_min95`` and ``Kd_max95`` columns.
             - Kd_ss: The equilibrium dissociation constant(s)
             - Smax_upper_bound_factor: Factor to determine the upper bound for Smax
         """
@@ -628,8 +628,7 @@ class KineticsFitter(KineticsFitterGeneral):
     @store_fit_result('steady_state_two_site_heterogeneous_ligand')
     @without_excluded_curves
     def fit_steady_state_two_site_heterogeneous_ligand(self):
-        """
-        Fit the steady-state signal to a 2:1 heterogeneous ligand model.
+        """Fit the steady-state signal to a 2:1 heterogeneous ligand model.
 
         The model is the weighted sum of two independent 1:1 interactions.
         Kd1, Kd2, and fraction_site1 are shared across all Smax groups; each
@@ -639,7 +638,9 @@ class KineticsFitter(KineticsFitterGeneral):
         Returns
         -------
         None
-            Updates fitted steady-state signals, fitted parameters, and bounds.
+            Updates fitted signals and parameter bounds. The ``fit_params_ss``
+            table includes ``Kd1_min95``, ``Kd1_max95``, ``Kd2_min95``, and
+            ``Kd2_max95``. Unresolved endpoints are NaN.
         """
         # This function contains AI-generated changes (PR #19).
 
@@ -737,8 +738,7 @@ class KineticsFitter(KineticsFitterGeneral):
     @without_excluded_curves
     def fit_steady_state_two_site(self, fit_sigma=False):
 
-        """
-        Fit the steady state signal to a two-site binding model.
+        """Fit the steady state signal to a two-site binding model.
 
         This function fits the steady state signal to a two-site binding model
         to estimate the intrinsic equilibrium dissociation constant (Kd), plus
@@ -761,7 +761,9 @@ class KineticsFitter(KineticsFitterGeneral):
             Updates the following instance attributes:
             - params: The fitted parameters
             - signal_ss_fit: The fitted steady state signals
-            - fit_params_ss: DataFrame with the fitted parameters
+            - fit_params_ss: DataFrame with fitted parameters, ``Kd_min95``,
+          and ``Kd_max95``. With ``fit_sigma=True``, it also includes
+          ``sigma_min95`` and ``sigma_max95``. Unresolved endpoints are NaN.
             - Kd_ss: The fitted intrinsic dissociation constant
             - sigma_ss: The fitted cooperativity factor (if fit_sigma=True)
             - Smax_upper_bound_factor: Factor to determine upper Smax bounds
