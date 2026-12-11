@@ -1495,6 +1495,90 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
+def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values):
+    """Fit within the original box and the additional constraint Kd1 <= Kd2."""
+    initial, lower, upper = [
+        np.array(values, dtype=float, copy=True) for values in (initial, low_bounds, high_bounds)
+    ]
+    first, second = kd_indices
+    first_value, second_value = kd_values
+    if first is None and second is None:
+        if first_value > second_value:
+            raise ValueError("Fixed affinities must satisfy Kd1 <= Kd2.")
+    elif first is None:
+        lower[second] = max(lower[second], first_value)
+    elif second is None:
+        upper[first] = min(upper[first], second_value)
+    else:
+        upper[first] = min(upper[first], upper[second])
+        lower[second] = max(lower[second], lower[first])
+
+    if np.any(lower > upper):
+        raise ValueError("The saved bounds cannot satisfy Kd1 <= Kd2.")
+
+    def optimize(evaluate):
+        start = np.clip(initial, lower, upper)
+        free = lower < upper
+        if free.all():
+            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper))
+
+        # A fixed profile value can force the other Kd to a single feasible value.
+        def evaluate_free(x, *args):
+            params = start.copy()
+            params[free] = args
+            return evaluate(x, *params)
+
+        fitted, cov = curve_fit_log_scale(
+            evaluate_free, 1, signal, start[free], bounds=(lower[free], upper[free]),
+        )
+        start[free] = fitted
+        expanded_cov = np.zeros((len(start), len(start)))
+        expanded_cov[np.ix_(free, free)] = cov
+        return start, expanded_cov
+
+    if first is None or second is None or upper[first] <= lower[second]:
+        return optimize(model)
+
+    # A fraction along the available log Kd2 range enforces ordering while
+    # allowing the reference and nuisance refits to explore the full feasible box.
+    min_second = lower[second]
+    log_upper_second = np.log(upper[second])
+
+    def log_floor(kd1):
+        return np.log(max(kd1, min_second, np.finfo(float).tiny))
+
+    def physical(params):
+        values = np.asarray(params).copy()
+        log_lower = log_floor(values[first])
+        log_span = log_upper_second - log_lower
+        values[second] = np.clip(
+            np.exp(log_lower + values[second] * log_span),
+            max(values[first], min_second), physical_upper_second,
+        )
+        return values
+
+    def ordered_model(x, *params):
+        return model(x, *physical(params))
+
+    physical_upper_second = upper[second]
+    initial[first] = np.clip(initial[first], lower[first], upper[first])
+    start_floor = log_floor(initial[first])
+    start_kd2 = np.clip(initial[second], np.exp(start_floor), physical_upper_second)
+    start_span = log_upper_second - start_floor
+    initial[second] = (np.log(start_kd2) - start_floor) / start_span if start_span > 0 else 0.0
+    lower[second], upper[second] = 0.0, 1.0
+    fitted, cov = optimize(ordered_model)
+    params = physical(fitted)
+
+    if np.isfinite(cov).all():
+        jacobian = np.eye(len(params))
+        jacobian[second, second] = params[second] * (log_upper_second - log_floor(params[first]))
+        if params[first] > min_second:
+            jacobian[second, first] = params[second] * (1 - fitted[second]) / params[first]
+        cov = jacobian @ cov @ jacobian.T
+    return params, cov
+
+
 def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     assoc_signal_lst,
     assoc_time_lst,
@@ -1519,7 +1603,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     fraction_site1_value=None,
     assoc_mask_lst=None,
     disso_mask_lst=None,
-    *, fit_initial_state_at=None, cycle_id=None,
+    *, fit_initial_state_at=None, cycle_id=None, order_kd=False,
 ):
     """
     Global fit to association and dissociation traces for a 2:1 heterogeneous ligand model.
@@ -1584,6 +1668,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         Association index at which to fit a new starting state. Appends an
         initial occupancy fraction for each ligand population.
 
+    order_kd : bool, optional
+        Require Kd1 <= Kd2 while retaining the supplied parameter bounds.
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). The model is still evaluated at every point,
@@ -1742,13 +1828,23 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst]))
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(
-        fit_fx_points,
-        1,
-        signal_points,
-        p0=initial_parameters,
-        bounds=(low_bounds, high_bounds),
-    )
+    if order_kd:
+        kd_indices = (
+            None if fixed_Kd1 else 0,
+            None if fixed_Kd2 else int(not fixed_Kd1) + int(not fixed_koff1),
+        )
+        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
+            fit_fx_points, signal_points, initial_parameters, low_bounds, high_bounds,
+            kd_indices, (Kd1_value, Kd2_value),
+        )
+    else:
+        global_fit_params, cov = curve_fit_log_scale(
+            fit_fx_points,
+            1,
+            signal_points,
+            p0=initial_parameters,
+            bounds=(low_bounds, high_bounds),
+        )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -2439,7 +2535,8 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         One group per phase, with a boolean mask per trace or None to include
         every point in that phase. Only included points count toward the RSS.
     params, low_bounds, high_bounds : array_like
-        Fitted parameters and their final lower and upper fit bounds.
+        Reference parameters and the final lower and upper fit bounds.
+        A None reference leaves the requested endpoints unresolved.
     profile_indices : dict of str to int
         Names and indices of the fitted parameters to profile. Each name matches
         the fixed-parameter options of ``fit_model`` unless overridden.
@@ -2461,6 +2558,10 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         Maps each requested parameter name to its lower and upper 95% RSS
         profile endpoints. Unresolved endpoints are NaN.
     """
+    intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
+    if params is None:
+        return intervals
+
     mask = _concat_masks(mask_groups, signal_groups)
     if mask is None:
         mask = slice(None)
@@ -2482,7 +2583,6 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         return concat_signal_lst([trace for group in groups for trace in group])[mask]
 
     observed = vector(signal_groups)
-    intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
     if observed.size <= len(params):
         return intervals
 

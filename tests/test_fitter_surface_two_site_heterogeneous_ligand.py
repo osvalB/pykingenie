@@ -2,6 +2,12 @@ import pytest
 import numpy as np
 
 from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.main import KineticsAnalyzer
+from pykingenie.utils.fitting_surface import (
+    _fit_ordered_heterogeneous_kds,
+    fit_two_site_heterogeneous_ligand_assoc_and_disso,
+)
+from pykingenie.utils.math import get_desired_rss, get_rss
 from pykingenie.utils.signal_surface import (
     steady_state_two_site_heterogeneous_ligand,
     solve_two_site_heterogeneous_ligand_association,
@@ -15,12 +21,12 @@ def _create_heterogeneous_ligand_kinetic_fitter(
     set_kd_ss=True,
     rmax_values=None,
     t0_values=None,
+    fraction_true=0.35,
 ):
     Kd1_true = 0.1
     koff1_true = 0.03
     Kd2_true = 5.0
     koff2_true = 0.2
-    fraction_true = 0.35
 
     smax_id = np.array([0, 0, 0]) if smax_id is None else np.array(smax_id)
     lig_conc_lst = np.array([0.05, 0.5, 10.0, 25.0])[:len(smax_id)]
@@ -407,3 +413,132 @@ def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
     assert fitter.Kd1_ss == pytest.approx(kd, rel=1e-3)
     assert fitter.fraction_site1_ss == pytest.approx(1)
     assert fitter.high_bounds[2] == 1
+
+
+
+def _noisy_heterogeneous_profile_fitter(fraction=0.35):
+    fitter, _ = _create_heterogeneous_ligand_kinetic_fitter(
+        smax_id=[0, 1, 0, 1], rmax_values=[8, 11, 7, 14],
+        t0_values=[0.02, 0.04], fraction_true=fraction,
+    )
+    rng = np.random.default_rng(61)
+    for trace in fitter.assoc_lst + fitter.disso_lst:
+        trace += rng.normal(0, 0.015, trace.size)
+    fitter.trim_time = 5
+    fitter.fit_two_site_heterogeneous_ligand_assoc_and_disso(
+        Kd1_values=[0.1], Kd2_values=[5.0], shared_smax=False, fixed_t0=False,
+    )
+    return fitter
+
+
+def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order():
+    fitter = _noisy_heterogeneous_profile_fitter()
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings['heterogeneous ligand'] = fitter
+
+    analyzer.calculate_asymmetric_error()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci['Parameter'].tolist() == [
+        'Kd1 [µM]', 'k_off1 [1/s]', 'Kd2 [µM]', 'k_off2 [1/s]', 'fraction_site1',
+    ]
+    key = 'two_site_heterogeneous_ligand_association_and_dissociation'
+    assert fitter.fit_results[key]['fit_params_kinetics_ci95'].equals(ci)
+    masks = fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst)
+
+    def retained(assoc, disso):
+        return np.concatenate(
+            [trace[mask] for trace, mask in zip(assoc, masks['assoc_mask_lst'])]
+            + [trace[mask] for trace, mask in zip(disso, masks['disso_mask_lst'])]
+        )
+
+    data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst)
+    observed = retained(fitter.assoc_lst, fitter.disso_lst)
+    fitted = retained(fitter.signal_assoc_fit, fitter.signal_disso_fit)
+    threshold = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    lower, upper = np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds)
+    for index, name in enumerate(('Kd1', 'koff1', 'Kd2', 'koff2', 'fraction_site1')):
+        endpoints = ci.loc[index, ['95% CI lower', '95% CI upper']]
+        assert lower[index] <= endpoints.iloc[0] < fitter.params[index] < endpoints.iloc[1] <= upper[index]
+        free = np.arange(len(fitter.params)) != index
+        for value in endpoints:
+            params, _, assoc, disso = fit_two_site_heterogeneous_ligand_assoc_and_disso(
+                *data, fitter.params[free], lower[free], upper[free],
+                shared_smax=False, smax_idx=fitter.smax_id, fixed_t0=False,
+                order_kd=True, **masks, **{f'fixed_{name}': True, f'{name}_value': value},
+            )
+            ordered = np.insert(params, index, value)
+            assert ordered[0] <= ordered[2]
+            assert get_rss(observed, retained(assoc, disso)) == pytest.approx(threshold, rel=1e-6)
+
+    fitter.high_bounds[2] = (fitter.Kd2 + ci.loc[2, '95% CI upper']) / 2
+    fitter.calculate_ci95()
+    restricted = fitter.fit_params_kinetics_ci95
+    assert restricted.loc[2, '95% CI lower'] == pytest.approx(ci.loc[2, '95% CI lower'])
+    assert np.isnan(restricted.loc[2, '95% CI upper'])
+
+
+@pytest.mark.parametrize('refit_fails', [False, True])
+def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatch):
+    fitter = _noisy_heterogeneous_profile_fitter()
+    fitter.calculate_ci95()
+    expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+    swapped = fitter.params.copy()
+    swapped[:4] = swapped[[2, 3, 0, 1]]
+    swapped[4] = 1 - swapped[4]
+    fitter.params = swapped.copy()
+
+    if refit_fails:
+        def failed_refit(*args, **kwargs):
+            raise RuntimeError('The ordered reference could not be fitted')
+
+        monkeypatch.setattr(
+            'pykingenie.fitter_surface.fit_two_site_heterogeneous_ligand_assoc_and_disso',
+            failed_refit,
+        )
+
+    fitter.calculate_ci95()
+
+    actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
+    if refit_fails:
+        assert np.isnan(actual).all()
+    else:
+        np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    np.testing.assert_equal(fitter.params, swapped)
+
+
+def test_ordered_profile_accepts_a_tied_affinity_at_the_bound():
+    positions = np.arange(3.0)
+
+    def model(_, kd2, amplitude):
+        return kd2 + amplitude * positions
+
+    values, cov = _fit_ordered_heterogeneous_kds(
+        model, 1 + 2 * positions, [0.5, 1.0], [0.1, 0.1], [1.0, 4.0],
+        (None, 0), (1.0, None),
+    )
+
+    np.testing.assert_allclose(values, [1.0, 2.0])
+    np.testing.assert_equal(cov[0], [0.0, 0.0])
+
+
+@pytest.mark.parametrize(('indices', 'values', 'message'), [
+    ((None, None), (2.0, 1.0), 'Fixed affinities'),
+    ((None, 0), (2.0, None), 'saved bounds'),
+])
+def test_ordered_profile_rejects_infeasible_affinity_constraints(indices, values, message):
+    with pytest.raises(ValueError, match=message):
+        _fit_ordered_heterogeneous_kds(
+            None, [], [0.5], [0.1], [1.0], indices, values,
+        )
+
+
+def test_heterogeneous_ci95_leaves_weak_second_site_limits_unresolved():
+    fitter = _noisy_heterogeneous_profile_fitter(fraction=0.995)
+
+    fitter.calculate_ci95()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert np.isfinite(ci.loc[:1, ['95% CI lower', '95% CI upper']]).all().all()
+    assert ci.loc[2:3, '95% CI upper'].isna().all()

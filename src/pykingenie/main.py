@@ -1186,6 +1186,7 @@ class KineticsAnalyzer:
         One-site association-only and joint association/dissociation fits report
         Kd and k_off intervals. Dissociation-only fits report k_off. Joint
         two-to-one fits also report sigma when cooperativity was fitted.
+        Heterogeneous-ligand fits report both Kd and k_off pairs and the site-1 fraction.
         Mass-transport fits report one Ktr interval per Smax group. Induced
         fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
         Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
