@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from .processing import concat_signal_lst, detect_time_list_continuos
+from .processing import association_state_flags, concat_signal_lst
 
 from .signal_surface import (
     steady_state_one_site,
@@ -172,7 +172,7 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     return s0s
 
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                        assoc_mask_lst=None):
+                                        assoc_mask_lst=None, *, cycle_id=None):
     """
     Guess the initial signal only for the association traces that need it.
 
@@ -193,14 +193,19 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         Boolean array per association trace, True for the points to use (see
         trim_masks). Default uses every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
         Initial signal guess for each association trace, None where it is not used.
     """
     # This function is AI generated.
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
-    needed = [i for i, continuos in enumerate(continuos_time) if not continuos]
+    starts_empty, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
+    needed = np.flatnonzero(~(starts_empty | chained)).tolist()
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -738,7 +743,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              fixed_t0=True,
                              fixed_Kd=False, Kd_value=None,
                              fixed_koff=False, koff_value=None,
-                             mask_lst=None):
+                             mask_lst=None, *, disso_time_lst=None, cycle_id=None, guess_s0_at=None):
     """
     Global fit to a list of association traces - one-to-one binding model.
 
@@ -774,6 +779,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         Boolean array per trace, True for the points to fit (see trim_masks).
         The model is still evaluated at every point. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+    disso_time_lst : sequence of array_like, optional
+        Dissociation times on the same clock as association. Supply these with
+        cycle IDs to propagate binding state while fitting only association.
+    guess_s0_at : int, optional
+        Estimate the starting signal at this trace if a previous injection
+        was omitted.
+
     Returns
     -------
     list
@@ -787,6 +803,22 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
 
     # Start each trace at time zero, as the joint fit does. t0 then shifts the
     # start of the association from the first time point, not from absolute zero.
+    chained = [False] * len(time_lst)
+    s0_guesses = [0.0] * len(time_lst)
+    if cycle_id is not None:
+        if disso_time_lst is None:
+            raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
+        starts_empty, chained = association_state_flags(time_lst, disso_time_lst, cycle_id)
+        s0_guesses = initial_signal_guesses_where_needed(
+            time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst, cycle_id=cycle_id)
+        if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
+            trace = slice(guess_s0_at, guess_s0_at + 1)
+            mask = None if mask_lst is None else mask_lst[trace]
+            s0_guesses[guess_s0_at], = guess_initial_signal(
+                time_lst[trace], signal_lst[trace], mask_lst=mask)
+        for i, empty in enumerate(starts_empty):
+            if empty and i != guess_s0_at:
+                s0_guesses[i] = 0.0
     time_lst = [np.array(t) - np.min(t) for t in time_lst]
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
@@ -807,11 +839,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         t0 = args[2 - sum([fixed_Kd, fixed_koff])] if not fixed_t0 else 0
 
         out = np.empty(_total)
+        prev_disso_end = 0.0
         for i in range(_n_traces):
             t            = time_lst[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            out[_offsets[i]:_offsets[i + 1]] = one_site_association_analytical(t,0,s_max,Koff,Kd,analyte_conc,t0)
+            s0 = prev_disso_end if chained[i] and i != guess_s0_at else s0_guesses[i]
+            predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
+            out[_offsets[i]:_offsets[i + 1]] = predicted
+            if cycle_id is not None:
+                duration = disso_time_lst[i][-1] - disso_time_lst[i][0]
+                prev_disso_end = predicted[-1] * np.exp(-Koff * duration)
         return out
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
@@ -954,7 +992,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_Kd=False, Kd_value=None,
                                  fixed_koff=False, koff_value=None,
                                  s0_guesses=None,
-                                 assoc_mask_lst=None, disso_mask_lst=None):
+                                 assoc_mask_lst=None, disso_mask_lst=None,
+                                 *, cycle_id=None, guess_s0_at=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one binding model.
     
@@ -1001,6 +1040,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+    guess_s0_at : int, optional
+        Estimate the starting signal from the observations at this injection.
+        Used when a preceding injection is omitted during leave-one-out.
+
     Returns
     -------
     list
@@ -1012,8 +1059,6 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
     """
-    # Set a flag for the association that was done after a dissociation step
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1027,14 +1072,21 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc,disso_time_lst)
+    starts_empty, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     # Edited with AI assistance: the guess is used only for traces that are not
     # continuous in time, and can be passed in when the same data is refitted many
     # times (the confidence intervals refit it about a hundred times).
     if s0_guesses is None:
         s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                         assoc_mask_lst=assoc_mask_lst)
+                                                         assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
+    if guess_s0_at is not None and s0_guesses[guess_s0_at] is None:
+        s0_guesses = list(s0_guesses)
+        trace = slice(guess_s0_at, guess_s0_at + 1)
+        mask = None if assoc_mask_lst is None else assoc_mask_lst[trace]
+        s0_guesses[guess_s0_at], = guess_initial_signal(
+            assoc_time_lst[trace], assoc_signal_lst[trace], mask_lst=mask)
+
     s0s = s0_guesses
 
     # Pre-compute slice boundaries for output array
@@ -1083,12 +1135,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if np.logical_or(i == 0, initial_signal_at_zero[i]) and continuos_time[i]:
-                s0, chained = 0, False
-            elif continuos_time[i]:
-                s0, chained = prev_disso_end, True
+            if i == guess_s0_at:
+                s0, carries_state = s0s[i], False
+            elif starts_empty[i]:
+                s0, carries_state = 0.0, False
+            elif chained[i]:
+                s0, carries_state = prev_disso_end, True
             else:
-                s0, chained = s0s[i], False
+                s0, carries_state = s0s[i], False
 
             # Same arithmetic as one_site_association_analytical and
             # one_site_dissociation_analytical
@@ -1105,7 +1159,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             out[_d_offsets[i]:_d_offsets[i + 1]] = y_disso
 
             prev_disso_end = y_disso[-1]
-            terms.append((tau, rate, s_eq, s0, chained, decay, s0_d, decay_d, s_max))
+            terms.append((tau, rate, s_eq, s0, carries_state, decay, s0_d, decay_d, s_max))
 
         _last.update(args=args, out=out, terms=terms)
         return out, terms
@@ -1123,7 +1177,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         jac = np.zeros((_total, len(args)))
         prev_disso_grad = None
 
-        for i, (tau, rate, s_eq, s0, chained, decay, s0_d, decay_d, s_max) in enumerate(terms):
+        for i, (tau, rate, s_eq, s0, carries_state, decay, s0_d, decay_d, s_max) in enumerate(terms):
             analyte_conc = analyte_conc_lst[i]
             i_t0   = start + smax_idx[i] if not fixed_t0 else None
             i_smax = start + smax_idx[i] + n_t0s if shared_smax else start + i + n_t0s
@@ -1132,7 +1186,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
             # Association: d/dp [s_eq + (s0 - s_eq) * exp(-rate * (t - t0))]
             block = jac[rows_a]
-            if chained:
+            if carries_state:
                 np.multiply(decay[:, None], prev_disso_grad, out=block)
             amplitude = (s0 - s_eq) * decay
             block[:, i_smax] += (1 - decay) * (analyte_conc / (analyte_conc + Kd))
@@ -1189,7 +1243,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  fit_sigma=False,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, cycle_id=None):
     """
     Global fit to association and dissociation traces - two-site binding model.
 
@@ -1246,6 +1300,11 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -1262,8 +1321,6 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
 
-    # Set a flag for associations that start from near-zero time.
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1286,7 +1343,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, 0.5)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
+    _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     # Pre-compute slice boundaries for output array
     _a_lengths = [len(t) for t in time_lst_assoc]
@@ -1353,7 +1410,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                 occupied, double_fraction = args[-2:]
                 fpl0 = occupied * (1 - double_fraction)
                 flpl0 = occupied * double_fraction
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 fpl0, flpl0 = prev_fpl_end, prev_flpl_end
             else:
                 fpl0, flpl0 = 0.0, 0.0
@@ -1450,7 +1507,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     fraction_site1_value=None,
     assoc_mask_lst=None,
     disso_mask_lst=None,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None,
 ):
     """
     Global fit to association and dissociation traces for a 2:1 heterogeneous ligand model.
@@ -1520,6 +1577,11 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -1534,7 +1596,6 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
 
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1556,7 +1617,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, occupied)
 
-    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
+    _, chained = association_state_flags(time_lst_assoc, disso_time_lst, cycle_id)
 
     _a_lengths = [len(t) for t in time_lst_assoc]
     _d_lengths = [len(t) for t in time_lst_disso]
@@ -1626,7 +1687,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
                 occupied1, occupied2 = args[-2:]
                 s1_0 = occupied1 * Rmax * fraction_site1
                 s2_0 = occupied2 * Rmax * (1 - fraction_site1)
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 s1_0, s2_0 = prev_s1_end, prev_s2_end
             else:
                 s1_0, s2_0 = 0.0, 0.0
@@ -1704,7 +1765,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     max_nfev=None,
     fit_signal_ratio=False, signal_ratio_value=1.0,
     assoc_mask_lst=None, disso_mask_lst=None,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None,
 ):
     """
     Global fit to association and dissociation traces - one-to-one binding model with induced fit.
@@ -1772,6 +1833,11 @@ def fit_induced_fit_sites_assoc_and_disso(
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -1785,11 +1851,9 @@ def fit_induced_fit_sites_assoc_and_disso(
     """
     # Edited with AI assistance and reviewed by a human in PR #16: carry-over only for single-cycle steps, and t0 is passed to the model.
     # Edited with AI assistance: optional global signal ratio between the induced (ES) and intermediate (E·S) complex.
-    # Set a flag for the association that was done after a dissociation step
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     # Flag associations that follow directly after the previous dissociation
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     # Preprocess time
     time_lst_assoc = [np.asarray(t) for t in assoc_time_lst]
@@ -1857,7 +1921,7 @@ def fit_induced_fit_sites_assoc_and_disso(
                 occupied, induced_fraction = args[-2:]
                 sP1L = smax * occupied * (1 - induced_fraction)
                 sP2l = smax * occupied * induced_fraction
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 _, sP1L, sP2l = last
             else:
                 sP1L, sP2l = 0, 0
@@ -1915,7 +1979,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
                                  fixed_koff=False, koff_value=None,
                                  start_candidates=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None):
+                                 *, fit_initial_state_at=None, cycle_id=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one with mass transport limitation binding model.
     
@@ -1965,6 +2029,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
         to fit (see trim_masks). The model is still evaluated at every point,
         from the first time point of each step. Default fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -1983,10 +2052,9 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     time_lst_assoc = [np.array(t) for t in assoc_time_lst]
     time_lst_disso = [np.array(t) for t in disso_time_lst]
 
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     # Flag associations that follow directly after the previous dissociation
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
@@ -2043,7 +2111,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
             if i == fit_initial_state_at:
                 s0 = s_max * args[-1]
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 s0 = prev_disso_end
             else:
                 s0 = 0.0
@@ -2203,7 +2271,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              shared_smax=False,
                                              fixed_t0=True,
                                              fixed_koff=False, koff_value=None,
-                                             assoc_mask_lst=None, disso_mask_lst=None):
+                                             assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None):
     """
     Calculate the asymmetric confidence interval for the Kd value, given a desired RSS value.
     
@@ -2245,6 +2313,11 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         to fit (see trim_masks). Only these points count in the RSS. Default
         fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     float
@@ -2263,7 +2336,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst)
+                                                     assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
     def fit_fixed_kd(Kd, start):
         """Refit with Kd fixed, starting at start; return the RSS and the parameters."""
@@ -2275,6 +2348,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
+            cycle_id=cycle_id,
             fixed_Kd=True, Kd_value=Kd,
             fixed_koff=fixed_koff, koff_value=koff_value,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
@@ -2293,7 +2367,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              smax_idx=None,
                                              shared_smax=False,
                                              fixed_t0=True,
-                                             assoc_mask_lst=None, disso_mask_lst=None):
+                                             assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None):
     """
     Calculate the asymmetric confidence interval for the koff value, given a desired RSS value.
     
@@ -2331,6 +2405,11 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         to fit (see trim_masks). Only these points count in the RSS. Default
         fits every point.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     float
@@ -2349,7 +2428,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst)
+                                                     assoc_mask_lst=assoc_mask_lst, cycle_id=cycle_id)
 
     def fit_fixed_koff(Koff, start):
         """Refit with koff fixed, starting at start; return the RSS and the parameters."""
@@ -2361,6 +2440,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
             shared_smax=shared_smax,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
+            cycle_id=cycle_id,
             fixed_koff=True, koff_value=Koff,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
 
@@ -2383,7 +2463,7 @@ def fit_bivalent_analyte_assoc_and_disso(
     fixed_kd2=False, kd2_value=None,
     assoc_mask_lst=None, disso_mask_lst=None,
     rtol=1e-8, coarse=False,
-    *, fit_initial_state_at=None,
+    *, fit_initial_state_at=None, cycle_id=None,
 ):
     """
     Global fit to association and dissociation traces - bivalent analyte model.
@@ -2449,6 +2529,11 @@ def fit_bivalent_analyte_assoc_and_disso(
         Initial guesses and bounds for the two additional fractions are
         supplied automatically.
 
+    cycle_id : sequence, optional
+        One cycle ID per trace in acquisition order, with each cycle in a
+        consecutive block. Use None for independent traces. When omitted,
+        the fitter uses its historical timing rules.
+
     Returns
     -------
     list
@@ -2466,8 +2551,7 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     # An association that starts after a dissociation of the same cycle (single
     # cycle kinetics) continues from the complexes left at its end
-    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
-    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    _, chained = association_state_flags(assoc_time_lst, disso_time_lst, cycle_id)
 
     time_lst_assoc = [np.array(t, dtype=float) for t in assoc_time_lst]
     time_lst_disso = [np.array(t, dtype=float) for t in disso_time_lst]
@@ -2512,7 +2596,7 @@ def fit_bivalent_analyte_assoc_and_disso(
                 occupied = Rmax * occupied_fraction
                 x1_0 = occupied * (1 - double_fraction)
                 x2_0 = occupied * double_fraction / 2
-            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
+            elif chained[i]:
                 x1_0, x2_0 = previous_end
             else:
                 x1_0, x2_0 = 0.0, 0.0
