@@ -11,6 +11,8 @@ import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _asymmetric_ci95_limits,
+    _one_site_kinetic_ci95,
+    _profile_kinetic_ci95,
     fit_one_site_assoc_and_disso,
     fit_one_site_association,
     fit_one_site_dissociation,
@@ -146,6 +148,94 @@ def test_failed_refit_on_one_side_preserves_the_other_limit():
 
     assert np.isnan(lower)
     assert upper == pytest.approx(3 * ESTIMATE)
+
+
+@pytest.mark.parametrize(("target_factor", "upper_unresolved"), [
+    (3.0, False),
+    (4.5, True),
+    (7.0, True),
+], ids=["crossing-before-bound", "amplitude-at-crossing", "bound-before-crossing"])
+def test_profile_checks_amplitude_at_the_rss_crossing(target_factor, upper_unresolved):
+    def fit_fixed(value, start):
+        return np.log(value / ESTIMATE) ** 2, [value >= 4 * ESTIMATE]
+
+    (lower, upper), blocked = _profile_kinetic_ci95(
+        fit_fixed, ESTIMATE, np.log(target_factor) ** 2, [False], FACTORS,
+        amplitude_at_bound=lambda fitted: fitted[0],
+    )
+
+    assert lower == pytest.approx(ESTIMATE / target_factor)
+    assert blocked is upper_unresolved
+    if upper_unresolved:
+        assert np.isnan(upper)
+    else:
+        assert upper == pytest.approx(ESTIMATE * target_factor)
+
+
+@pytest.mark.parametrize(("required_amplitude", "failed_factors", "expected_factors"), [
+    (500.0, (), [5, 50, 1000]),
+    (2000.0, (), [5, 50, 1000]),
+    (25.0, (5,), [5, 50]),
+], ids=["recovers-at-1000x", "still-bound-at-1000x", "failed-5x-reference"])
+def test_kinetic_profile_retries_only_amplitude_bounds(
+    required_amplitude, failed_factors, expected_factors,
+):
+    observed = np.zeros(12)
+    original_fit = np.full_like(observed, np.sqrt(4.0 / observed.size))
+    params = np.array([ESTIMATE, 0.0, 1.0])
+    lower = np.array([0.2, -0.01, 0.1])
+    upper = np.array([20.0, 0.1, 1.0])
+    attempted = []
+
+    def fit_model(initial_parameters, low_bounds, high_bounds, *, fixed_koff=False, koff_value=None):
+        factor = high_bounds[-1]
+        np.testing.assert_allclose(low_bounds[-1], lower[-1] / factor)
+        if fixed_koff:
+            assert lower[0] <= koff_value <= upper[0]
+            assert low_bounds[0] == lower[1]
+            assert high_bounds[0] == upper[1]
+        else:
+            np.testing.assert_equal(low_bounds[:2], lower[:2])
+            np.testing.assert_equal(high_bounds[:2], upper[:2])
+            attempted.append(factor)
+            if factor in failed_factors:
+                raise RuntimeError("Reference refit failed to converge")
+
+        response = min(required_amplitude, high_bounds[-1])
+        rate = koff_value if fixed_koff else ESTIMATE
+        reference_rss = 4.0 if response == high_bounds[-1] else 1.0
+        rss = reference_rss + np.log(rate / ESTIMATE) ** 2
+        prediction = np.full_like(observed, np.sqrt(rss / observed.size))
+        fitted = np.array([0.0, response]) if fixed_koff else np.array([rate, 0.0, response])
+        return fitted, None, [prediction]
+
+    limits = _one_site_kinetic_ci95(
+        fit_model, ([observed],), ([original_fit],), (None,),
+        params, lower, upper, ('koff',), amplitude_start=2,
+    )['koff']
+
+    assert attempted == expected_factors
+    if required_amplitude >= expected_factors[-1]:
+        assert np.isnan(limits).all()
+    else:
+        relaxed_fit = np.full_like(observed, np.sqrt(1.0 / observed.size))
+        target = get_desired_rss(observed, relaxed_fit, observed.size, len(params))
+        crossing = np.exp(np.sqrt(target - 1.0))
+        assert limits == pytest.approx((ESTIMATE / crossing, ESTIMATE * crossing))
+
+
+def test_kinetic_profile_needs_residual_degrees_of_freedom():
+    observed = np.array([1.0, 2.0])
+
+    def fit_model(*args, **kwargs):
+        pytest.fail("A profile needs more observations than fitted parameters")
+
+    limits = _one_site_kinetic_ci95(
+        fit_model, ([observed],), ([observed],), (None,),
+        [0.1, 1.5], [0.001, 0.1], [1, 5], ('koff',), amplitude_start=1,
+    )
+
+    assert np.isnan(limits['koff']).all()
 
 
 # One-to-one data with noise
@@ -290,3 +380,41 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming():
         )
         rss = get_rss(observed, np.concatenate([y[mask] for y in prediction]))
         assert rss == pytest.approx(target, rel=1e-6)
+
+
+
+def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bound():
+    rng = np.random.default_rng(81)
+    time = np.arange(0, 302, 2.0)
+    signals = [
+        one_site_association_analytical(time, 0.0, SMAX, KOFF, KD, conc)
+        + rng.normal(0, 0.035, time.size)
+        for conc in CONCS
+    ]
+
+    def fit_with_amplitude_cap(cap):
+        fitter = KineticsFitter([time] * len(CONCS), signals, CONCS)
+        fitter.get_steady_state()
+        fitter.Kd_ss = KD
+        fitter.smax_guesses_unq = [1.0]
+        fitter.Smax_upper_bound_factor = cap
+        fitter.fit_one_site_association(shared_smax=True)
+        return fitter
+
+    constrained = fit_with_amplitude_cap(1.0)
+    amplitudes_open = fit_with_amplitude_cap(25.0)
+    assert constrained.params[-1] == pytest.approx(constrained.high_bounds[-1])
+    original_params = constrained.params.copy()
+    original_bounds = (constrained.low_bounds.copy(), constrained.high_bounds.copy())
+
+    constrained.calculate_ci95()
+    amplitudes_open.calculate_ci95()
+
+    columns = ["95% CI lower", "95% CI upper"]
+    actual = constrained.fit_params_kinetics_ci95[columns].to_numpy()
+    expected = amplitudes_open.fit_params_kinetics_ci95[columns].to_numpy()
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    np.testing.assert_equal(constrained.params, original_params)
+    np.testing.assert_equal(constrained.low_bounds, original_bounds[0])
+    np.testing.assert_equal(constrained.high_bounds, original_bounds[1])

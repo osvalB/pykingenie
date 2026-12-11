@@ -2760,6 +2760,14 @@ class KineticsFitter(KineticsFitterGeneral):
         ValueError
             If a supplied setting differs from the corresponding setting of
             the active fit.
+
+        Notes
+        -----
+        The RSS profile uses the fitted rate bounds. When a response amplitude
+        reaches its bound, the profile retries with amplitude bounds expanded
+        from their fitted values by factors of 5, 50, and up to 1000. Each
+        retry refits its RSS reference, so the reference parameters can differ
+        from the stored fit.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
@@ -2791,6 +2799,7 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_disso_fit,)
             mask_groups = (mask,)
             rate_names = ('koff',)
+            amplitude_start = 1
         elif model == 'one_site_association':
             mask = trim_masks(self.time_assoc_lst, self.trim_time)
             fit_model = partial(
@@ -2801,6 +2810,7 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_assoc_fit,)
             mask_groups = (mask,)
             rate_names = ('Kd', 'koff')
+            amplitude_start = 2
         else:
             masks = self._fit_masks(self.time_assoc_lst, self.time_disso_lst)
             s0_guesses = initial_signal_guesses_where_needed(
@@ -2817,10 +2827,12 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_assoc_fit, self.signal_disso_fit)
             mask_groups = (masks['assoc_mask_lst'], masks['disso_mask_lst'])
             rate_names = ('Kd', 'koff')
+            amplitude_start = self.smax_param_start
 
         intervals = _one_site_kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
             self.params, self.low_bounds, self.high_bounds, rate_names,
+            amplitude_start=amplitude_start,
         )
         labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]'}
         self.fit_params_kinetics_ci95 = pd.DataFrame(

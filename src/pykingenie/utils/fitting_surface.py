@@ -28,7 +28,7 @@ from .signal_surface import (
 
 from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale
+from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
 
 from .math import single_exponential
 
@@ -2112,6 +2112,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
 
 _KD_CI_FACTORS = (1.1, 1.5, 2, 5, 10, 25, 50, 100)
 _KOFF_CI_FACTORS = (1.02, *_KD_CI_FACTORS)
+_KINETIC_AMPLITUDE_RETRIES = (5, 50, 1000)
 
 
 def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
@@ -2147,13 +2148,28 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
         Interval endpoints in the units of ``estimate``. A side without
         a bracketed crossing is NaN.
     """
+    limits, _ = _profile_kinetic_ci95(
+        fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+        bounds=bounds, best_rss=best_rss,
+    )
+    return limits
+
+
+def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
+                          *, bounds=None, best_rss=None, amplitude_at_bound=None):
+    """Return the two RSS limits and whether an amplitude bound blocks either side.
+
+    Reuse nuisance parameters from the nearest evaluated trial as the next start.
+    A crossing is usable only if the fitted amplitudes have room to vary there.
+    With no explicit bounds, search up to a factor of 10,000 in either direction.
+    """
     limits = (np.nan, np.nan)
     if not (np.isfinite(estimate) and estimate > 0 and np.isfinite(rss_desired) and rss_desired > 0):
-        return limits
+        return limits, False
 
     lower, upper = bounds if bounds is not None else (estimate / 1e4, estimate * 1e4)
     if not 0 <= lower <= estimate <= upper < np.inf:
-        return limits
+        return limits, False
     if lower == 0:
         # Approach a zero lower bound without evaluating a rate or Kd at zero.
         lower = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
@@ -2190,16 +2206,22 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
             refits[value] = rss, fitted
         return refits[value][0] - rss_desired
 
+    def blocked_at(value):
+        return amplitude_at_bound is not None and amplitude_at_bound(refits[value][1])
+
     try:
         center = excess(estimate)
         if not np.isfinite(center) or center > 0:
-            return limits
+            return limits, False
     except (RuntimeError, ValueError):
-        return limits
+        return limits, False
+    if blocked_at(estimate):
+        return limits, True
 
     log_estimate = np.log(estimate)
     log_steps = np.log(test_factors)
     endpoints = []
+    amplitude_blocked = False
     for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
         limit = np.nan
@@ -2209,12 +2231,23 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
         extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
         steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
         for step in np.unique(steps):
-            outer = bound if step == distance else np.exp(log_estimate + direction * step)
+            outer = bound if step == distance else np.clip(
+                np.exp(log_estimate + direction * step), lower, upper,
+            )
             if outer == inner:
                 continue
             try:
                 if excess(outer) >= 0:
-                    limit = brentq(excess, *sorted((inner, outer)), xtol=1e-12 * estimate, rtol=1e-8)
+                    root = brentq(excess, *sorted((inner, outer)), xtol=1e-12 * estimate, rtol=1e-8)
+                    # The outer trial can overshoot both the root and an amplitude bound.
+                    excess(root)
+                    root_blocked = blocked_at(root)
+                    if not root_blocked:
+                        limit = root
+                    amplitude_blocked |= root_blocked
+                    break
+                if blocked_at(outer):
+                    amplitude_blocked = True
                     break
             except (RuntimeError, ValueError):
                 # An unsuccessful refit cannot establish a crossing on this side.
@@ -2222,11 +2255,11 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
             inner = outer
         endpoints.append(limit)
 
-    return tuple(endpoints)
+    return tuple(endpoints), amplitude_blocked
 
 
 def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                           params, low_bounds, high_bounds, rate_names):
+                           params, low_bounds, high_bounds, rate_names, *, amplitude_start):
     """Profile Kd and k_off for a one-site kinetic model.
 
     Parameters
@@ -2247,6 +2280,9 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         Names of the leading parameters in ``params`` to profile, in the
         same order. Use ``("koff",)`` for dissociation-only fits and
         ``("Kd", "koff")`` for fits that include association data.
+    amplitude_start : int
+        Index of the first response amplitude in the full parameter vector.
+        Only the parameters from this index onward can use wider bounds.
 
     Returns
     -------
@@ -2257,46 +2293,84 @@ def _one_site_kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     mask = _concat_masks(mask_groups, signal_groups)
     if mask is None:
         mask = slice(None)
-    observed = concat_signal_lst([trace for group in signal_groups for trace in group])[mask]
-    fitted = concat_signal_lst([trace for group in fitted_groups for trace in group])[mask]
-    best_rss = get_rss(observed, fitted)
-    rss_target = rss_p(best_rss, observed.size, len(params), 0.05) if observed.size > len(params) else np.nan
 
-    params, low_bounds, high_bounds = map(np.asarray, (params, low_bounds, high_bounds))
-    intervals = {}
-    for index, name in enumerate(rate_names):
-        free = np.arange(len(params)) != index
-        lower, upper = low_bounds[free], high_bounds[free]
+    def vector(groups):
+        return concat_signal_lst([trace for group in groups for trace in group])[mask]
 
-        def fit_fixed(value, start):
-            """Refit the model at a fixed value of the profiled parameter.
+    observed = vector(signal_groups)
+    intervals = dict.fromkeys(rate_names, (np.nan, np.nan))
+    if observed.size <= len(params):
+        return intervals
 
-            Parameters
-            ----------
-            value : float
-                Fixed value of the profiled parameter.
-            start : array_like
-                Starting values of the free parameters, clipped to their bounds.
+    params, low_bounds, high_bounds = (
+        np.asarray(values, dtype=float) for values in (params, low_bounds, high_bounds)
+    )
+    reference = params
+    best_rss = get_rss(observed, vector(fitted_groups))
+    amplitudes = slice(amplitude_start, None)
+    # Fixing a leading rate parameter shifts the amplitude block left by one.
+    free_amplitudes = slice(amplitude_start - 1, None)
+    pending = list(enumerate(rate_names))
+    for factor in (1, *_KINETIC_AMPLITUDE_RETRIES):
+        lower, upper = low_bounds.copy(), high_bounds.copy()
+        if factor != 1:
+            lower[amplitudes] = [expand_low_bound(bound, factor) for bound in low_bounds[amplitudes]]
+            upper[amplitudes] = [expand_high_bound(bound, factor) for bound in high_bounds[amplitudes]]
+            try:
+                reference, _, *predictions = fit_model(
+                    initial_parameters=np.clip(reference, lower, upper), low_bounds=lower, high_bounds=upper,
+                )
+            except (RuntimeError, ValueError):
+                continue
+            best_rss = get_rss(observed, vector(predictions))
 
-            Returns
-            -------
-            rss : float
-                Residual sum of squares over the observations used in the fit.
-            refitted : numpy.ndarray
-                Optimized values of the free parameters, in fit order.
-            """
-            refitted, _, *predictions = fit_model(
-                initial_parameters=np.clip(start, lower, upper), low_bounds=lower, high_bounds=upper,
-                **{f'fixed_{name}': True, f'{name}_value': value},
+        rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
+        blocked = []
+        for index, name in pending:
+            free = np.arange(len(params)) != index
+            free_lower, free_upper = lower[free], upper[free]
+
+            def fit_fixed(value, start):
+                """Refit the model at a fixed value of the profiled parameter.
+
+                Parameters
+                ----------
+                value : float
+                    Fixed value of the profiled parameter.
+                start : array_like
+                    Starting values of the free parameters, clipped to their bounds.
+
+                Returns
+                -------
+                rss : float
+                    Residual sum of squares over the observations used in the fit.
+                refitted : numpy.ndarray
+                    Optimized values of the free parameters, in fit order.
+                """
+                refitted, _, *predictions = fit_model(
+                    initial_parameters=np.clip(start, free_lower, free_upper),
+                    low_bounds=free_lower, high_bounds=free_upper,
+                    **{f'fixed_{name}': True, f'{name}_value': value},
+                )
+                return get_rss(observed, vector(predictions)), refitted
+
+            def at_amplitude_bound(fitted):
+                response = fitted[free_amplitudes]
+                at_lower = np.isclose(response, free_lower[free_amplitudes], rtol=1e-6, atol=1e-12)
+                at_upper = np.isclose(response, free_upper[free_amplitudes], rtol=1e-6, atol=1e-12)
+                return bool(np.any(at_lower | at_upper))
+
+            factors = _KD_CI_FACTORS if name == 'Kd' else _KOFF_CI_FACTORS
+            intervals[name], amplitude_blocked = _profile_kinetic_ci95(
+                fit_fixed, reference[index], rss_target, reference[free], factors,
+                bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
+                amplitude_at_bound=at_amplitude_bound,
             )
-            predicted = concat_signal_lst([trace for group in predictions for trace in group])[mask]
-            return get_rss(observed, predicted), refitted
-
-        factors = _KD_CI_FACTORS if name == 'Kd' else _KOFF_CI_FACTORS
-        intervals[name] = _asymmetric_ci95_limits(
-            fit_fixed, params[index], rss_target, params[free], factors,
-            bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
-        )
+            if amplitude_blocked:
+                blocked.append((index, name))
+        if not blocked:
+            break
+        pending = blocked
 
     return intervals
 
@@ -2344,7 +2418,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         If True, koff is fixed to koff_value, default is False.
     koff_value : float, optional
         Value of koff to use if fixed_koff is True.
-        
+
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). Only these points count in the RSS. Default
@@ -2429,7 +2503,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         If True, the s_max parameters are shared between traces
     fixed_t0 : bool, optional
         If True, t0 is fixed to 0, otherwise we fit it, default is True
-        
+
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). Only these points count in the RSS. Default
