@@ -2516,6 +2516,53 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     return intervals
 
 
+def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
+                      params, low_bounds, high_bounds, *, amplitude_indices, reference_start=None):
+    """Profile the derived second-arm Kd2 while respecting both rate bounds."""
+    ratio_params, ratio_lower, ratio_upper = (
+        np.array(values, dtype=float, copy=True) for values in (params, low_bounds, high_bounds)
+    )
+    kd2_lower, kd2_upper = ratio_lower[3], ratio_upper[3]
+    ratio_params[3] /= ratio_params[2]
+    ratio_lower[3] = kd2_lower / ratio_upper[2]
+    ratio_upper[3] = kd2_upper / ratio_lower[2]
+    if reference_start is not None:
+        reference_start = np.array(reference_start, dtype=float, copy=True)
+        reference_start[3] /= reference_start[2]
+
+    def fit_ratio(initial_parameters, low_bounds, high_bounds, *, fixed_Kd2=False, Kd2_value=None):
+        # Coordinate 3 is the derived ratio in the profiler and kd2 in the full fit.
+        start, lower, upper = (
+            np.array(values, dtype=float, copy=True) for values in (initial_parameters, low_bounds, high_bounds)
+        )
+        if not fixed_Kd2:
+            lower[3], upper[3] = kd2_lower, kd2_upper
+            start[3] = np.clip(start[3] * start[2], kd2_lower, kd2_upper)
+            params, cov, *predictions = fit_model(start, lower, upper)
+            params[3] /= params[2]
+            return params, cov, *predictions
+
+        # kd2 = ka2 * Kd2, so the saved kd2 bounds constrain the free ka2.
+        lower[2] = max(lower[2], kd2_lower / Kd2_value)
+        upper[2] = min(upper[2], kd2_upper / Kd2_value)
+        if lower[2] >= upper[2] or np.isclose(lower[2], upper[2], rtol=8 * np.finfo(float).eps, atol=0):
+            # At a ratio boundary the two rate bounds can determine ka2 exactly.
+            ka2 = np.clip(lower[2], ratio_lower[2], ratio_upper[2])
+            params, cov, *predictions = fit_model(
+                np.delete(start, 2), np.delete(lower, 2), np.delete(upper, 2),
+                fixed_ka2=True, ka2_value=ka2, Kd2_value=Kd2_value,
+            )
+            return np.insert(params, 2, ka2), cov, *predictions
+
+        return fit_model(np.clip(start, lower, upper), lower, upper, Kd2_value=Kd2_value)
+
+    return _kinetic_ci95(
+        fit_ratio, signal_groups, fitted_groups, mask_groups,
+        ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
+        amplitude_indices=amplitude_indices, reference_start=reference_start,
+    )['Kd2']
+
+
 def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
                                              disso_signal_lst, disso_time_lst,
@@ -2733,6 +2780,8 @@ def fit_bivalent_analyte_assoc_and_disso(
     assoc_mask_lst=None, disso_mask_lst=None,
     rtol=1e-8, coarse=False,
     *, fit_initial_state_at=None,
+    fixed_Kd1=False, Kd1_value=None, fixed_koff1=False, koff1_value=None,
+    Kd2_value=None,
 ):
     """
     Global fit to association and dissociation traces - bivalent analyte model.
@@ -2743,8 +2792,9 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     Parameter order when fitting:
     [Kd1, koff1, ka2, kd2, (t0...), Rmax_1, Rmax_2, ...]
-    ka2 and kd2 are left out when fixed, and t0 when fixed_t0 is True
-    (one t0 per Rmax group otherwise). When fit_initial_state_at is set, the
+    Omit fixed parameters, including kd2 when Kd2_value is supplied.
+    Omit t0 when fixed_t0 is True (one t0 per Rmax group otherwise).
+    When fit_initial_state_at is set, the
     fit appends the initial fraction of occupied ligand and the fraction of
     that occupancy due to doubly bound analyte.
 
@@ -2773,6 +2823,17 @@ def fit_bivalent_analyte_assoc_and_disso(
     fixed_t0 : bool, optional
         If True, t0 is fixed to 0, otherwise one t0 per Rmax group is fitted,
         default is True.
+    fixed_Kd1 : bool, optional
+        If True, Kd1 is fixed to Kd1_value.
+    Kd1_value : float, optional
+        Fixed first-arm dissociation constant in µM.
+    fixed_koff1 : bool, optional
+        If True, koff1 is fixed to koff1_value.
+    koff1_value : float, optional
+        Fixed first-arm dissociation rate in 1/s.
+    Kd2_value : float, optional
+        Fix the derived second-arm dissociation constant in signal units.
+        The model uses kd2 = ka2 * Kd2_value, taking precedence over kd2_value.
     fixed_ka2 : bool, optional
         If True, ka2 is fixed to ka2_value, default is False.
     ka2_value : float, optional
@@ -2823,7 +2884,8 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     n_traces = len(time_lst_assoc)
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)
-    n_kinetic = 4 - fixed_ka2 - fixed_kd2
+    free_kd2 = not fixed_kd2 and Kd2_value is None
+    n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
     rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
 
     if fit_initial_state_at is not None:
@@ -2842,11 +2904,16 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     def fit_fx(dummyVariable, *args):
         """Evaluate the global bivalent analyte association and dissociation model."""
-        Kd1, koff1 = args[0], args[1]
-        idx = 2
+        Kd1 = Kd1_value if fixed_Kd1 else args[0]
+        idx = int(not fixed_Kd1)
+        koff1 = koff1_value if fixed_koff1 else args[idx]
+        idx += not fixed_koff1
         ka2 = ka2_value if fixed_ka2 else args[idx]
         idx += not fixed_ka2
-        kd2 = kd2_value if fixed_kd2 else args[idx]
+        if Kd2_value is not None:
+            kd2 = ka2 * Kd2_value
+        else:
+            kd2 = kd2_value if fixed_kd2 else args[idx]
 
         out = np.empty(_total)
         previous_end = (0.0, 0.0)

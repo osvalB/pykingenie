@@ -22,6 +22,7 @@ from .utils.fitting_surface import (
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
     _kinetic_ci95,
+    _bivalent_kd2_ci95,
     initial_signal_guesses_where_needed,
     trim_masks,
     get_smax_upper_bound_factor,
@@ -2755,7 +2756,9 @@ class KineticsFitter(KineticsFitterGeneral):
             two-to-one fits also report sigma when cooperativity was fitted.
             Mass-transport fits report one Ktr interval per Smax group in group
             order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
-            when fitted. Unresolved endpoints are NaN. Unsupported fits get an empty table.
+            when fitted. Bivalent-analyte fits report the four fitted kinetic
+            parameters and the derived second-arm Kd2. Unresolved endpoints are
+            NaN. Unsupported fits get an empty table.
 
         Raises
         ------
@@ -2790,6 +2793,7 @@ class KineticsFitter(KineticsFitterGeneral):
         if model not in (
             'one_site_association', 'one_site_dissociation', 'one_site_association_and_dissociation',
             'two_site_association_and_dissociation', 'one_site_if_assoc_and_disso',
+            'bivalent_analyte_association_and_dissociation',
         ):
             self.fit_params_kinetics_ci95 = pd.DataFrame()
             return None
@@ -2845,6 +2849,17 @@ class KineticsFitter(KineticsFitterGeneral):
                         'fit_signal_ratio': False, 'signal_ratio_value': value,
                     }
                     linear_profiles = ('signal_ratio',)
+            elif model == 'bivalent_analyte_association_and_dissociation':
+                joint_fit = fit_bivalent_analyte_assoc_and_disso
+                fit_options = {}
+                reference_start = self.p0
+                amplitude_start = len(self.params) - len(self.Smax)
+                profile_indices = {'Kd1': 0, 'koff1': 1, 'ka2': 2, 'kd2': 3}
+                labels = {
+                    'Kd1': 'Kd1 [µM]', 'koff1': 'k_off1 [1/s]',
+                    'ka2': 'k_a2 [1/(signal·s)]', 'kd2': 'k_d2 [1/s]',
+                    'Kd2': '(Derived) Kd2 [signal]',
+                }
             elif fit_settings['fit_ktr']:
                 joint_fit = fit_one_site_assoc_and_disso_ktr
                 fit_options = {}
@@ -2883,6 +2898,13 @@ class KineticsFitter(KineticsFitterGeneral):
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start,
         )
+        if model == 'bivalent_analyte_association_and_dissociation':
+            intervals['Kd2'] = _bivalent_kd2_ci95(
+                fit_model, signal_groups, fitted_groups, mask_groups,
+                self.params, self.low_bounds, self.high_bounds,
+                amplitude_indices=np.arange(amplitude_start, len(self.params)),
+                reference_start=reference_start,
+            )
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],

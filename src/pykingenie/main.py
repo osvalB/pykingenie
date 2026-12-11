@@ -1207,6 +1207,7 @@ class KineticsAnalyzer:
         two-to-one fits also report sigma when cooperativity was fitted.
         Mass-transport fits report one Ktr interval per Smax group. Induced
         fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
+        Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
         Read the results from each fitting object's fit_params_kinetics_ci95 table.
         """
         for kf in self.fittings.values():
