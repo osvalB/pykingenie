@@ -2753,8 +2753,9 @@ class KineticsFitter(KineticsFitterGeneral):
             and joint association/dissociation fits have rows for Kd (µM) and
             k_off (1/s). Dissociation-only fits have a row for k_off. Joint
             two-to-one fits also report sigma when cooperativity was fitted.
-            Mass-transport fits report one Ktr interval per Smax group, in group
-            order. Unresolved endpoints are NaN. Unsupported fits get an empty table.
+            Mass-transport fits report one Ktr interval per Smax group in group
+            order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
+            when fitted. Unresolved endpoints are NaN. Unsupported fits get an empty table.
 
         Raises
         ------
@@ -2768,7 +2769,8 @@ class KineticsFitter(KineticsFitterGeneral):
         When a response amplitude reaches its bound, the profile retries with
         amplitude bounds expanded by factors of 5, 50, and up to 1000. Each
         retry refits its RSS reference, so the reference parameters can differ
-        from the stored fit.
+        from the stored fit. Induced-fit reference retries also try the original
+        starting parameters and retain the lower RSS.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
@@ -2787,7 +2789,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         if model not in (
             'one_site_association', 'one_site_dissociation', 'one_site_association_and_dissociation',
-            'two_site_association_and_dissociation',
+            'two_site_association_and_dissociation', 'one_site_if_assoc_and_disso',
         ):
             self.fit_params_kinetics_ci95 = pd.DataFrame()
             return None
@@ -2795,6 +2797,8 @@ class KineticsFitter(KineticsFitterGeneral):
         profile_indices = {'Kd': 0, 'koff': 1}
         labels = {'Kd': 'Kd [µM]', 'koff': 'k_off [1/s]', 'sigma': 'sigma'}
         fixed_options = {}
+        linear_profiles = ()
+        reference_start = None
         if model == 'one_site_dissociation':
             signal = self.disso_lst_subset
             time = self.time_disso_lst_subset
@@ -2823,6 +2827,24 @@ class KineticsFitter(KineticsFitterGeneral):
                 if self.fit_sigma:
                     profile_indices['sigma'] = 2
                 amplitude_start = len(self.params) - len(self.Smax)
+            elif model == 'one_site_if_assoc_and_disso':
+                joint_fit = fit_induced_fit_sites_assoc_and_disso
+                fit_signal_ratio = getattr(self, 'fit_signal_ratio', False)
+                fit_options = {'fit_signal_ratio': fit_signal_ratio, 'max_nfev': 400 * len(self.params)}
+                reference_start = self.p0
+                amplitude_start = len(self.params) - len(self.Smax)
+                profile_indices = {'kon1': 0, 'koff1': 1, 'kon2': 2, 'koff2': 3}
+                labels = {
+                    'kon1': 'k_on [1/(s*µM)]', 'koff1': 'k_off [1/s]',
+                    'kon2': 'k_c [1/s]', 'koff2': 'k_rev [1/s]',
+                }
+                if fit_signal_ratio:
+                    profile_indices['signal_ratio'] = 4
+                    labels['signal_ratio'] = 'Signal ratio (AL/ALint)'
+                    fixed_options['signal_ratio'] = lambda value: {
+                        'fit_signal_ratio': False, 'signal_ratio_value': value,
+                    }
+                    linear_profiles = ('signal_ratio',)
             elif fit_settings['fit_ktr']:
                 joint_fit = fit_one_site_assoc_and_disso_ktr
                 fit_options = {}
@@ -2858,7 +2880,8 @@ class KineticsFitter(KineticsFitterGeneral):
             fit_model, signal_groups, fitted_groups, mask_groups,
             self.params, self.low_bounds, self.high_bounds, profile_indices,
             amplitude_indices=np.arange(amplitude_start, len(self.params)),
-            fixed_options=fixed_options,
+            fixed_options=fixed_options, linear_profiles=linear_profiles,
+            reference_start=reference_start,
         )
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],

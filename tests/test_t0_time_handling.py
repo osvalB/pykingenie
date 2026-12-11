@@ -226,6 +226,6 @@ def test_ci95_is_empty_for_unsupported_fits():
     fitter.calculate_ci95()
     assert not fitter.fit_params_kinetics_ci95.empty
 
-    fitter.model = 'one_site_if_assoc_and_disso'
+    fitter.model = 'bivalent_analyte_association_and_dissociation'
     fitter.calculate_ci95()
     assert fitter.fit_params_kinetics_ci95.empty

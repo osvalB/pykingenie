@@ -423,6 +423,19 @@ def test_kinetic_profile_needs_residual_degrees_of_freedom():
     assert np.isnan(limits['koff']).all()
 
 
+def test_linear_rss_profile_crosses_zero_and_respects_a_negative_bound():
+    def fit_fixed(value, start):
+        return 1.0 + (value + 0.2) ** 2, start
+
+    limits, blocked = _profile_kinetic_ci95(
+        fit_fixed, -0.2, 1.09, [], FACTORS, bounds=(-0.35, 1.0), linear=True,
+    )
+
+    assert np.isnan(limits[0])
+    assert limits[1] == pytest.approx(0.1)
+    assert not blocked
+
+
 # One-to-one data with noise
 
 KD, KOFF, SMAX = 0.5, 0.01, 5.0

@@ -2188,11 +2188,11 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
 
 
 def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
-                          *, bounds=None, best_rss=None, amplitude_at_bound=None):
-    """Find RSS threshold crossings around a positive fitted parameter.
+                          *, bounds=None, best_rss=None, amplitude_at_bound=None, linear=False):
+    """Find RSS threshold crossings around a fitted parameter.
 
     Refits start from the nuisance parameters of the nearest evaluated
-    trial, measured in log parameter space.
+    trial, measured on the chosen search scale.
 
     Parameters
     ----------
@@ -2217,6 +2217,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         Function that receives the fitted nuisance parameters and returns
         whether any response amplitude is at its current bound. Omit it to
         search without checking amplitude bounds.
+    linear : bool, optional
+        Search in the original parameter units, including zero or negative
+        values within the supplied bounds. Default is a positive log-scale search.
 
     Returns
     -------
@@ -2228,13 +2231,15 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         was found, or affected the reference fit or a threshold crossing.
     """
     limits = (np.nan, np.nan)
-    if not (np.isfinite(estimate) and estimate > 0 and np.isfinite(rss_desired) and rss_desired > 0):
+    if not (np.isfinite(estimate) and np.isfinite(rss_desired) and rss_desired > 0):
         return limits, False
 
     lower, upper = bounds if bounds is not None else (estimate / 1e4, estimate * 1e4)
-    if not 0 <= lower <= estimate <= upper < np.inf:
+    if not np.isfinite(lower) or not lower <= estimate <= upper < np.inf:
         return limits, False
-    if lower == 0:
+    if not linear and (lower < 0 or estimate <= 0):
+        return limits, False
+    if not linear and lower == 0:
         # Approach a zero lower bound without evaluating a rate or Kd at zero.
         lower = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
 
@@ -2262,7 +2267,10 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         if value not in refits:
             start = initial_parameters
             if refits:
-                nearest = min(refits, key=lambda tried: abs(np.log(tried / value)))
+                if linear:
+                    nearest = min(refits, key=lambda tried: abs(tried - value))
+                else:
+                    nearest = min(refits, key=lambda tried: abs(np.log(tried / value)))
                 start = refits[nearest][1]
             rss, fitted = fit_fixed(value, start)
             if not np.isfinite(rss):
@@ -2295,27 +2303,36 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     if blocked_at(estimate):
         return limits, True
 
-    log_estimate = np.log(estimate)
-    log_steps = np.log(test_factors)
+    if not linear:
+        log_estimate = np.log(estimate)
+        log_steps = np.log(test_factors)
+    xtol = 1e-12 * (max(1.0, abs(estimate)) if linear else estimate)
     endpoints = []
     amplitude_blocked = False
     for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
         limit = np.nan
-        distance = abs(np.log(bound) - log_estimate)
-        steps = np.minimum(log_steps, distance)
-        # Extend the search using log-spaced brackets, all the way to the bound.
-        extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
-        steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
-        for step in np.unique(steps):
-            outer = bound if step == distance else np.clip(
-                np.exp(log_estimate + direction * step), lower, upper,
+        if linear:
+            # Sample progressively farther from the estimate and include the exact bound.
+            fractions = np.geomspace(1e-4, 1.0, 13)
+            trials = np.r_[estimate + (bound - estimate) * fractions[:-1], bound]
+        else:
+            distance = abs(np.log(bound) - log_estimate)
+            steps = np.minimum(log_steps, distance)
+            # Extend the search using log-spaced brackets, all the way to the bound.
+            extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
+            steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
+            trials = (
+                bound if step == distance else np.exp(log_estimate + direction * step)
+                for step in np.unique(steps)
             )
+        for trial in trials:
+            outer = np.clip(trial, lower, upper)
             if outer == inner:
                 continue
             try:
                 if excess(outer) >= 0:
-                    root = brentq(excess, *sorted((inner, outer)), xtol=1e-12 * estimate, rtol=1e-8)
+                    root = brentq(excess, *sorted((inner, outer)), xtol=xtol, rtol=1e-8)
                     # The outer trial can overshoot both the root and an amplitude bound.
                     excess(root)
                     root_blocked = blocked_at(root)
@@ -2337,7 +2354,7 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                   params, low_bounds, high_bounds, profile_indices, *, amplitude_indices,
-                  fixed_options=None):
+                  fixed_options=None, linear_profiles=(), reference_start=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -2362,6 +2379,12 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     fixed_options : dict of str to callable, optional
         Overrides for parameters with model-specific fixing options. Each
         callable accepts a trial value and returns keyword arguments for the fitter.
+    linear_profiles : sequence of str, optional
+        Names of parameters to search in their original units. The other
+        parameters use the positive log-scale search.
+    reference_start : array_like, optional
+        Second starting point for amplitude-expanded reference refits. Use
+        the refit with lower RSS when both starting points succeed.
 
     Returns
     -------
@@ -2408,13 +2431,22 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         if factor != 1:
             lower[amplitudes] = [expand_low_bound(bound, factor) for bound in low_bounds[amplitudes]]
             upper[amplitudes] = [expand_high_bound(bound, factor) for bound in high_bounds[amplitudes]]
-            try:
-                reference, _, *predictions = fit_model(
-                    initial_parameters=np.clip(reference, lower, upper), low_bounds=lower, high_bounds=upper,
-                )
-            except (RuntimeError, ValueError):
+            starts = (reference,) if reference_start is None else (reference, reference_start)
+            retry_rss = np.inf
+            for start in starts:
+                try:
+                    candidate, _, *predictions = fit_model(
+                        initial_parameters=np.clip(start, lower, upper),
+                        low_bounds=lower, high_bounds=upper,
+                    )
+                except (RuntimeError, ValueError):
+                    continue
+                candidate_rss = get_rss(observed, vector(predictions))
+                if candidate_rss < retry_rss:
+                    reference, retry_rss = candidate, candidate_rss
+            if not np.isfinite(retry_rss):
                 continue
-            best_rss = get_rss(observed, vector(predictions))
+            best_rss = retry_rss
 
         rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
         blocked = []
@@ -2469,11 +2501,11 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                 at_upper = np.isclose(response, free_upper[free_amplitudes], rtol=1e-6, atol=1e-12)
                 return bool(np.any(at_lower | at_upper))
 
-            factors = _KOFF_CI_FACTORS if name == 'koff' else _KD_CI_FACTORS
+            factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
             intervals[name], amplitude_blocked = _profile_kinetic_ci95(
                 fit_fixed, reference[index], rss_target, reference[free], factors,
                 bounds=(low_bounds[index], high_bounds[index]), best_rss=best_rss,
-                amplitude_at_bound=at_amplitude_bound,
+                amplitude_at_bound=at_amplitude_bound, linear=name in linear_profiles,
             )
             if amplitude_blocked:
                 blocked.append((name, index))
