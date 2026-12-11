@@ -407,12 +407,16 @@ def test_plotly_steady_state_draws_the_model_across_alternating_exclusions(model
     assert [np.isnan(predictions).sum() for predictions in fit.signal_ss_fit] == [4, 5]
 
 
-def test_plotly_steady_state_connects_finite_saved_predictions_without_model_parameters():
+@pytest.mark.parametrize("fit_params", [
+    None, pd.DataFrame({"Kd [µM]": [np.nan], "Smax": [4.0]}),
+], ids=["missing-model-parameters", "incomplete-model-parameters"])
+def test_plotly_steady_state_connects_finite_saved_predictions_without_model_parameters(fit_params):
     fit = SimpleNamespace(
         names=["sample_id_0", "sample_id_1"],
         lig_conc_lst_per_id=[[4.0, 2.0, 0.0, 1.0], [1.0, 2.0]],
         signal_ss=[[4.0, 3.0, 0.0, 1.0], [1.0, 2.0]],
         signal_ss_fit=[[3.9, np.nan, 0.0, 1.1], [np.nan, 2.1]],
+        fit_params_ss=fit_params,
     )
     kinetics = analyzer(sample=fit)
     figure = plot_steady_state(kinetics, plot_fit=True)
