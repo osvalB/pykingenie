@@ -715,8 +715,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
         The model is the weighted sum of two independent 1:1 interactions.
         Kd1, Kd2, and fraction_site1 are shared across all Smax groups; each
-        group has its own total Rmax. Profile-RSS 95% confidence limits are
-        reported for Kd1, Kd2, and fraction_site1 within their final fit bounds.
+        group has its own total Rmax. The fit and all RSS refits enforce
+        Kd1 <= Kd2, so fraction_site1 refers to the higher-affinity site.
+        Profile-RSS 95% confidence limits for Kd1, Kd2, and fraction_site1
+        use their final fit bounds.
 
         Returns
         -------
@@ -751,7 +753,8 @@ class KineticsFitter(KineticsFitterGeneral):
             low_bounds.append(max(ymax * 0.2, 1e-12))
             high_bounds.append(max(ymax * upper_bound, 1e-12))
 
-        fit, cov, fit_vals = fit_steady_state_two_site_heterogeneous_ligand(
+        fit_model = partial(fit_steady_state_two_site_heterogeneous_ligand, order_kd=True)
+        fit, cov, fit_vals = fit_model(
             self.signal_ss,
             self.lig_conc_lst_per_id,
             p0,
@@ -768,7 +771,7 @@ class KineticsFitter(KineticsFitterGeneral):
             fit=fit,
             cov=cov,
             fit_vals=fit_vals,
-            fit_fx=fit_steady_state_two_site_heterogeneous_ligand,
+            fit_fx=fit_model,
             low_bounds=low_bounds,
             high_bounds=high_bounds,
             times=3,
@@ -799,7 +802,7 @@ class KineticsFitter(KineticsFitterGeneral):
             names = [self.names[0] for _ in range(n_groups)]
 
         intervals = _steady_state_asymmetric_ci95(
-            fit_steady_state_two_site_heterogeneous_ligand, self.signal_ss, self.lig_conc_lst_per_id,
+            fit_model, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, ('Kd1', 'Kd2', 'fraction_site1'), amplitude_start=3,
             high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
         )

@@ -658,6 +658,8 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     Kd2_value=None,
     fixed_fraction_site1=False,
     fraction_site1_value=None,
+    *,
+    order_kd=False,
 ):
     """
     Fit a 2:1 heterogeneous ligand steady-state binding model.
@@ -697,6 +699,10 @@ def fit_steady_state_two_site_heterogeneous_ligand(
         If True, keep fraction_site1 fixed to fraction_site1_value.
     fraction_site1_value : float, optional
         Value to use when fixed_fraction_site1=True.
+    order_kd : bool, optional
+        Constrain Kd1 <= Kd2 within the supplied bounds. This assigns the
+        higher-affinity interaction to site 1 in fits and fixed-parameter refits.
+        The default leaves the labels in the caller's parameter order.
 
     Returns
     -------
@@ -743,13 +749,16 @@ def fit_steady_state_two_site_heterogeneous_ligand(
         return out
 
     # The Kds and Rmax span orders of magnitude: on a linear scale, many fits do not converge
-    global_fit_params, cov = curve_fit_log_scale(
-        fit_fx,
-        1,
-        all_signal,
-        p0=initial_parameters,
-        bounds=(low_bounds, high_bounds),
-    )
+    if order_kd:
+        kd_indices = (None if fixed_Kd1 else 0, None if fixed_Kd2 else int(not fixed_Kd1))
+        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
+            fit_fx, all_signal, initial_parameters, low_bounds, high_bounds,
+            kd_indices, (Kd1_value, Kd2_value),
+        )
+    else:
+        global_fit_params, cov = curve_fit_log_scale(
+            fit_fx, 1, all_signal, p0=initial_parameters, bounds=(low_bounds, high_bounds),
+        )
 
     fit_values_flat = fit_fx(1, *global_fit_params)
     fitted_values = []

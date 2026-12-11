@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+import pykingenie.fitter_surface as surface
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _steady_state_asymmetric_ci95,
@@ -206,6 +207,39 @@ def test_heterogeneous_ligand_profiles_kds_and_fraction(excluded, expected_kd1, 
             fixed_fraction_site1=True, fraction_site1_value=fraction,
         )
         assert get_rss(observed, np.concatenate(fitted)) == pytest.approx(target, rel=1e-6)
+
+
+def test_heterogeneous_steady_state_profiles_keep_the_higher_affinity_site_first(monkeypatch):
+    concentrations = np.geomspace(0.02, 15.0, 14)
+    signal = steady_state_two_site_heterogeneous_ligand(concentrations, 5.8, 0.25, 1.0, 0.25)
+    signal += np.random.default_rng(2).normal(0, 0.05, concentrations.size)
+
+    profile_names = ("Kd1", "Kd2", "fraction_site1")
+    seen_profiles = set()
+    original = surface.fit_steady_state_two_site_heterogeneous_ligand
+
+    def record_refit(*args, **kwargs):
+        assert kwargs["order_kd"] is True
+        params, covariance, predictions = original(*args, **kwargs)
+        completed = params
+        for index, name in enumerate(profile_names):
+            if kwargs.get(f"fixed_{name}"):
+                seen_profiles.add(name)
+                completed = np.insert(completed, index, kwargs[f"{name}_value"])
+        assert completed[0] <= completed[1]
+        return params, covariance, predictions
+
+    monkeypatch.setattr(surface, "fit_steady_state_two_site_heterogeneous_ligand", record_refit)
+    fitter = fit_titration(concentrations, signal, model="two_site_heterogeneous_ligand")
+    row = fitter.fit_params_ss.iloc[0]
+
+    assert seen_profiles == set(profile_names)
+    assert row["Kd1 [µM]"] < row["Kd2 [µM]"]
+    # The unordered profile once accepted a lower-RSS fit on the swapped branch
+    # and consequently found no lower Kd2 crossing.
+    assert row["Kd2_min95"] == pytest.approx(0.682312, rel=0.003)
+    assert row["Kd2_min95"] < row["Kd2 [µM]"]
+    assert np.isnan(row["Kd2_max95"])
 
 
 @pytest.mark.parametrize(
