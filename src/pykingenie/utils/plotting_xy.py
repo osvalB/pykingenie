@@ -1234,7 +1234,7 @@ def plot_steady_state(
 ):
     """Plot steady-state observations on log concentration axes.
 
-    An orange × marks each observation excluded from the steady-state fit,
+    A gray × marks each observation excluded from the steady-state fit,
     even when the fitted line is hidden.
     Enable fitted curves with ``TraceConfig(show_fit=True)``.
     """
@@ -1304,7 +1304,7 @@ def plot_steady_state(
                 excluded_concentrations,
                 excluded_signals,
                 name="Excluded from fit",
-                color="#B54708",
+                color="#666666",
                 size=trace.marker_size * 1.4,
                 opacity=trace.opacity,
                 density=False,

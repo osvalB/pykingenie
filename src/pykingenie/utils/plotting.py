@@ -313,7 +313,7 @@ def plot_steady_state(pyKinetics,
     """
     Plot steady-state data for a KineticsAnalyzer experiment.
 
-    An orange × marks each observation excluded from the steady-state fit,
+    A gray × marks each observation excluded from the steady-state fit,
     even when the fitted line is hidden.
 
     Parameters
@@ -383,7 +383,7 @@ def plot_steady_state(pyKinetics,
                 x=excluded_concentrations, y=excluded_signals, mode='markers',
                 name='Excluded from fit', legendgroup='steady_state_excluded',
                 showlegend=not excluded_legend_shown,
-                marker=dict(symbol='x', color='#B54708', size=marker_size * 1.4),
+                marker=dict(symbol='x', color='#666666', size=marker_size * 1.4),
             ))
             excluded_legend_shown = True
         fig_lst.append(fig)
