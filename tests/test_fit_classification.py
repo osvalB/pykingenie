@@ -223,6 +223,43 @@ def test_mck_kinetics_starts_with_no_steady_state_guess_when_qc_allows_it(region
     assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
 
 
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+@pytest.mark.parametrize("has_usable_dissociation", [True, False], ids=["partial-dissociation", "no-dissociation"])
+def test_kinetics_fits_when_trimming_removes_dissociation_samples(region, has_usable_dissociation):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    doses = [0.10, 0.35, 1.40]
+    assoc_time = np.arange(51.0)
+    short_disso, long_disso = np.arange(4.0), np.arange(0.0, 90.0, 0.5)
+    disso_times = [short_disso] + [long_disso if has_usable_dissociation else short_disso] * 2
+    associations = [
+        one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+        for dose in doses
+    ]
+    dissociations = [signal[-1] * np.exp(-koff * time)
+                     for signal, time in zip(associations, disso_times, strict=True)]
+    # These samples are fully trimmed and could bias the fit if they were included.
+    dissociations[0] += 0.5
+    fitter = KineticsFitter(
+        [assoc_time] * 3, associations, doses, [time + 51.0 for time in disso_times], dissociations,
+        cycle_id=(None,) * 3, trim_time=5,
+    )
+    kinetics = analyzer(sample=fitter)
+    assert kinetics.classify_fittings()["sample"]["flags"][1] == "kinetics_possible"
+
+    successful, failed = kinetics.submit_kinetics_fitting(
+        fitting_region=region, shared_smax=True, compute_k_obs=False,
+    )
+
+    assert successful == [fitter] and not failed
+    assert fitter.p0[1] == pytest.approx(koff if has_usable_dissociation else 0.01)
+    assert fitter.Kd == pytest.approx(kd)
+    assert fitter.k_off == pytest.approx(koff)
+    assert set(fitter.fit_results) == {fitter.active_fit_result}
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
+    if region == "association_dissociation":
+        assert [len(signal) for signal in fitter.signal_disso_fit] == list(map(len, disso_times))
+
+
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
 def test_only_allowed_fits_run():
     fits = {"slow": simulate(**SLOW), "medium": simulate(**MEDIUM), "fast": simulate(**FAST),

@@ -360,19 +360,60 @@ def test_get_k_off_initial_guess_with_dissociation_data_branch():
         steady_state_signal=np.linspace(0.1, 1.0, 6),
     )
     fitter_surface.Kd_ss = 0.5
-    fitter_surface.disso_lst = [np.array([1.0, 0.8, 0.6])]
-    fitter_surface.time_disso_lst = [np.array([0.0, 1.0, 2.0])]
-
-    def _fake_fit_disso():
-        fitter_surface.k_off = 0.02
-
-    fitter_surface.fit_one_site_dissociation = _fake_fit_disso
+    time = np.arange(0., 80., 2.)
+    fitter_surface.disso_lst = [np.exp(-0.02 * time)]
+    fitter_surface.time_disso_lst = [time]
 
     p0, low_bounds, high_bounds = fitter_surface.get_k_off_initial_guess()
 
-    assert p0 == [0.5, 0.02]
-    assert low_bounds == [0.5 / 7e2, 0.02 / 7e2]
-    assert high_bounds == [0.5 * 7e2, 0.02 * 7e2]
+    assert p0 == pytest.approx([0.5, 0.02])
+    assert low_bounds == pytest.approx([0.5 / 7e2, 0.02 / 7e2])
+    assert high_bounds == pytest.approx([0.5 * 7e2, 0.02 * 7e2])
+    assert fitter_surface.fit_results == {}
+
+
+@pytest.mark.parametrize("rate", [None, np.nan, 1e-7, 10.0],
+                         ids=["solver-error", "nonfinite-rate", "lower-bound", "upper-bound"])
+def test_koff_initialization_uses_default_bounds_when_the_seed_is_unavailable(monkeypatch, rate):
+    time = np.arange(0., 80., 2.)
+    signal = np.exp(-0.02 * time)
+    fitter = KineticsFitter([time], [signal], [0.5], [time], [signal])
+
+    def estimate(*args):
+        if rate is None:
+            raise RuntimeError("could not estimate a decay")
+        return [rate, 1.0], None, []
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+
+    p0, lower, upper = fitter.get_k_off_initial_guess()
+
+    assert p0 == [0.5, 0.01]
+    assert lower == [0.5 / 7e2, 1e-7]
+    assert upper == [0.5 * 7e2, 10.0]
+
+
+def test_koff_initialization_uses_only_valid_paired_samples(monkeypatch):
+    time = np.arange(8.0)
+    signal = np.exp(-0.02 * time)
+    partly_missing = signal.copy()
+    partly_missing[4] = np.nan
+    fitter = KineticsFitter(
+        [time] * 6, [signal] * 6, [0.5] * 6,
+        [["invalid"], [], time, time, time, time],
+        [[1.0], [], signal[:-1], np.zeros_like(signal), -signal, partly_missing],
+        trim_time=3,
+    )
+
+    def estimate(signals, times, *args):
+        assert len(signals) == len(times) == 1
+        np.testing.assert_array_equal(times[0], time[[3, 5, 6, 7]])
+        np.testing.assert_array_equal(signals[0], signal[[3, 5, 6, 7]])
+        return [0.02, signal[3]], None, []
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+
+    assert fitter.get_k_off_initial_guess()[0] == [0.5, 0.02]
 
 
 def test_calculate_ci95_failure_returns_empty_dataframe():

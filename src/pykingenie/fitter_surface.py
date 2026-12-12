@@ -50,6 +50,18 @@ from .utils.math import  get_desired_rss, correlation_from_covariance
 from .fitter import KineticsFitterGeneral, store_fit_result, update_fit_result
 
 
+_DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
+
+
+def _dissociation_fit_start(signals):
+    """Return the starting values and bounds for a shared rate and local responses."""
+    amplitudes = [np.max(signal) for signal in signals]
+    lower, upper = _DISSOCIATION_RATE_BOUNDS
+    low_bounds = [lower] + [value / 5 for value in amplitudes]
+    high_bounds = [upper] + [value * 5 for value in amplitudes]
+    return [0.1, *amplitudes], low_bounds, high_bounds
+
+
 def without_excluded_curves(method):
     """
     Make a steady-state fit leave out the curves listed in steady_state_excluded.
@@ -1023,7 +1035,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
         For multi-cycle data, use a finite, positive Kd_ss when available.
         Otherwise the median finite, positive concentration is a kinetic
-        starting guess. Dissociation data provide an initial k_off estimate.
+        starting guess. Estimate k_off from the usable retained dissociation
+        points, or use 0.01 per second when an interior estimate is unavailable.
 
         Returns
         -------
@@ -1051,13 +1064,50 @@ class KineticsFitter(KineticsFitterGeneral):
             self.get_steady_state()
 
         kd_lower, kd_upper = kd_guess / 7e2, kd_guess * 7e2
-        if self.disso_lst is not None and self.time_disso_lst is not None:
-            self.fit_one_site_dissociation()
-            koff_guess = self.k_off
-            self.clear_fittings()
-            return [kd_guess, koff_guess], [kd_lower, koff_guess / 7e2], [kd_upper, koff_guess * 7e2]
+        koff_guess = self._estimate_koff_from_dissociation()
+        if koff_guess is None:
+            koff_lower, koff_upper = _DISSOCIATION_RATE_BOUNDS
+            return [kd_guess, 0.01], [kd_lower, koff_lower], [kd_upper, koff_upper]
 
-        return [kd_guess, 0.01], [kd_lower, 1e-7], [kd_upper, 10]
+        return [kd_guess, koff_guess], [kd_lower, koff_guess / 7e2], [kd_upper, koff_guess * 7e2]
+
+    def _estimate_koff_from_dissociation(self):
+        """Fit a kinetic seed using dissociation traces with an identifiable decay."""
+        if self.disso_lst is None or self.time_disso_lst is None:
+            return None
+
+        times, signals = [], []
+        for time, signal in zip(self.time_disso_lst, self.disso_lst):
+            try:
+                time, signal = np.asarray(time, dtype=float), np.asarray(signal, dtype=float)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if time.ndim != 1 or signal.shape != time.shape or time.size < 2:
+                continue
+
+            keep = np.isfinite(time) & np.isfinite(signal)
+            if self.trim_time:
+                (mask,) = trim_masks([time], self.trim_time)
+                keep &= mask
+            time, signal = time[keep], signal[keep]
+            if time.size < 2 or np.ptp(time) == 0 or np.ptp(signal) == 0 or np.max(signal) <= 0:
+                continue
+            times.append(time)
+            signals.append(signal)
+
+        if not signals:
+            return None
+
+        p0, lower, upper = _dissociation_fit_start(signals)
+        try:
+            params, _, _ = fit_one_site_dissociation(signals, times, p0, lower, upper)
+        except (ArithmeticError, RuntimeError, ValueError):
+            return None
+
+        koff = params[0]
+        if np.isfinite(koff) and not _kinetic_bound_touched(koff, lower[0], upper[0]):
+            return koff
+        return None
 
     @store_fit_result('one_site_association')
     def fit_one_site_association(self, shared_smax=True, calc_loo=False):
@@ -1293,13 +1343,8 @@ class KineticsFitter(KineticsFitterGeneral):
         self.time_disso_lst_subset = time_disso_lst
 
         mask_lst = trim_masks(time_disso_lst, self.trim_time)
-        if mask_lst is None:
-            p0 = [0.1] + [np.max(signal) for signal in disso_lst]
-        else:
-            p0 = [0.1] + [np.max(signal[mask]) for signal, mask in zip(disso_lst, mask_lst)]
-
-        low_bounds  = [1e-7] + [x/5 for x in p0[1:]]
-        high_bounds = [10]   + [x*5 for x in p0[1:]]
+        retained = disso_lst if mask_lst is None else [signal[mask] for signal, mask in zip(disso_lst, mask_lst)]
+        p0, low_bounds, high_bounds = _dissociation_fit_start(retained)
 
         self.p0           = p0
         self.low_bounds  = low_bounds
