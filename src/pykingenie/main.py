@@ -506,6 +506,7 @@ class KineticsAnalyzer:
         cycles_all     =  []
         acquisitions   = []
         transitions    = []
+        phase_switch_all = []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -553,6 +554,10 @@ class KineticsAnalyzer:
             get_baseline = getattr(experiment, 'get_dissociation_baseline', None)
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
+
+            get_switch = getattr(experiment, '_association_dissociation_switch', None)
+            phase_switch_all.append(get_switch(sensor, loading_loc, analyte_loc, replicate)
+                                    if get_switch is not None else None)
 
             cycle = df.loc[row, 'Cycle_ID'] if 'Cycle_ID' in df.columns else None
             cycle_start = getattr(experiment, '_association_cycle_start', None)
@@ -640,6 +645,7 @@ class KineticsAnalyzer:
                     elif previous_positive[row] != previous_row:
                         initial_state_traces.append(index)
 
+            phase_switches = [phase_switch_all[i] for i in ids]
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
                 association_signal_lst=[assoc_all[i] for i in ids],
@@ -655,6 +661,7 @@ class KineticsAnalyzer:
                 cycle_id=cycle_id,
                 initial_state_traces=initial_state_traces,
                 cycle_transitions=cycle_transitions if any(cycle_transitions) else None,
+                phase_switches=phase_switches if any(phase_switches) else None,
             )
 
             fit.get_steady_state()

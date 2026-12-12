@@ -41,6 +41,10 @@ def fitting_data_fingerprint(fitter):
     if cycle_transitions is not None:
         digest.update(b'cycle_transitions')
         digest.update(repr(cycle_transitions).encode('utf-8'))
+    phase_switches = getattr(fitter, 'phase_switches', None)
+    if phase_switches is not None:
+        digest.update(b'phase_switches')
+        digest.update(repr(phase_switches).encode('utf-8'))
     initial_state_traces = getattr(fitter, 'initial_state_traces', ())
     if initial_state_traces:
         digest.update(b'initial_state_traces')

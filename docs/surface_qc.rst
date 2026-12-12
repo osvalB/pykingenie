@@ -69,6 +69,15 @@ cycle. The fit and RSS profile use only retained observations. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
+In joint MCK and SCK fits, a recorded association-to-dissociation switch
+is used when it lies between the last association sample and the first
+dissociation sample, inclusive. The association model advances the bound
+state to that time. Dissociation starts from that state and runs for the
+elapsed time before the first dissociation observation. The fit, RSS profiles
+and leave-one-out refits score only measured points. If the switch time is
+unavailable or outside that interval, the last association prediction starts
+the dissociation at its first sample.
+
 For consecutive injections in a recorded SCK cycle, the model carries binding
 state through a sampling gap using the recorded switch time. It evaluates the
 dissociation up to the switch and the next association from that switch. Only

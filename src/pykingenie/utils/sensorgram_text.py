@@ -478,14 +478,16 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         self.create_unique_sensor_names()
         self.traces_loaded = True
 
-    def _association_start_time(self, sensor, step):
+    def _phase_start_time(self, sensor, step):
         # Unlike the aggregate steps table, the import metadata also retains
         # each curve's boundaries when the sensor clocks differ.
-        per_curve = self.exp_info.get("association_start_seconds_by_curve", {})
+        edge = "end" if self.df_steps.at[step, "Type"] == "DISASSOC" else "start"
+        per_curve = self.exp_info.get(f"association_{edge}_seconds_by_curve", {})
         times = per_curve.get(self.sensor_names[sensor])
         if times is None and per_curve:
-            times = next((per_curve.get(name) for i, name in enumerate(self.sensor_names)
-                          if self.xs[i] is self.xs[sensor] and name in per_curve), None)
+            source_labels = self.exp_info["curve_labels"]
+            times = next((per_curve[name] for name, clock in zip(source_labels, self.xs)
+                          if clock is self.xs[sensor] and name in per_curve), None)
         if times is not None:
-            return times[(step - 1) // 2]
-        return super()._association_start_time(sensor, step)
+            return times[(step - 1) // 2] if isinstance(times, list) else times
+        return super()._phase_start_time(sensor, step)

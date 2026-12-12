@@ -54,7 +54,7 @@ def _bivalent(scale):
     return assoc, disso, (0.0, 0.0)
 
 
-def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None):
+def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None, legacy_timing=False):
     concentrations = [0.25, 0.5, 2.0, 8.0, 16.0] if case == 'bivalent_analyte' else CONCS
     starts = 40 + np.arange(len(concentrations)) * (T_ASSOC + T_DISSO)
     ends = starts + T_ASSOC
@@ -71,8 +71,9 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
 
         phases = [np.zeros(int(starts[0] / step))]
         for index, concentration in enumerate(concentrations):
-            signal, state = assoc(time_assoc, concentration, state)
-            phases.append(signal)
+            assoc_grid = time_assoc if legacy_timing else np.r_[time_assoc, T_ASSOC]
+            signal, state = assoc(assoc_grid, concentration, state)
+            phases.append(signal[:len(time_assoc)])
             last = index == len(concentrations) - 1
             time_disso = np.arange(0, (T_DISSO_END if last else T_DISSO) + step, step)
             signal, state = disso(time_disso, state)
@@ -83,8 +84,8 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
         time = np.arange(signal.size) * step
         if sparse:
             keep = np.ones(time.size, dtype=bool)
-            for start in starts[1:]:
-                keep &= (time < start - 2 * step) | (time >= start + 2 * step)
+            for switch in np.r_[starts[1:], ends]:
+                keep &= (time < switch - 2 * step) | (time >= switch + 2 * step)
             time, signal = time[keep], signal[keep]
         columns.extend([time + offset, signal])
 
@@ -109,8 +110,8 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
 
 @pytest.mark.parametrize("case", [*CASES, "one_to_one", "bivalent_analyte", "association", "dissociation"])
 def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case):
-    """Recover the global rates while each replicate starts with an empty surface."""
-    analyzer = _experiment(tmp_path, case)
+    """Recover global rates with gaps at both types of switch and empty cycle starts."""
+    analyzer = _experiment(tmp_path, case, sparse=True)
     data = analyzer.combined_ligand_conc_df
     assert "Cycle_ID" not in data
     # Deliberately shuffle the incoming table to exercise within-cycle ordering.
@@ -227,6 +228,8 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
         if omitted < len(expected):
             expected[omitted] = None
         assert kwargs["cycle_transitions"] == tuple(expected)
+        switches = fitter.phase_switches
+        assert kwargs["phase_switches"] == switches[:omitted] + switches[omitted + 1:]
         if omitted + 1 < len(fitter.cycle_id) and fitter.cycle_id[omitted] == fitter.cycle_id[omitted + 1]:
             assert kwargs["guess_s0_at"] == (omitted,)
         else:
@@ -246,7 +249,7 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
 
 
 def test_generate_fittings_preserves_legacy_timing_without_cycle_metadata(tmp_path):
-    analyzer = _experiment(tmp_path, "one_to_one")
+    analyzer = _experiment(tmp_path, "one_to_one", legacy_timing=True)
     experiment = analyzer.experiments["replicates"]
     analyzer.add_experiment(SimpleNamespace(get_step_xy=experiment.get_step_xy), "replicates")
     data = analyzer.combined_ligand_conc_df
@@ -254,6 +257,7 @@ def test_generate_fittings_preserves_legacy_timing_without_cycle_metadata(tmp_pa
     fitter = analyzer.fittings["sample"]
 
     assert fitter.cycle_id is None
+    assert fitter.phase_switches is None
     assert fitter.is_single_cycle
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
     np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=0.03)
@@ -324,6 +328,7 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
     def record_refit(*args, **kwargs):
         assert kwargs["cycle_id"] == fitter.cycle_id
         assert kwargs["cycle_transitions"] == fitter.cycle_transitions
+        assert kwargs["phase_switches"] == fitter.phase_switches
         result = original(*args, **kwargs)
         starts = np.array([trace[0] for trace in result[2]])
         np.testing.assert_allclose(starts[first_steps], 0, atol=1e-8)
@@ -414,7 +419,7 @@ def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selectio
             fitter.disso_lst, fitter.time_disso_lst, fitter.params, fitter.low_bounds, fitter.high_bounds,
             smax_idx=fitter.smax_id, shared_smax=shared_smax, cycle_id=fitter.cycle_id,
             cycle_transitions=fitter.cycle_transitions, guess_s0_at=fitter.initial_state_traces,
-            s0_guesses=[None] * len(fitter.assoc_lst),
+            phase_switches=fitter.phase_switches, s0_guesses=[None] * len(fitter.assoc_lst),
         )
         np.testing.assert_allclose(refitted, fitter.signal_assoc_fit, atol=1e-8)
         fitter.calculate_ci95()
@@ -542,7 +547,8 @@ def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(
     fitter.calc_leave_one_out_errors()
     assert len(fitter.Kd1_loo) == len(fitter.cycle_id)
     np.testing.assert_allclose(fitter.Kd1_loo, BIVALENT_TRUTH["Kd1"], rtol=0.02)
-    fitter.cycle_transitions = None
+    assert fitter.phase_switches[1] == (T_ASSOC - 4.0, 4.0)
+    fitter.phase_switches = None
     with pytest.raises(ValueError, match="Fitting data have changed"):
         fitter.validate_fit_result()
 
@@ -562,7 +568,10 @@ def test_recorded_transitions_cannot_cross_cycle_boundaries(cycles, transitions,
 def test_sck_transition_timing_for_derived_sensor_and_unavailable_boundary(tmp_path):
     analyzer = _experiment(tmp_path, "one_to_one", sparse=True, clock_offsets=(0, 4, 8))
     experiment = analyzer.experiments["replicates"]
-    experiment.align_association(sensor_names=[SENSORS[1]], inplace=False)
+    experiment.align_association(sensor_names=[SENSORS[1]], new_names=True)
+    renamed = experiment.sensor_names[1]
+    assert experiment._association_dissociation_switch(renamed, 0, 1, 1) == (T_ASSOC, 4.0)
+    experiment.align_association(sensor_names=[renamed], inplace=False)
     derived = experiment.sensor_names[-1]
     assert experiment._sck_transition(derived, 3) == (6.0, 4.0)
 

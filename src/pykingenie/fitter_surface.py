@@ -205,12 +205,13 @@ class KineticsFitter(KineticsFitterGeneral):
     cycle_id = None
     initial_state_traces = ()
     cycle_transitions = None
+    phase_switches = None
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
                  smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
                  dissociation_baselines=None, cycle_id=None, initial_state_traces=(),
-                 cycle_transitions=None):
+                 cycle_transitions=None, phase_switches=None):
         """
         Initialize the KineticsFitter class.
         
@@ -254,6 +255,11 @@ class KineticsFitter(KineticsFitterGeneral):
         cycle_transitions : sequence, optional
             Each entry is None or the (dissociation tail, association head)
             in seconds at a recorded transition from the preceding injection.
+        phase_switches : sequence, optional
+            One entry per trace. Each is None or a pair in seconds containing the
+            recorded association-to-dissociation switch measured from the first
+            association sample, and the delay from that switch to the first
+            dissociation sample. None retains sample-based phase timing.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -272,6 +278,9 @@ class KineticsFitter(KineticsFitterGeneral):
         self.cycle_id = tuple(cycle_id) if cycle_id is not None else None
         self.initial_state_traces = tuple(initial_state_traces)
         self.cycle_transitions = tuple(cycle_transitions) if cycle_transitions is not None else None
+        self.phase_switches = tuple(phase_switches) if phase_switches is not None else None
+        if self.phase_switches is not None and len(self.phase_switches) != len(time_assoc_lst):
+            raise ValueError("phase_switches must have one entry per association trace.")
         if self.cycle_id is not None and len(self.cycle_id) != len(time_assoc_lst):
             raise ValueError("cycle_id must have one entry per association trace.")
         self.is_single_cycle = (
@@ -348,12 +357,37 @@ class KineticsFitter(KineticsFitterGeneral):
             options['cycle_transitions'] = tuple(transitions)
         return options
 
+    def _phase_switch_options(self, omitted):
+        if self.phase_switches is None:
+            return {}
+        switches = self.phase_switches
+        if omitted is not None:
+            switches = switches[:omitted] + switches[omitted + 1:]
+        return {'phase_switches': switches}
+
+    def _grid_search_data(self):
+        """Subsample long traces while preserving both endpoints of each phase."""
+        def indices(time):
+            selected = subset_data(np.arange(len(time)))
+            selected[-1:] = len(time) - 1
+            return selected
+
+        assoc = [indices(t) for t in self.time_assoc_lst]
+        disso = [indices(t) for t in self.time_disso_lst]
+        return (
+            [np.asarray(t)[idx] for t, idx in zip(self.time_assoc_lst, assoc)],
+            [np.asarray(t)[idx] for t, idx in zip(self.time_disso_lst, disso)],
+            [np.asarray(y)[idx] for y, idx in zip(self.assoc_lst, assoc)],
+            [np.asarray(y)[idx] for y, idx in zip(self.disso_lst, disso)],
+        )
+
     def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *,
                            state_parameter='fit_initial_state_at', restart=False):
         """Return the point masks, cycle IDs and starting-state setup for a joint refit."""
         options = self._fit_masks(time_assoc_lst, time_disso_lst)
         options.update(self._cycle_fit_options(omitted))
         options.update(self._initial_state_options(state_parameter, omitted, restart))
+        options.update(self._phase_switch_options(omitted))
         return options
 
     def _association_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *, restart=False):
@@ -363,6 +397,7 @@ class KineticsFitter(KineticsFitterGeneral):
             options['disso_time_lst'] = time_disso_lst
             options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
+            options.update(self._phase_switch_options(omitted))
         return options
 
     @staticmethod
@@ -2216,10 +2251,8 @@ class KineticsFitter(KineticsFitterGeneral):
         if len(candidate_pairs) == 0:
             raise ValueError("Grid search requires at least one Kd pair with Kd2 >= 10 * min(Kd1, lowest concentration / 10).")
 
-        time_assoc_lst_subsampled = [subset_data(t) for t in self.time_assoc_lst]
-        time_disso_lst_subsampled = [subset_data(t) for t in self.time_disso_lst]
-        assoc_lst_subsampled = [subset_data(y) for y in self.assoc_lst]
-        disso_lst_subsampled = [subset_data(y) for y in self.disso_lst]
+        (time_assoc_lst_subsampled, time_disso_lst_subsampled,
+         assoc_lst_subsampled, disso_lst_subsampled) = self._grid_search_data()
 
         kwargs_grid = {
             'assoc_signal_lst': assoc_lst_subsampled,
@@ -2641,10 +2674,8 @@ class KineticsFitter(KineticsFitterGeneral):
         if koff1_factors is None:
             koff1_factors = [1.0, 10.0, 100.0, 1000.0]
 
-        time_assoc_lst_subsampled = [subset_data(t) for t in self.time_assoc_lst]
-        time_disso_lst_subsampled = [subset_data(t) for t in self.time_disso_lst]
-        assoc_lst_subsampled = [subset_data(y) for y in self.assoc_lst]
-        disso_lst_subsampled = [subset_data(y) for y in self.disso_lst]
+        (time_assoc_lst_subsampled, time_disso_lst_subsampled,
+         assoc_lst_subsampled, disso_lst_subsampled) = self._grid_search_data()
 
         kwargs_grid = {
             'assoc_signal_lst': assoc_lst_subsampled,
@@ -3149,10 +3180,8 @@ class KineticsFitter(KineticsFitterGeneral):
         grid_results = []  # (rss, kc, krev, params) of each grid point that could be fitted
 
         # We create a subsample of the time points to speed up the fitting for the initial guess
-        time_assoc_lst_subsampled = [subset_data(t) for t in self.time_assoc_lst]
-        time_disso_lst_subsampled = [subset_data(t) for t in self.time_disso_lst]
-        assoc_lst_subsampled      = [subset_data(y) for y in self.assoc_lst]
-        disso_lst_subsampled      = [subset_data(y) for y in self.disso_lst]
+        (time_assoc_lst_subsampled, time_disso_lst_subsampled,
+         assoc_lst_subsampled, disso_lst_subsampled) = self._grid_search_data()
 
         # Loop through each combination of kc and krev
         # Apply fit_induced_fit_sites_assoc_and_disso with fixed kon2 and koff2 (corresponding to kc and krev)

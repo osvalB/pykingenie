@@ -166,8 +166,8 @@ def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE
         if typ == 'Loading':
             y = LOAD_LEVEL * (1 - np.exp(-0.05 * t)) / (1 - np.exp(-0.05 * dur))
         elif typ == 'Association':
-            b, state = assoc(t, conc, state)
-            y = LOAD_LEVEL + b
+            b, state = assoc(np.r_[t, dur], conc, state)
+            y = LOAD_LEVEL + b[:-1]
         elif typ == 'Dissociation':
             # Carry the state at the protocol boundary, one sample after the
             # last recorded dissociation point.

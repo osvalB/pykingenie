@@ -907,10 +907,25 @@ class SurfaceBasedExperiment:
             return start
         return None
 
-    def _association_start_time(self, sensor, step):
+    def _phase_start_time(self, sensor, step):
         """Return the recorded phase boundary on the sensor's acquisition clock."""
         if 'Start' in self.df_steps:
             return self.df_steps.at[step, 'Start']
+        return None
+
+    def _recorded_dissociation_start(self, sensor, step):
+        return self._phase_start_time(sensor, step)
+
+    def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):
+        """Return the recorded association duration and delay to the first dissociation sample."""
+        step = self._association_step_index(loading, sample, replicate)
+        sensor = self.sensor_names.index(sensor_name)
+        if self.df_steps['Type'].iloc[step + 1:step + 2].tolist() != ['DISASSOC']:
+            return None
+        assoc, disso = self.xs[sensor][step:step + 2]
+        boundary = self._recorded_dissociation_start(sensor, step + 1)
+        if len(assoc) and len(disso) and pd.notna(boundary) and assoc[-1] <= boundary <= disso[0]:
+            return float(boundary - assoc[0]), float(disso[0] - boundary)
         return None
 
     def _sck_transition(self, sensor_name, step):
@@ -918,7 +933,7 @@ class SurfaceBasedExperiment:
         sensor = self.sensor_names.index(sensor_name)
         before = self.xs[sensor][step - 1][-1]
         after = self.xs[sensor][step][0]
-        boundary = self._association_start_time(sensor, step)
+        boundary = self._phase_start_time(sensor, step)
         if before > after:
             # The injection order is known, but these timestamps cannot time the gap.
             return 0.0, 0.0
