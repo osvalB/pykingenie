@@ -657,14 +657,9 @@ def test_fit_one_site_assoc_and_disso_1():
 
     fitter_surface = create_fitter(test_file_2)
 
-    # catch value error if we did not obtain Kd_ss first
-    with pytest.raises(ValueError):
-        fitter_surface.fit_one_site_assoc_and_disso(shared_smax=True,fixed_t0=True,fit_ktr=True)
-
-    fitter_surface.Kd_ss = 0.5
     fitter_surface.Smax_upper_bound_factor = 50
-
     fitter_surface.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=True, fit_ktr=True, calc_loo=True)
+    assert fitter_surface.Kd_ss is None
 
     # Check if ktr is between 0.004 and 0.006
     ktr_fitted = fitter_surface.fit_params_kinetics['Ktr'].iloc[0]
