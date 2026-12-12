@@ -291,7 +291,7 @@ def test_profile_discards_both_endpoints_on_any_trial_bound(target_factor, expec
 def test_kinetic_profile_retries_binding_rate_bounds(required_rate, failed_factors, expected_factors):
     observed = np.zeros(20)
     original_fit = np.full_like(observed, np.sqrt(4.0 / observed.size))
-    params = np.array([ESTIMATE, 1.0, 2.0])
+    params = np.array([ESTIMATE, 0.5, 2.0])
     lower = np.array([0.2, 0.1, 1.0])
     upper = np.array([20.0, 1.0, 10.0])
     attempted = []
@@ -338,32 +338,39 @@ def test_kinetic_retry_keeps_the_physical_limit_on_a_nuisance_fraction():
     fitted = np.ones_like(observed)
     reference_bounds = []
 
-    def fit_model(initial_parameters, low_bounds, high_bounds):
+    def fit_model(initial_parameters, low_bounds, high_bounds, *, fixed_Kd=False, Kd_value=None):
+        if fixed_Kd:
+            return np.array([high_bounds[0]]), None, [fitted]
         reference_bounds.append((low_bounds[1], high_bounds[1]))
         return np.array([2.0, high_bounds[1]]), None, [fitted]
 
     intervals = _kinetic_ci95(
         fit_model, ([observed],), ([fitted],), (None,),
-        [2.0, 1.0], [0.25, 0.01], [6.0, 1.0], {'Kd': 0}, high_limits=[np.inf, 1.0],
+        [2.0, 0.7], [0.25, 0.01], [6.0, 1.0], {'Kd': 0}, high_limits=[np.inf, 1.0],
     )
 
     assert np.isnan(intervals['Kd']).all()
     np.testing.assert_allclose(reference_bounds, [(0.002, 1.0), (0.0002, 1.0), (0.00001, 1.0)])
 
 
-def test_kinetic_profile_stops_at_a_bound_on_the_profiled_parameter():
+@pytest.mark.parametrize("params", [
+    [0.25, 1.0, 2.0],
+    [2.0, 1.0, 10.0 * (1 - 5e-7)],
+], ids=["profiled-parameter-at-lower-bound", "nuisance-parameter-near-upper-bound"])
+def test_kinetic_profile_skips_all_intervals_when_the_original_fit_hits_a_bound(params):
     observed = np.zeros(10)
     fitted = np.ones_like(observed)
 
     def fit_model(*args, **kwargs):
-        pytest.fail("The profiled parameter is already at its fixed lower bound")
+        pytest.fail("An original fit at a bound must skip all profile refits")
 
     intervals = _kinetic_ci95(
         fit_model, ([observed],), ([fitted],), (None,),
-        [0.25, 1.0], [0.25, 0.1], [6.0, 10.0], {'Kd': 0},
+        params, [0.25, 0.1, 0.5], [6.0, 10.0, 10.0], {'Kd': 0, 'koff': 1},
     )
 
-    assert np.isnan(intervals['Kd']).all()
+    assert intervals.keys() == {'Kd', 'koff'}
+    assert np.isnan(list(intervals.values())).all()
 
 
 def test_fixed_threshold_profile_rejects_a_reference_thats_always_at_a_bound():
@@ -571,9 +578,8 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming():
 
 
 
-def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bound():
-    """Check that widening Smax for profiling recovers the interval while preserving the saved fit.
-    """
+def test_association_profile_is_unavailable_when_the_saved_fit_is_at_smax_bound():
+    """Only the fit with an interior Smax can produce RSS intervals."""
     rng = np.random.default_rng(81)
     time = np.arange(0, 302, 2.0)
     signals = [
@@ -613,10 +619,12 @@ def test_association_profile_recovers_interval_when_the_saved_fit_is_at_smax_bou
     amplitudes_open.calculate_ci95()
 
     columns = ["95% CI lower", "95% CI upper"]
-    actual = constrained.fit_params_kinetics_ci95[columns].to_numpy()
-    expected = amplitudes_open.fit_params_kinetics_ci95[columns].to_numpy()
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    assert constrained.fit_params_kinetics_ci95["Parameter"].tolist() == ["Kd [µM]", "k_off [1/s]"]
+    assert constrained.fit_params_kinetics_ci95[columns].isna().all().all()
+    assert np.isfinite(amplitudes_open.fit_params_kinetics_ci95[columns]).all().all()
+    assert constrained.fit_results[constrained.active_fit_result]["fit_params_kinetics_ci95"].equals(
+        constrained.fit_params_kinetics_ci95,
+    )
     np.testing.assert_equal(constrained.params, original_params)
     np.testing.assert_equal(constrained.low_bounds, original_bounds[0])
     np.testing.assert_equal(constrained.high_bounds, original_bounds[1])
@@ -654,6 +662,8 @@ def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
     elapsed_assoc = np.arange(0.0, 240.0, 3.0)
     elapsed_disso = np.arange(0.0, 245.0, 3.0)
     trim_time = 6
+    # A fitted t0 is confined to ±0.001 s and needs low-noise data here.
+    noise_sd = 0.035 if fixed_t0 else 0.003
     if fit_sigma:
         associate = solve_two_site_cooperative_association
         dissociate = solve_two_site_cooperative_dissociation
@@ -672,8 +682,8 @@ def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
             elapsed_disso, koff, fPL_0=binding[-1, 1] / rmax_pl,
             fLPL_0=binding[-1, 2] / rmax_lpl, **kinetics, **amplitudes,
         )
-        assoc.append(binding[:, 0] + rng.normal(0, 0.035, elapsed_assoc.size) + (elapsed_assoc < trim_time))
-        disso.append(decay[:, 0] + rng.normal(0, 0.035, elapsed_disso.size) + (elapsed_disso < trim_time))
+        assoc.append(binding[:, 0] + rng.normal(0, noise_sd, elapsed_assoc.size) + (elapsed_assoc < trim_time))
+        disso.append(decay[:, 0] + rng.normal(0, noise_sd, elapsed_disso.size) + (elapsed_disso < trim_time))
 
     fitter = KineticsFitter(
         [elapsed_assoc] * len(concentrations), assoc, concentrations,
@@ -740,10 +750,8 @@ def test_two_site_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_sigma, sh
         assert restricted.loc[2, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
-def test_two_site_ci95_retries_when_both_response_amplitudes_are_at_bounds():
+def test_two_site_ci95_is_unavailable_when_response_amplitudes_are_at_bounds():
     fitter = _two_site_fitter(fit_sigma=True, shared_smax=True, fixed_t0=False)
-    fitter.calculate_ci95()
-    expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
 
     # Refit with both response capacities too low, leaving the other bounds intact.
     upper_bounds = np.asarray(fitter.high_bounds).copy()
@@ -764,8 +772,9 @@ def test_two_site_ci95_retries_when_both_response_amplitudes_are_at_bounds():
 
     fitter.calculate_ci95()
 
-    actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
-    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == ["Kd [µM]", "k_off [1/s]", "sigma"]
+    assert ci[["95% CI lower", "95% CI upper"]].isna().all().all()
     np.testing.assert_equal(fitter.params, params)
     np.testing.assert_equal(fitter.high_bounds, upper_bounds)
 

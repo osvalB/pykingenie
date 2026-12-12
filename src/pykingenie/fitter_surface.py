@@ -23,6 +23,7 @@ from .utils.fitting_surface import (
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
     _kinetic_ci95,
+    _kinetic_bound_touched,
     _append_initial_state_parameters,
     _bivalent_kd2_ci95,
     initial_signal_guesses_where_needed,
@@ -2927,14 +2928,12 @@ class KineticsFitter(KineticsFitterGeneral):
         independent replicate using its fitted starting-state setup when
         earlier injections were excluded. The RSS profile uses the original bounds
         for each profiled parameter.
-        A bound hit on any fitted parameter invalidates both endpoints for
-        that attempt. Retry with all nuisance bounds expanded by factors of
-        5, 50, and 1000 while observing physical limits. Each retry refits
-        its RSS reference with the new bounds. The stored fit is preserved.
-        Heterogeneous-ligand fits report both Kd and k_off pairs and the
-        site-1 fraction. Profiles
-        use site labels ordered by Kd. An older unordered fit is refitted as
-        an ordered reference for calculating the intervals.
+        If any parameter in the active fit touches a bound, every interval
+        endpoint is NaN. For an eligible fit, a bound hit during profiling
+        invalidates both endpoints for that attempt. Retries expand nuisance
+        bounds by factors of 5, 50, and 1000 within physical limits and refit
+        the RSS reference. Heterogeneous-ligand profiles use site labels
+        ordered by Kd, with an ordered reference refit for older unordered fits.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
@@ -3073,7 +3072,9 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_assoc_fit, self.signal_disso_fit)
             mask_groups = (options['assoc_mask_lst'], options['disso_mask_lst'])
 
-            if model == 'two_site_heterogeneous_ligand_association_and_dissociation' and self.params[0] > self.params[2]:
+            if (model == 'two_site_heterogeneous_ligand_association_and_dissociation'
+                    and self.params[0] > self.params[2]
+                    and not _kinetic_bound_touched(self.params, self.low_bounds, self.high_bounds)):
                 # Keep each off-rate with its site when relabeling a legacy reference.
                 ordered = np.array(self.params, copy=True)
                 ordered[:4] = ordered[[2, 3, 0, 1]]

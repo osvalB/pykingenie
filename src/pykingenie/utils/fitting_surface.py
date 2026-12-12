@@ -2834,6 +2834,7 @@ class _KineticProfileBoundHit(Exception):
 
 def _kinetic_bound_touched(values, lower, upper):
     """Detect an active bound, including a solver result just inside it."""
+    values = np.asarray(values, dtype=float)
     at_lower = (values <= lower) | np.isclose(values, lower, rtol=1e-6, atol=np.where(np.equal(lower, 0), 1e-12, 0))
     at_upper = (values >= upper) | np.isclose(values, upper, rtol=1e-6, atol=np.where(np.equal(upper, 0), 1e-12, 0))
     return bool(np.any(at_lower | at_upper))
@@ -3016,7 +3017,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         every point in that phase. Only included points count toward the RSS.
     params, low_bounds, high_bounds : array_like
         Reference parameters and the final lower and upper fit bounds.
-        A None reference leaves the requested endpoints unresolved.
+        A None reference or a fit at any bound leaves every endpoint unresolved.
     profile_indices : dict of str to int
         Names and indices of the fitted parameters to profile. Each name matches
         the fixed-parameter options of ``fit_model`` unless overridden.
@@ -3042,7 +3043,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         profile endpoints. Unresolved endpoints are NaN.
     """
     intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
-    if params is None:
+    if params is None or _kinetic_bound_touched(params, low_bounds, high_bounds):
         return intervals
 
     mask = _concat_masks(mask_groups, signal_groups)
@@ -3144,6 +3145,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                       params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf):
     """Profile the derived second-arm Kd2 while respecting both rate bounds."""
+    if _kinetic_bound_touched(params, low_bounds, high_bounds):
+        return np.nan, np.nan
+
     ratio_params, ratio_lower, ratio_upper = (
         np.array(values, dtype=float, copy=True) for values in (params, low_bounds, high_bounds)
     )

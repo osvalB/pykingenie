@@ -408,11 +408,18 @@ def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
         assert lower[3] <= refitted[2] * ratio <= upper[3]
         assert get_rss(observed, retained(assoc, disso)) == pytest.approx(target, abs=rss_tolerance), ratio
 
+    fitter.low_bounds[3] = fitter.params[3]
+    analyzer.calculate_asymmetric_error()
+    blocked = fitter.fit_params_kinetics_ci95
+    assert blocked["Parameter"].tolist() == ci["Parameter"].tolist()
+    assert blocked[["95% CI lower", "95% CI upper"]].isna().all().all()
 
-def test_bivalent_ratio_profile_retries_when_the_native_second_arm_rate_is_at_bound():
+
+@pytest.mark.parametrize("rate_at_bound", [False, True], ids=["trial", "saved-fit"])
+def test_bivalent_ratio_profile_checks_the_native_second_arm_rate_bound(rate_at_bound):
     observed = np.zeros(80)
     fitted = np.full_like(observed, np.sqrt(1.0 / observed.size))
-    params = [2.0, 0.05, 0.002, 0.008, 1.0]
+    params = [2.0, 0.05, 0.002, 0.008 if rate_at_bound else 0.009, 1.0]
     lower = [0.2, 0.005, 0.001, 0.008, 0.1]
     upper = [20.0, 0.5, 0.004, 0.016, 10.0]
     original_ratio_bounds = (lower[3] / upper[2], upper[3] / lower[2])
@@ -420,6 +427,7 @@ def test_bivalent_ratio_profile_retries_when_the_native_second_arm_rate_is_at_bo
     tested_rates, attempts = [], []
 
     def fit_model(start, lo, hi, *, Kd2_value=None):
+        assert not rate_at_bound, "The saved fit hit the native rate bound"
         result = start.copy()
         if Kd2_value is None:
             factor = hi[3] / upper[3]
@@ -428,16 +436,23 @@ def test_bivalent_ratio_profile_retries_when_the_native_second_arm_rate_is_at_bo
             result[3] = center_ratio * result[2]
             rss = 1.0
         else:
+            factor = attempts[-1] if attempts else 1.0
+            if factor == 1.0:
+                result[2] = lower[3] / Kd2_value
             tested_rates.append(Kd2_value * result[2])
             assert original_ratio_bounds[0] < Kd2_value < original_ratio_bounds[1]
-            assert lo[2] == pytest.approx(max(lower[2] / 5, lower[3] / (5 * Kd2_value)))
-            assert hi[2] == pytest.approx(min(upper[2] * 5, upper[3] * 5 / Kd2_value))
+            assert lo[2] == pytest.approx(max(lower[2] / factor, lower[3] / (factor * Kd2_value)))
+            assert hi[2] == pytest.approx(min(upper[2] * factor, upper[3] * factor / Kd2_value))
             rss = 1.0 + np.log(Kd2_value / center_ratio) ** 2
         return result, None, [np.full_like(observed, np.sqrt(rss / observed.size))]
 
     limits = _bivalent_kd2_ci95(fit_model, ([observed],), ([fitted],), (None,), params, lower, upper)
 
-    assert tested_rates and attempts == [5.0]
+    if rate_at_bound:
+        assert np.isnan(limits).all()
+        return
+    assert tested_rates[0] == pytest.approx(lower[3])
+    assert attempts == [5.0]
     target = get_desired_rss(observed, fitted, observed.size, len(params))
     ratio = np.exp(np.sqrt(target - 1.0))
     assert limits == pytest.approx((center_ratio / ratio, center_ratio * ratio))

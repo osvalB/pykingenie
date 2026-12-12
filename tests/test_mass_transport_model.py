@@ -395,10 +395,8 @@ def test_mass_transport_ci95_refits_each_group_to_the_masked_rss_threshold(smax_
         assert restricted.loc[3, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
-def test_mass_transport_ci95_recovers_intervals_with_a_pinned_amplitude():
+def test_mass_transport_ci95_is_unavailable_with_a_pinned_amplitude():
     fitter = _mass_transport_profile_fitter([12] * 6, shared_smax=True, fixed_t0=True)
-    fitter.calculate_ci95()
-    expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
 
     upper_bounds = np.asarray(fitter.high_bounds).copy()
     upper_bounds[-1] = 2.0
@@ -418,8 +416,9 @@ def test_mass_transport_ci95_recovers_intervals_with_a_pinned_amplitude():
 
     fitter.calculate_ci95()
 
-    actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
-    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == ["Kd [µM]", "k_off [1/s]", "Ktr 1 [signal/(µM·s)]"]
+    assert ci[["95% CI lower", "95% CI upper"]].isna().all().all()
     np.testing.assert_equal(fitter.params, params)
     np.testing.assert_equal(fitter.high_bounds, upper_bounds)
 

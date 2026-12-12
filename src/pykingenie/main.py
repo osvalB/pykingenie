@@ -1375,7 +1375,8 @@ class KineticsAnalyzer:
         Mass-transport fits report one Ktr interval per Smax group. Induced
         fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
         Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
-        Read the results from each fitting object's fit_params_kinetics_ci95 table.
+        If any fitted parameter touches a bound, every RSS interval endpoint
+        in that fit's fit_params_kinetics_ci95 table is NaN.
         """
         for kf in self.fittings.values():
 

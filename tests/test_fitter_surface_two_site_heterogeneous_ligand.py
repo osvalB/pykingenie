@@ -418,14 +418,14 @@ def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
     assert np.isnan(fitter.fit_params_ss["fraction_site1_max95"].iloc[0])
 
 
-def _noisy_heterogeneous_profile_fitter(fraction=0.35):
+def _noisy_heterogeneous_profile_fitter(fraction=0.35, noise_sd=0.003):
     fitter, _ = _create_heterogeneous_ligand_kinetic_fitter(
         smax_id=[0, 1, 0, 1], rmax_values=[8, 11, 7, 14],
         t0_values=[0.02, 0.04], fraction_true=fraction,
     )
     rng = np.random.default_rng(61)
     for trace in fitter.assoc_lst + fitter.disso_lst:
-        trace += rng.normal(0, 0.015, trace.size)
+        trace += rng.normal(0, noise_sd, trace.size)
     fitter.trim_time = 5
     fitter.fit_two_site_heterogeneous_ligand_assoc_and_disso(
         Kd1_values=[0.1], Kd2_values=[5.0], shared_smax=False, fixed_t0=False,
@@ -481,8 +481,8 @@ def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order(mon
     assert restricted.loc[2, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
-@pytest.mark.parametrize('refit_fails', [False, True])
-def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatch):
+@pytest.mark.parametrize('scenario', ['interior', 'failed-refit', 'saved-fit-at-bound'])
+def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(scenario, monkeypatch):
     fitter = _noisy_heterogeneous_profile_fitter()
     fitter.calculate_ci95()
     expected = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
@@ -491,8 +491,12 @@ def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatc
     swapped[4] = 1 - swapped[4]
     fitter.params = swapped.copy()
 
-    if refit_fails:
+    if scenario == 'saved-fit-at-bound':
+        fitter.high_bounds[-1] = swapped[-1]
+    if scenario != 'interior':
         def failed_refit(*args, **kwargs):
+            if scenario == 'saved-fit-at-bound':
+                pytest.fail('A saved fit at a bound must skip the ordered reference refit')
             raise RuntimeError('The ordered reference could not be fitted')
 
         monkeypatch.setattr(
@@ -503,7 +507,7 @@ def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatc
     fitter.calculate_ci95()
 
     actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
-    if refit_fails:
+    if scenario != 'interior':
         assert np.isnan(actual).all()
     else:
         np.testing.assert_allclose(actual, expected, rtol=1e-5)
@@ -537,7 +541,7 @@ def test_ordered_profile_rejects_infeasible_affinity_constraints(indices, values
 
 
 def test_heterogeneous_ci95_leaves_weak_second_site_limits_unresolved():
-    fitter = _noisy_heterogeneous_profile_fitter(fraction=0.995)
+    fitter = _noisy_heterogeneous_profile_fitter(fraction=0.995, noise_sd=0.015)
 
     fitter.calculate_ci95()
 

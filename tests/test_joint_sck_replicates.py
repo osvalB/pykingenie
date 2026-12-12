@@ -347,7 +347,7 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
     assert fitter.fit_results[fitter.active_fit_result]["fit_params_kinetics_ci95"].equals(ci)
 
 
-def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch):
+def test_sck_trial_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch):
     analyzer = _experiment(tmp_path, "one_to_one", scales=(1.0, 1.0, 1.0))
     selected = analyzer.combined_ligand_conc_df.copy()
     selected["Cycle_ID"] = selected["Sensor"].map(dict(zip(SENSORS, ("first", "second", "third"))))
@@ -357,7 +357,7 @@ def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch
     fitter.time_assoc_lst = [time + 20 for time in fitter.time_assoc_lst]
     fitter.time_disso_lst = [time + 20 for time in fitter.time_disso_lst]
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
-    cap = fitter.params[-1]
+    cap = 1.2 * fitter.params[-1]
     fitter.high_bounds[-1] = cap
 
     original = surface.fit_one_site_assoc_and_disso
@@ -365,15 +365,20 @@ def test_sck_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monkeypatch
 
     def record_refit(*args, **kwargs):
         assert kwargs["cycle_id"] == fitter.cycle_id
-        caps = trial_caps if kwargs.get("fixed_Kd") or kwargs.get("fixed_koff") else reference_caps
-        caps.append(kwargs["high_bounds"][-1])
-        return original(*args, **kwargs)
+        is_trial = kwargs.get("fixed_Kd") or kwargs.get("fixed_koff")
+        bounds = kwargs["high_bounds"][-1]
+        (trial_caps if is_trial else reference_caps).append(bounds)
+        result = original(*args, **kwargs)
+        if is_trial and bounds == cap:
+            result[0][-1] = cap
+        return result
 
     monkeypatch.setattr(surface, "fit_one_site_assoc_and_disso", record_refit)
     fitter.calculate_ci95()
 
     assert reference_caps == [5 * cap, 5 * cap]
-    assert trial_caps and all(bound == 5 * cap for bound in trial_caps)
+    assert trial_caps.count(cap) == 2
+    assert all(bound in (cap, 5 * cap) for bound in trial_caps)
     assert fitter.high_bounds[-1] == cap
     ci = fitter.fit_params_kinetics_ci95
     assert np.all(ci["95% CI lower"] < [fitter.Kd, fitter.k_off])
