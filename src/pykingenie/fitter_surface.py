@@ -2781,7 +2781,11 @@ class KineticsFitter(KineticsFitterGeneral):
                 high_bounds += [0.1] * n_unq_smax
 
             p0 += rmax_0
-            low_bounds += [x / 10 for x in rmax_0]
+            if shared_smax:
+                low_bounds += [x / 10 for x in rmax_0]
+            else:
+                # Local capacities can be far below the grid estimate. Keep a positive floor for log fitting.
+                low_bounds += [x * np.finfo(float).eps for x in rmax_0]
             high_bounds += [x * 10 for x in rmax_0]
 
             try:

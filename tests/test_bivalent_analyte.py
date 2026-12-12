@@ -129,6 +129,7 @@ def test_fit_recovers_parameters():
     assert fitter.model == 'bivalent_analyte_association_and_dissociation'
     _assert_recovered(fitter)
     assert np.isclose(fitter.Smax[0], TRUTH['Rmax'], rtol=0.02)
+    assert fitter.low_bounds[4] == pytest.approx(fitter.p0[4] / 10)
 
     df = fitter.fit_params_kinetics
     for col in ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]', 'Rmax',
@@ -160,6 +161,27 @@ def test_fit_rmax_per_curve_and_t0():
     _assert_recovered(fitter)
     np.testing.assert_allclose(fitter.Smax, rmax_values, rtol=0.02)
     assert any(col.startswith('t0') for col in fitter.fit_params_kinetics.columns)
+
+
+def test_small_local_rmax_recovers_bivalent_rates_and_profile_intervals():
+    # The shared grid estimate is much larger than the capacity of the first trace.
+    rmax_values = [1.0, 40.0, 40.0, 40.0]
+    fitter = _fitter(concentrations=[0.5, 1.0, 2.0, 4.0], rmax_values=rmax_values, noise=0.01,
+                     time_assoc=np.arange(0.0, 181.0, 2.0), time_disso=np.arange(182.0, 501.0, 4.0))
+    fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, **COARSE_GRID)
+
+    _assert_recovered(fitter)
+    np.testing.assert_allclose(fitter.Smax, rmax_values, rtol=0.02)
+    rmax_start = np.asarray(fitter.p0[4:])
+    np.testing.assert_allclose(fitter.low_bounds[4:], np.finfo(float).eps * rmax_start)
+    np.testing.assert_allclose(fitter.high_bounds[4:], 10 * rmax_start)
+
+    fitter.calculate_ci95()
+    ci = fitter.fit_params_kinetics_ci95
+    estimates = [*fitter.params[:4], fitter.k_d2 / fitter.k_a2]
+    assert np.isfinite(ci[['95% CI lower', '95% CI upper']]).all().all()
+    assert (ci['95% CI lower'] < estimates).all()
+    assert (ci['95% CI upper'] > estimates).all()
 
 
 def test_fit_shared_t0_without_steady_state():
