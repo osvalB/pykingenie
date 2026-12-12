@@ -260,6 +260,63 @@ def test_kinetics_fits_when_trimming_removes_dissociation_samples(region, has_us
         assert [len(signal) for signal in fitter.signal_disso_fit] == list(map(len, disso_times))
 
 
+@pytest.mark.parametrize("short_points", [4, 0], ids=["fully-trimmed", "empty"])
+def test_dissociation_only_fit_keeps_trace_order_when_a_trace_has_no_fit_points(short_points):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    doses = [0.10, 0.35, 1.40]
+    assoc_time = np.arange(51.0)
+    long_disso = np.arange(0.0, 90.0, 0.5)
+    disso_times = [long_disso, np.arange(float(short_points)), long_disso]
+    associations = [
+        one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+        for dose in doses
+    ]
+    rng = np.random.default_rng(32)
+    dissociations = [
+        signal[-1] * np.exp(-koff * time) + rng.normal(0, 0.002, len(time))
+        for signal, time in zip(associations, disso_times, strict=True)
+    ]
+    dissociations[1] += 0.5
+    fitter = KineticsFitter(
+        [assoc_time] * 3, associations, doses, [time + 51.0 for time in disso_times], dissociations,
+        cycle_id=(None,) * 3, trim_time=5,
+    )
+    kinetics = analyzer(sample=fitter)
+    assert "kinetics_possible" in kinetics.classify_fittings()["sample"]["flags"]
+
+    successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation")
+
+    assert successful == [fitter] and not failed
+    assert fitter.k_off == pytest.approx(koff, abs=1e-4)
+    np.testing.assert_array_equal(fitter.fit_params_kinetics["Concentration [µM]"], doses)
+    assert len(fitter.params) == 3  # Shared k_off and the two fitted S0 values.
+    assert fitter.fit_params_kinetics["S0"].isna().tolist() == [False, True, False]
+    assert fitter.fit_params_kinetics_error["S0"].isna().tolist() == [False, True, False]
+    assert fitter.fit_params_kinetics_bounds["Parameter"].tolist() == [
+        "k_off [1/s]", "S0 (0.1 µM)", "S0 (1.4 µM)",
+    ]
+    assert len(fitter.signal_disso_fit[1]) == short_points
+    assert np.isnan(fitter.signal_disso_fit[1]).all()
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
+    qc = kinetics.check_kinetics_fit_rmse()["sample"]["traces"]
+    assert qc["Trace"].tolist() == [1, 2, 3]
+    assert qc["Fitted points"].tolist() == [170, 0, 170]
+    assert qc["Flag"].tolist() == ["pass", "not_evaluated", "pass"]
+
+    fitter.calculate_ci95()
+    lower, upper = fitter.fit_params_kinetics_ci95.loc[0, ["95% CI lower", "95% CI upper"]]
+    assert lower < fitter.k_off < upper
+    fitter.calc_leave_one_out_errors()
+    assert fitter.k_off_loo == pytest.approx([koff, koff], abs=1e-4)
+    assert fitter.compare_saved_fits()["Parameter count"].tolist() == [3]
+
+    with pytest.raises(ValueError, match="two distinct retained times"):
+        fitter.fit_one_site_dissociation(time_limit=5)
+    assert fitter.active_fit_result == "one_site_dissociation"
+    assert fitter.k_off_loo == pytest.approx([koff, koff], abs=1e-4)
+    assert fitter.fit_params_kinetics_ci95.loc[0, "95% CI lower"] == lower
+
+
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
 def test_only_allowed_fits_run():
     fits = {"slow": simulate(**SLOW), "medium": simulate(**MEDIUM), "fast": simulate(**FAST),

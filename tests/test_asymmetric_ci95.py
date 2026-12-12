@@ -579,7 +579,8 @@ def test_association_only_limits_use_fitted_points_and_smax_groups(shared_smax):
             assert rss == pytest.approx(target, rel=1e-6)
 
 
-def test_dissociation_only_limit_uses_time_limit_and_trimming():
+@pytest.mark.parametrize("last_trace", ["full", "empty-fit-window", "empty"])
+def test_dissociation_only_limit_uses_time_limit_and_trimming(last_trace):
     """Check that dissociation endpoints use the trimmed fit window and are saved with the fit.
     """
     rng = np.random.default_rng(21)
@@ -591,12 +592,18 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming():
         + rng.normal(0, 0.035, elapsed.size) + 10 * ((elapsed < 14) | (elapsed >= 130))
         for response in [2.0, 3.0, 5.0, 6.0]
     ]
+    # The high dose has raw points after both the trim and the upper time limit.
+    if last_trace == "empty-fit-window":
+        sparse = (elapsed < 14) | (elapsed >= 130)
+        times[-1], traces[-1] = times[-1][sparse], traces[-1][sparse]
+    elif last_trace == "empty":
+        times[-1], traces[-1] = times[-1][:0], traces[-1][:0]
     fitter = KineticsFitter([t_assoc] * len(CONCS), [np.zeros_like(t_assoc)] * len(CONCS), CONCS,
                             times, traces, trim_time=14)
     fitter.fit_one_site_dissociation(time_limit=130)
 
     analyzer = KineticsAnalyzer()
-    analyzer.fittings["dissociation"] = fitter
+    analyzer.add_fitting(fitter, "dissociation")
     analyzer.calculate_asymmetric_error()
 
     ci = fitter.fit_params_kinetics_ci95
@@ -605,12 +612,20 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming():
     lower, upper = ci.loc[0, ["95% CI lower", "95% CI upper"]]
     assert lower < fitter.k_off < upper
 
+    if last_trace != "full":
+        fractions = analyzer.check_dissociation_fraction()["dissociation"]
+        assert fractions["flag"] == "not_evaluated"
+        qc = analyzer.check_kinetics_fit_rmse()["dissociation"]["traces"]
+        assert qc["Fitted points"].iloc[-1] == 0
+
     truncated = elapsed < 130
     mask = (elapsed >= 14)[truncated]
-    signal = [y[truncated] for y in traces]
-    time = [t[truncated] for t in times]
+    n_traces = len(CONCS) - (last_trace != "full")
+    assert fitter.compare_saved_fits()["Parameter count"].tolist() == [1 + n_traces]
+    signal = [y[truncated] for y in traces[:n_traces]]
+    time = [t[truncated] for t in times[:n_traces]]
     observed = np.concatenate([y[mask] for y in signal])
-    fitted = np.concatenate([y[mask] for y in fitter.signal_disso_fit])
+    fitted = np.concatenate([y[mask] for y in fitter.signal_disso_fit[:n_traces]])
     target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
     for value in (lower, upper):
         _, _, prediction = fit_one_site_dissociation(

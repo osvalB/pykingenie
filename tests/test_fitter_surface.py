@@ -495,6 +495,27 @@ def test_fit_one_site_dissociation_with_timelimit():
     assert (fs.k_off_loo_mean + fs.k_off_loo_std*2) > 0.01 * 0.95 # 5 % tolerance error for k_off
 
 
+def test_dissociation_only_fit_skips_unidentifiable_leave_one_out_folds():
+    elapsed = np.arange(21.0)
+    signal = 4 * np.exp(-0.03 * elapsed)
+    fitter = KineticsFitter([elapsed], [signal], [0.1], [elapsed], [signal], trim_time=5)
+
+    fitter.fit_one_site_dissociation(calc_loo=True)
+
+    assert fitter.k_off == pytest.approx(0.03)
+    assert fitter.k_off_loo == []
+    assert np.isnan(fitter.k_off_loo_mean)
+    assert np.isnan(fitter.k_off_loo_std)
+
+
+def test_dissociation_only_fit_requires_dissociation_phases():
+    times = np.arange(21.0)
+    fitter = KineticsFitter([times], [times], [0.1])
+
+    with pytest.raises(ValueError, match="requires dissociation signals and times"):
+        fitter.fit_one_site_dissociation()
+
+
 def test_fit_single_exponentials():
 
     fitter_surface = create_fitter(test_file_1)

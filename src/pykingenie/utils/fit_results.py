@@ -88,7 +88,7 @@ def saved_fit_residuals(fitter, state):
             predicted = np.asarray(predicted, dtype=float)
             if phase == 'dissociation':
                 time_limit = state['fit_settings'].get('time_limit', 0)
-                if time_limit > 0:
+                if time_limit > 0 and time.size:
                     mask = time < np.min(time) + time_limit
                     observed, time = observed[mask], time[mask]
             if observed.shape != predicted.shape or time.shape != observed.shape:
@@ -99,7 +99,7 @@ def saved_fit_residuals(fitter, state):
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if phase != 'steady_state':
                 trim_time = getattr(fitter, 'trim_time', 0)
-                keep = time - time[0] >= trim_time
+                keep = time - time[:1] >= trim_time
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if not (np.isfinite(observed).all() and np.isfinite(predicted).all() and
                     np.isfinite(time).all()):

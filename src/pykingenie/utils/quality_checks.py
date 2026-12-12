@@ -380,8 +380,10 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
           the error, the response span or the noise is not available.
         - Reason: why the step was not scored, missing for the scored steps.
     """
+    disso_times = getattr(fit, 'time_disso_lst_subset', fit.time_disso_lst)
+    disso_signals = getattr(fit, 'disso_lst_subset', fit.disso_lst)
     steps = [('Association', fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
-             ('Dissociation', fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit)]
+             ('Dissociation', disso_times, disso_signals, fit.signal_disso_fit)]
     spans = [_response_span(np.asarray(t, dtype=float), np.asarray(y, dtype=float), fit.trim_time)
              for t, y in zip(fit.time_assoc_lst, fit.assoc_lst)]
 
@@ -390,10 +392,10 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
         if fits is None:
             continue
         for i, (time, signal, fitted) in enumerate(zip(times, signals, fits)):
-            # A dissociation fit with a time limit only predicts the first points
+            # Score only the observation range covered by the predictions.
             time = np.asarray(time, dtype=float)[:len(fitted)]
             residuals = np.asarray(signal, dtype=float)[:len(fitted)] - fitted
-            residuals = residuals[time - time[0] >= fit.trim_time]
+            residuals = residuals[time - time[:1] >= fit.trim_time]
 
             span = spans[i]
             rmse = percent = np.nan

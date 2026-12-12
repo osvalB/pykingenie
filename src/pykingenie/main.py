@@ -774,7 +774,8 @@ class KineticsAnalyzer:
         If the signal barely decays during dissociation, k_off (and the Kd derived
         from it) is only an upper limit. Only the highest concentration sets the flag,
         because noise can look like dissociation in curves with a low signal. No fit is
-        needed, only generate_fittings.
+        needed, only generate_fittings. When a dissociation-only fit is active,
+        the check also respects its time limit.
 
         Parameters
         ----------

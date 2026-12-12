@@ -300,7 +300,7 @@ def trim_masks(time_lst, trim_time):
     masks = []
     for t in time_lst:
         t = np.asarray(t, dtype=float)
-        masks.append(t - t[0] >= trim_time)
+        masks.append(t - t[:1] >= trim_time)
     return masks
 
 def _concat_masks(mask_lsts, signal_lsts):
