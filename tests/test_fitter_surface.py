@@ -451,7 +451,9 @@ def test_fit_single_exponentials():
     )
 
 
-def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, TypeError, None],
+                         ids=["nonconvergence", "invalid-value", "invalid-shape", "nonfinite-result"])
+def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch, error):
 
     import pykingenie.fitter_surface as module
 
@@ -462,7 +464,9 @@ def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
     def fail_on_second_curve(y, t):
         calls.append(1)
         if len(calls) == 2:
-            raise RuntimeError("Optimal parameters not found")
+            if error is not None:
+                raise error("could not fit this trace")
+            return [0.0, 1.0, np.inf], None, None
         return original(y, t)
 
     monkeypatch.setattr(module, "fit_single_exponential_fast", fail_on_second_curve)
@@ -470,6 +474,22 @@ def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
 
     assert np.isnan(fitter_surface.k_obs[1])
     assert np.isfinite(np.delete(fitter_surface.k_obs, 1)).all()
+
+def test_fit_single_exponentials_uses_distinct_finite_points_after_trimming():
+    time = np.arange(12.0)
+    signal = 2.0 * (1 - np.exp(-0.2 * time))
+    nonfinite = signal.copy()
+    nonfinite[-1] = np.nan
+    fitter = KineticsFitter(
+        [[], time[:4], [0., 2., 2., 3., 3.], time, time[:-1], time.tolist()],
+        [[], signal[:4], signal[:5], nonfinite, signal, signal.tolist()],
+        [1.0] * 6, trim_time=2,
+    )
+    fitter.fit_single_exponentials()
+
+    assert np.isnan(fitter.k_obs[:-1]).all()
+    assert fitter.k_obs[-1] == pytest.approx(0.2)
+
 
 def test_fit_one_site_assoc_and_disso_0():
 

@@ -245,6 +245,35 @@ def test_analyzer_can_skip_kobs(fitter):
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['k_obs'], fitter.k_obs)
 
 
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+def test_analyzer_keeps_fit_and_runs_postfit_qc_when_one_kobs_is_unavailable(region):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    concentrations = [0.10, 0.35, 1.40]
+    long_assoc = np.arange(0.0, 50.0, 2.0)
+    assoc_time = [np.array([0.0, 2.0]), long_assoc, long_assoc]
+    disso_time = np.arange(0.0, 80.0, 2.0)
+    assoc = [one_site_association_analytical(t, 0, smax, koff, kd, c)
+             for t, c in zip(assoc_time, concentrations, strict=True)]
+    disso = [signal[-1] * np.exp(-koff * disso_time) for signal in assoc]
+    fitter = KineticsFitter(
+        assoc_time, assoc, concentrations, [disso_time] * 3, disso, cycle_id=(None,) * 3,
+    )
+    fitter.fit_steady_state_one_site()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "sample")
+
+    successful, failed = analyzer.submit_kinetics_fitting(fitting_region=region, shared_smax=True)
+
+    assert successful == [fitter] and not failed
+    assert fitter.Kd == pytest.approx(kd)
+    assert fitter.k_off == pytest.approx(koff)
+    assert np.isnan(fitter.k_obs[0])
+    np.testing.assert_allclose(fitter.k_obs[1:], [koff * (1 + c / kd) for c in concentrations[1:]])
+    saved = fitter.fit_results[fitter.active_fit_result]
+    np.testing.assert_array_equal(saved["k_obs"], fitter.k_obs)
+    assert analyzer.postfit_qc_results["sample"] == {"flag": "pass", "reasons": []}
+
+
 def test_solution_models_preserve_results_on_the_same_fitter():
     t = np.linspace(0, 50, 80)
     concentrations = [0.5, 1.0, 2.0]

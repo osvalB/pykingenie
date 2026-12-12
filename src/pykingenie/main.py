@@ -1211,9 +1211,10 @@ class KineticsAnalyzer:
         compute_k_obs : bool, optional
             For the one_to_one model fitted to the association, or to the
             association and dissociation, also fit a single exponential to each
-            association trace and store the observed rates in ``k_obs``. The
-            kinetic fit does not use them, so False makes the fit faster. They can
-            still be computed later with ``fit_single_exponentials()``. Ignored by
+            association trace and store the observed rates in ``k_obs``. Traces
+            whose rates cannot be estimated get NaN. This diagnostic runs
+            independently of the kinetic fit and its post-fit QC. Set False to
+            compute the rates later with ``fit_single_exponentials()``. Ignored by
             the other models. Default is True.
         force : bool, optional
             Bypass pre-fit QC for this submission. Post-fit QC still runs when
@@ -1263,16 +1264,12 @@ class KineticsAnalyzer:
 
                 if fitting_model == 'one_to_one' and fitting_region == 'association_dissociation':
                     kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax)
-                    if compute_k_obs:
-                        kf.fit_single_exponentials()
 
                 if fitting_model == 'one_to_one_mtl' and fitting_region == 'association_dissociation':
                     kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fit_ktr=True)
 
                 if fitting_model == 'one_to_one' and fitting_region == 'association':
                     kf.fit_one_site_association(shared_smax=shared_smax)
-                    if compute_k_obs:
-                        kf.fit_single_exponentials()
 
                 if fitting_model == 'one_to_one' and fitting_region == 'dissociation':
                     kf.fit_one_site_dissociation()
@@ -1310,6 +1307,12 @@ class KineticsAnalyzer:
                 if verdict is None:
                     verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
                 self._postfit_qc_results[name] = verdict
+
+            if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
+                try:
+                    kf.fit_single_exponentials()
+                except Exception as error:
+                    warnings.warn(f"{name}: k_obs could not be evaluated, {error}", stacklevel=2)
 
         return successful_fits, failed_fits
 

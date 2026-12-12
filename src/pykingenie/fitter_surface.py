@@ -1415,43 +1415,29 @@ class KineticsFitter(KineticsFitterGeneral):
 
     @update_fit_result
     def fit_single_exponentials(self):
+        """Estimate one observed rate per association trace using its retained points.
+
+        Stores a list in ``k_obs`` in trace order. A trace with fewer than three
+        distinct retained times or an unsuccessful exponential fit has a NaN rate.
         """
-        Fit single exponentials to the association signals.
-        
-        This method fits each association curve with a single exponential function
-        and extracts the observed rate constants (k_obs).
-        
-        Returns
-        -------
-        None
-            Updates the k_obs attribute with a list of observed rate constants
-            for each association curve.
-        """
-
-        # Fit one exponential to each signal
-
-        # Initialize a list to store the k_obs values - filld with NaNs
-        k_obs = [np.nan for _ in range(len(self.assoc_lst))]
-
-        masks = trim_masks(self.time_assoc_lst, self.trim_time)
-
+        k_obs = [np.nan] * len(self.assoc_lst)
         for i, (y, t) in enumerate(zip(self.assoc_lst, self.time_assoc_lst)):
-
-            # Edited with AI assistance: leave out the first trim_time seconds
-            if masks is not None:
-                y, t = y[masks[i]], t[masks[i]]
-
-            # A curve that a single exponential cannot describe keeps k_obs = NaN,
-            # so this diagnostic never invalidates the kinetic fit before it.
             try:
+                y, t = np.asarray(y, dtype=float), np.asarray(t, dtype=float)
+                if t.ndim != 1 or y.shape != t.shape or t.size < 3:
+                    continue
+                if self.trim_time:
+                    (mask,) = trim_masks([t], self.trim_time)
+                    y, t = y[mask], t[mask]
+                if np.unique(t).size < 3 or not (np.isfinite(y).all() and np.isfinite(t).all()):
+                    continue
                 fit_params, _, _ = fit_single_exponential_fast(y, t)
-            except RuntimeError:
+            except (ArithmeticError, RuntimeError, TypeError, ValueError):
                 continue
-
-            k_obs[i] = fit_params[2]
+            if np.isfinite(fit_params).all():
+                k_obs[i] = fit_params[2]
 
         self.k_obs = k_obs
-
         return None
 
     def _mtl_start_candidates(self, p0, fixed_t0,

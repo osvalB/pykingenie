@@ -398,6 +398,20 @@ def test_prefit_force_still_runs_postfit_and_skips_previous_fits(monkeypatch):
     }
 
 
+def test_unexpected_kobs_error_keeps_successful_fit_and_postfit_qc(monkeypatch):
+    fit = fitted_example([0])
+    analyzer = with_fit(fit)
+    simulated_submission(fit, monkeypatch)
+    diagnostic = Mock(side_effect=RuntimeError("diagnostic unavailable"))
+    monkeypatch.setattr(fit, "fit_single_exponentials", diagnostic)
+
+    with pytest.warns(UserWarning, match="sample: k_obs could not be evaluated"):
+        assert analyzer.submit_kinetics_fitting() == ([fit], [])
+
+    diagnostic.assert_called_once()
+    assert analyzer.postfit_qc_results["sample"] == {"flag": "pass", "reasons": []}
+
+
 def test_unavailable_postfit_qc_warns_and_keeps_fits(monkeypatch):
     no_bounds = surface_fit([ASSOCIATION], [np.linspace(100, 85, len(TIME))])
     error = fitted_example([0])
