@@ -1157,8 +1157,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
         p0 += smax_guesses
 
-        low_bounds  += [x/15 for x in p0[2:]]
-        high_bounds += [x*self.Smax_upper_bound_factor for x in p0[2:]]
+        smax_lower_factor = 1 / 15 if shared_smax else np.finfo(float).eps
+        low_bounds += [guess * smax_lower_factor for guess in smax_guesses]
+        high_bounds += [guess * self.Smax_upper_bound_factor for guess in smax_guesses]
 
         self.p0           = p0
         self.low_bounds  = low_bounds
@@ -1563,8 +1564,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
         p0 += smax_guesses
 
-        low_bounds  += [x/4 for x in p0[2:]]
-        high_bounds += [x*self.Smax_upper_bound_factor for x in p0[2:]]
+        # A numerical floor lets local amplitudes approach zero on the log scale.
+        smax_lower_factor = 1 / 4 if shared_smax else np.finfo(float).eps
+        low_bounds += [guess * smax_lower_factor for guess in smax_guesses]
+        high_bounds += [guess * self.Smax_upper_bound_factor for guess in smax_guesses]
 
         smax_param_start = 2
 

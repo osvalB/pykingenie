@@ -12,6 +12,8 @@ from pykingenie.utils.quality_checks import has_rising_dissociation, successive_
 from pykingenie.utils.plotting import plot_steady_state
 from pykingenie.utils.signal_surface import (
     one_site_association_analytical,
+    one_site_mass_transport_association_analytical,
+    one_site_mass_transport_dissociation_analytical,
     steady_state_one_site,
     steady_state_two_site,
     steady_state_two_site_cooperative,
@@ -221,6 +223,61 @@ def test_mck_kinetics_starts_with_no_steady_state_guess_when_qc_allows_it(region
     assert fitter.Kd_ss is None and fitter.fit_params_ss is None
     assert set(fitter.fit_results) == {fit_key}
     assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
+
+
+@pytest.mark.parametrize(("model", "region", "small_smax"), [
+    ("one_to_one", "association", 0.30),
+    ("one_to_one", "association_dissociation", 0.30),
+    ("one_to_one_mtl", "association_dissociation", 0.01),
+])
+def test_one_to_one_recovers_a_small_local_smax_in_a_group(model, region, small_smax):
+    kd, koff, ktr = 0.30, 0.02, 0.2
+    doses, local_smax = [0.10, 0.35, 1.40], [small_smax, 5.0, 5.0]
+    assoc_time = np.arange(51.0)
+    disso_time = np.arange(0.0, 90.0, 0.5)
+    rng = np.random.default_rng(92)
+    associations, dissociations = [], []
+    for dose, smax in zip(doses, local_smax, strict=True):
+        if model == "one_to_one_mtl":
+            binding = one_site_mass_transport_association_analytical(
+                assoc_time, 0, dose, kd, koff, ktr, smax,
+            )
+            decay = one_site_mass_transport_dissociation_analytical(
+                disso_time, binding[-1], kd, koff, ktr, smax,
+            )
+        else:
+            binding = one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+            decay = binding[-1] * np.exp(-koff * disso_time)
+        noise = 0.001 * min(smax, 1.0)
+        associations.append(binding + rng.normal(0, noise, len(binding)))
+        dissociations.append(decay + rng.normal(0, noise, len(decay)))
+
+    fitter = KineticsFitter(
+        [assoc_time] * 3, associations, doses, [disso_time + 51.0] * 3, dissociations,
+        smax_id=[0, 0, 0], cycle_id=(None,) * 3,
+    )
+    kinetics = analyzer(sample=fitter)
+    assert "kinetics_possible" in kinetics.classify_fittings()["sample"]["flags"]
+
+    successful, failed = kinetics.submit_kinetics_fitting(
+        fitting_model=model, fitting_region=region, shared_smax=False, compute_k_obs=False,
+    )
+
+    assert successful == [fitter] and not failed
+    assert fitter.Kd == pytest.approx(kd, rel=0.01)
+    assert fitter.k_off == pytest.approx(koff, rel=0.01)
+    np.testing.assert_allclose(fitter.Smax, local_smax, rtol=0.01)
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
+
+    fitter.calculate_ci95()
+    ci = fitter.fit_params_kinetics_ci95
+    parameters = [fitter.Kd, fitter.k_off]
+    if model == "one_to_one_mtl":
+        estimated_ktr = fitter.fit_params_kinetics["Ktr"].iloc[0]
+        assert estimated_ktr == pytest.approx(ktr, rel=0.01)
+        parameters.append(estimated_ktr)
+    assert (ci["95% CI lower"] < parameters).all()
+    assert (ci["95% CI upper"] > parameters).all()
 
 
 @pytest.mark.parametrize("region", ["association", "association_dissociation"])
