@@ -46,6 +46,7 @@ from .utils.processing      import (
 )
 
 from .utils.math import  get_desired_rss, correlation_from_covariance
+from .utils.signal_surface import one_site_dissociation_analytical
 
 from .fitter import KineticsFitterGeneral, store_fit_result, update_fit_result
 
@@ -62,10 +63,8 @@ def _dissociation_fit_start(signals):
     return [0.1, *amplitudes], low_bounds, high_bounds
 
 
-def _has_distinct_dissociation_times(times, masks):
+def _has_distinct_dissociation_times(times):
     """Check whether any trace can constrain a shared dissociation rate."""
-    if masks is not None:
-        times = [np.asarray(time)[mask] for time, mask in zip(times, masks)]
     return any(len(time) >= 2 and np.ptp(time) > 0 for time in times)
 
 
@@ -1310,16 +1309,22 @@ class KineticsFitter(KineticsFitterGeneral):
         return None
 
     def _dissociation_fit_data(self):
-        """Select the traces with at least one point in the dissociation fit window."""
+        """Slice each trace so its fitted amplitude refers to its first retained sample."""
         times = self.time_disso_lst_subset
         masks = trim_masks(times, self.trim_time)
         indices = [i for i, time in enumerate(times) if len(time) and (masks is None or masks[i].any())]
-        return (
-            indices,
-            [self.disso_lst_subset[i] for i in indices],
-            [times[i] for i in indices],
-            None if masks is None else [masks[i] for i in indices],
-        )
+        keep = [slice(None) if masks is None else masks[i] for i in indices]
+        signals = [np.asarray(self.disso_lst_subset[i])[m] for i, m in zip(indices, keep)]
+        retained = [np.asarray(times[i])[m] for i, m in zip(indices, keep)]
+        delays = np.array([t[0] - times[i][0] for i, t in zip(indices, retained)])
+        return indices, signals, retained, keep, delays
+
+    def _dissociation_refit_parameters(self, delays):
+        """Restore the retained-sample amplitudes and bounds before any refit."""
+        if not self.trim_time:
+            return self.params, self.low_bounds, self.high_bounds
+        scale = np.r_[1., np.exp(self.params[0] * delays)]
+        return self.params / scale, self.low_bounds / scale, self.high_bounds / scale
 
     @store_fit_result('one_site_dissociation')
     def fit_one_site_dissociation(self, time_limit=0, calc_loo=False):
@@ -1328,6 +1333,10 @@ class KineticsFitter(KineticsFitterGeneral):
         
         This function fits the dissociation curves to a one-site binding model
         to estimate the dissociation rate constant (k_off) and the initial signal (S0).
+        With trimming, the optimizer fits the response at each trace's first
+        retained sample. S0 and its uncertainty refer to the original start
+        of dissociation. Reported S0 bounds use the fitted k_off to convert
+        the retained-response bounds to that same start time.
         
         Parameters
         ----------
@@ -1353,7 +1362,8 @@ class KineticsFitter(KineticsFitterGeneral):
         ------
         ValueError
             If no dissociation traces are available or none has at least two
-            distinct time points in the fit window.
+            distinct time points in the fit window, or if extrapolating S0
+            or its bounds to the phase start would overflow.
         """
         # This function contains AI-generated changes (PR #19).
 
@@ -1373,15 +1383,33 @@ class KineticsFitter(KineticsFitterGeneral):
                 self.disso_lst_subset.append(np.asarray(signal)[within_limit])
                 self.time_disso_lst_subset.append(time[within_limit])
 
-        indices, signals, times, masks = self._dissociation_fit_data()
-        if not _has_distinct_dissociation_times(times, masks):
+        indices, signals, times, _, delays = self._dissociation_fit_data()
+        if not _has_distinct_dissociation_times(times):
             raise ValueError("Dissociation-only fitting requires two distinct retained times in at least one trace.")
 
-        retained = signals if masks is None else [np.asarray(signal)[mask] for signal, mask in zip(signals, masks)]
-        self.p0, self.low_bounds, self.high_bounds = _dissociation_fit_start(retained)
+        self.p0, self.low_bounds, self.high_bounds = _dissociation_fit_start(signals)
         fit, cov, predictions = fit_one_site_dissociation(
-            signals, times, self.p0, self.low_bounds, self.high_bounds, mask_lst=masks,
+            signals, times, self.p0, self.low_bounds, self.high_bounds,
         )
+
+        if self.trim_time:
+            # S0 = A * exp(k_off * delay). Its uncertainty includes the
+            # covariance between the retained response A and the shared rate.
+            with np.errstate(over='ignore'):
+                scale = np.r_[1., np.exp(fit[0] * delays)]
+                self.high_bounds = self.high_bounds * scale
+            if not np.all(np.isfinite(self.high_bounds)):
+                raise ValueError("Cannot extrapolate finite S0 bounds to the start of dissociation.")
+            fit = fit * scale
+            self.p0 = self.p0 * scale
+            self.low_bounds = self.low_bounds * scale
+            if np.all(np.isfinite(cov)):
+                jac = np.diag(scale)
+                jac[1:, 0] = delays * fit[1:]
+                cov = jac @ cov @ jac.T
+            full_times = [np.asarray(self.time_disso_lst_subset[i]) for i in indices]
+            predictions = [one_site_dissociation_analytical(t - t[0], s0, fit[0])
+                           for t, s0 in zip(full_times, fit[1:])]
 
         predicted_by_trace = dict(zip(indices, predictions))
         self.signal_disso_fit = [
@@ -1424,22 +1452,20 @@ class KineticsFitter(KineticsFitterGeneral):
         - df_fit_loo: DataFrame with mean ± SD for k_off
         """
 
-        _, signals, times, masks = self._dissociation_fit_data()
+        _, signals, times, _, delays = self._dissociation_fit_data()
+        params, lower, upper = self._dissociation_refit_parameters(delays)
         k_off_loo = []
         for i in range(len(signals)):
             fold_times = remove_at(times, i)
-            fold_masks = None if masks is None else remove_at(masks, i)
-            if not _has_distinct_dissociation_times(fold_times, fold_masks):
+            if not _has_distinct_dissociation_times(fold_times):
                 continue
 
-            # The shared rate is first, followed by one S0 per fitted trace.
+            # The shared rate is first, followed by one amplitude per fitted trace.
             s0_index = i + 1
             try:
                 fit_loo, _, _ = fit_one_site_dissociation(
-                    remove_at(signals, i), fold_times, remove_at(self.params, s0_index),
-                    low_bounds=remove_at(self.low_bounds, s0_index),
-                    high_bounds=remove_at(self.high_bounds, s0_index),
-                    mask_lst=fold_masks,
+                    remove_at(signals, i), fold_times, remove_at(params, s0_index),
+                    low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )
                 k_off_loo.append(fit_loo[0])
             except Exception:
@@ -3003,12 +3029,14 @@ class KineticsFitter(KineticsFitterGeneral):
         reference_start = None
         high_limits = np.inf
         profile_params = self.params
+        profile_lower, profile_upper = self.low_bounds, self.high_bounds
         if model == 'one_site_dissociation':
-            indices, signal, time, mask = self._dissociation_fit_data()
-            fit_model = partial(fit_one_site_dissociation, signal, time, mask_lst=mask)
+            indices, signal, time, keep, delays = self._dissociation_fit_data()
+            profile_params, profile_lower, profile_upper = self._dissociation_refit_parameters(delays)
+            fit_model = partial(fit_one_site_dissociation, signal, time)
             signal_groups = (signal,)
-            fitted_groups = ([self.signal_disso_fit[i] for i in indices],)
-            mask_groups = (mask,)
+            fitted_groups = ([self.signal_disso_fit[i][m] for i, m in zip(indices, keep)],)
+            mask_groups = (None,)
             profile_indices = {'koff': 0}
         elif model == 'one_site_association':
             options = self._association_fit_options(self.time_assoc_lst, self.time_disso_lst)
@@ -3122,7 +3150,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
-            profile_params, self.low_bounds, self.high_bounds, profile_indices,
+            profile_params, profile_lower, profile_upper, profile_indices,
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start, high_limits=high_limits,
         )
