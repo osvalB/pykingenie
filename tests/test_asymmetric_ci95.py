@@ -9,7 +9,9 @@ import pytest
 import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import (
+    _KD_CI_FACTORS,
     _asymmetric_ci95_limits,
+    _kinetic_bound_touched,
     _kinetic_ci95,
     _profile_kinetic_ci95,
     fit_one_site_assoc_and_disso,
@@ -260,6 +262,48 @@ def test_failed_refit_on_one_side_preserves_the_other_limit():
 
     assert np.isnan(lower)
     assert upper == pytest.approx(3 * ESTIMATE)
+
+
+@pytest.mark.parametrize(("bounds", "estimate", "half_width", "linear"), [
+    ((0.4, 1.6), 1.0, 0.598, False),
+    ((0.4, 1.6), 1.0, 0.599998, False),
+    ((-1.6, -0.4), -1.0, 0.599998, True),
+    ((0.0, 4e-8), 2e-8, 2e-8 - 2e-12, False),
+], ids=["log-scale", "just-outside-tolerance", "linear-negative-bounds", "zero-lower-bound"])
+def test_kinetic_profile_brackets_crossings_just_inside_bounds(bounds, estimate, half_width, linear):
+    trials = []
+
+    def fit_fixed(value, start):
+        assert not _kinetic_bound_touched(value, *bounds)
+        trials.append(value)
+        return ((value - estimate) / half_width) ** 2, start
+
+    limits, retry = _profile_kinetic_ci95(
+        fit_fixed, estimate, 1.0, [1.0], _KD_CI_FACTORS,
+        bounds=bounds, best_rss=0.0, at_bound=lambda value, fitted: False, linear=linear,
+    )
+
+    expected = (estimate - half_width, estimate + half_width)
+    assert limits == pytest.approx(expected, rel=1e-8, abs=1e-20)
+    assert min(trials) < expected[0] and max(trials) > expected[1]
+    assert not retry
+
+
+@pytest.mark.parametrize("crossing", [1.6 - 5e-7, 1.61], ids=["within-tolerance", "beyond-bound"])
+def test_kinetic_profile_remains_unresolved_without_an_interior_crossing(crossing):
+    bounds = (0.2, 1.6)
+
+    def fit_fixed(value, start):
+        assert not _kinetic_bound_touched(value, *bounds)
+        return (value - 1.0) ** 2, start
+
+    limits, retry = _profile_kinetic_ci95(
+        fit_fixed, 1.0, (crossing - 1.0) ** 2, [1.0], _KD_CI_FACTORS,
+        bounds=bounds, best_rss=0.0, at_bound=lambda value, fitted: False,
+    )
+
+    assert np.isnan(limits).all()
+    assert not retry
 
 
 @pytest.mark.parametrize(("target_factor", "expected_hit"), [

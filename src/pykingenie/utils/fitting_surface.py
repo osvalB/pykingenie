@@ -2783,6 +2783,8 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
 _KD_CI_FACTORS = (1.001, 1.003, 1.01, 1.03, 1.06, 1.1, 1.5, 2, 5, 10, 25, 50, 100)
 _KOFF_CI_FACTORS = (*_KD_CI_FACTORS[:3], 1.02, *_KD_CI_FACTORS[3:])
 _KINETIC_BOUND_FACTORS = (1, 5, 50, 1000)
+_KINETIC_BOUND_RTOL = 1e-6
+_KINETIC_ZERO_BOUND_ATOL = 1e-12
 
 
 def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
@@ -2835,8 +2837,12 @@ class _KineticProfileBoundHit(Exception):
 def _kinetic_bound_touched(values, lower, upper):
     """Detect an active bound, including a solver result just inside it."""
     values = np.asarray(values, dtype=float)
-    at_lower = (values <= lower) | np.isclose(values, lower, rtol=1e-6, atol=np.where(np.equal(lower, 0), 1e-12, 0))
-    at_upper = (values >= upper) | np.isclose(values, upper, rtol=1e-6, atol=np.where(np.equal(upper, 0), 1e-12, 0))
+    at_lower = (values <= lower) | np.isclose(
+        values, lower, rtol=_KINETIC_BOUND_RTOL, atol=np.where(np.equal(lower, 0), _KINETIC_ZERO_BOUND_ATOL, 0),
+    )
+    at_upper = (values >= upper) | np.isclose(
+        values, upper, rtol=_KINETIC_BOUND_RTOL, atol=np.where(np.equal(upper, 0), _KINETIC_ZERO_BOUND_ATOL, 0),
+    )
     return bool(np.any(at_lower | at_upper))
 
 
@@ -2871,7 +2877,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         Increasing multipliers greater than one used to bracket the crossings.
     bounds : tuple of float, optional
         Lower and upper search bounds. Defaults to ``estimate / 1e4`` and
-        ``estimate * 1e4``.
+        ``estimate * 1e4``. When checking for bound hits, the last trial on
+        each side is just inside the original bound and outside its tolerance.
     best_rss : float, optional
         RSS of the original fit. When omitted, refit at ``estimate`` to obtain it.
     at_bound : callable, optional
@@ -2900,7 +2907,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         return limits, False
     if not linear and (lower < 0 or estimate <= 0):
         return limits, False
-    if not linear and lower == 0:
+    check_profile_bound = at_bound is not None and bounds is not None
+    if not linear and lower == 0 and not check_profile_bound:
         # Approach a zero lower bound without evaluating a rate or Kd at zero.
         lower = max(estimate * np.finfo(float).eps, np.nextafter(0.0, 1.0))
 
@@ -2925,7 +2933,7 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         ValueError
             If the refit returns a non-finite RSS.
         """
-        if at_bound is not None and bounds is not None and _kinetic_bound_touched(value, *bounds):
+        if check_profile_bound and _kinetic_bound_touched(value, *bounds):
             raise _KineticProfileBoundHit(retry=False)
         if value not in refits:
             start = initial_parameters
@@ -2961,14 +2969,18 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     for direction, bound in ((-1, lower), (1, upper)):
         inner = estimate
         limit = np.nan
+        if check_profile_bound:
+            tolerance = _KINETIC_BOUND_RTOL * abs(bound) if bound else _KINETIC_ZERO_BOUND_ATOL
+            # Step one float farther inward to clear the inclusive tolerance.
+            bound = np.nextafter(bound - direction * tolerance, estimate)
         if linear:
-            # Sample progressively farther from the estimate and include the exact bound.
+            # Sample progressively farther from the estimate through the final trial.
             fractions = np.geomspace(1e-4, 1.0, 13)
             trials = np.r_[estimate + (bound - estimate) * np.sort(np.r_[fractions[:-1], 0.9, 0.99]), bound]
         else:
             distance = abs(np.log(bound) - log_estimate)
             steps = np.minimum(log_steps, distance)
-            # Extend the search using log-spaced brackets, all the way to the bound.
+            # Extend the search using log-spaced brackets through the final trial.
             extra_steps = int(np.ceil((distance - steps[-1]) / np.log(2)))
             steps = np.r_[steps, np.linspace(steps[-1], distance, extra_steps + 1)[1:]]
             steps = np.unique(np.r_[steps, distance * 0.9, distance * 0.99])
@@ -2992,6 +3004,10 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
                 # An unsuccessful refit cannot establish a crossing on this side.
                 break
             inner = outer
+        else:
+            if check_profile_bound:
+                # Keep the bound-limited result if there is no interior bracket.
+                return limits, False
         endpoints.append(limit)
 
     return tuple(endpoints), False
