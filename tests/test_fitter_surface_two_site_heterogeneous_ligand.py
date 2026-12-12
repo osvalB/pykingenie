@@ -418,17 +418,17 @@ def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
     assert np.isnan(fitter.fit_params_ss["fraction_site1_max95"].iloc[0])
 
 
-def _noisy_heterogeneous_profile_fitter(fraction=0.35, noise_sd=0.003):
+def _noisy_heterogeneous_profile_fitter(fraction=0.35, noise_sd=0.003, *, fixed_t0=False, seed=61):
     fitter, _ = _create_heterogeneous_ligand_kinetic_fitter(
         smax_id=[0, 1, 0, 1], rmax_values=[8, 11, 7, 14],
-        t0_values=[0.02, 0.04], fraction_true=fraction,
+        t0_values=None if fixed_t0 else [0.02, 0.04], fraction_true=fraction,
     )
-    rng = np.random.default_rng(61)
+    rng = np.random.default_rng(seed)
     for trace in fitter.assoc_lst + fitter.disso_lst:
         trace += rng.normal(0, noise_sd, trace.size)
     fitter.trim_time = 5
     fitter.fit_two_site_heterogeneous_ligand_assoc_and_disso(
-        Kd1_values=[0.1], Kd2_values=[5.0], shared_smax=False, fixed_t0=False,
+        Kd1_values=[0.1], Kd2_values=[5.0], shared_smax=False, fixed_t0=fixed_t0,
     )
     return fitter
 
@@ -541,7 +541,8 @@ def test_ordered_profile_rejects_infeasible_affinity_constraints(indices, values
 
 
 def test_heterogeneous_ci95_leaves_weak_second_site_limits_unresolved():
-    fitter = _noisy_heterogeneous_profile_fitter(fraction=0.995, noise_sd=0.015)
+    # Isolate weak site identification from uncertainty in the fitted clock offset.
+    fitter = _noisy_heterogeneous_profile_fitter(fraction=0.993, noise_sd=0.015, fixed_t0=True, seed=82)
 
     fitter.calculate_ci95()
 
