@@ -1019,53 +1019,45 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
 
     def get_k_off_initial_guess(self):
-        """
-        Get initial guess and bounds for k_off parameter.
-        
-        This method determines initial values and fitting bounds for Kd and k_off.
-        If dissociation data is available, it fits the dissociation curves to get
-        a better estimate of k_off.
-        
+        """Return initial values and bounds for kinetic Kd and k_off.
+
+        For multi-cycle data, use a finite, positive Kd_ss when available.
+        Otherwise the median finite, positive concentration is a kinetic
+        starting guess. Dissociation data provide an initial k_off estimate.
+
         Returns
         -------
         tuple
-            A tuple containing:
-            - p0: Initial parameter guesses [Kd, k_off]
-            - low_bounds: Lower bounds for the parameters
-            - high_bounds: Upper bounds for the parameters
-            
+            Starting values, lower bounds and upper bounds for Kd and k_off.
+
         Raises
         ------
         ValueError
-            If Kd_ss is not set and fit_steady_state has not been run
+            If a concentration-based Kd guess is needed and no finite,
+            positive concentration is available.
         """
-
-        # Initial guess for Kd_ss for single_cycle_kinetics
         if self.is_single_cycle:
             self.Kd_ss = np.median(self.lig_conc_lst)
 
-        # Requires that Kd_ss is set
-        if self.Kd_ss is None:
-            raise ValueError("Kd_ss is not set. Please run fit_steady_state() first.")
+        kd_guess = self.Kd_ss
+        if kd_guess is None or not (np.isfinite(kd_guess) and kd_guess > 0):
+            concentrations = np.asarray(self.lig_conc_lst, dtype=float)
+            positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
+            if not positive.size:
+                raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
+            kd_guess = float(np.median(positive))
 
-        # We check if we have dissociation curves and fit them to get a better estimate of k_off
+        if self.smax_guesses_unq is None or self.smax_guesses_shared is None:
+            self.get_steady_state()
+
+        kd_lower, kd_upper = kd_guess / 7e2, kd_guess * 7e2
         if self.disso_lst is not None and self.time_disso_lst is not None:
-
             self.fit_one_site_dissociation()
-            p0 = [self.Kd_ss, self.k_off]
-            low_bounds  = [self.Kd_ss/7e2, self.k_off/7e2]
-            high_bounds = [self.Kd_ss*7e2, self.k_off*7e2]
-
+            koff_guess = self.k_off
             self.clear_fittings()
+            return [kd_guess, koff_guess], [kd_lower, koff_guess / 7e2], [kd_upper, koff_guess * 7e2]
 
-        else:
-
-            p0 = [self.Kd_ss,0.01]
-
-            low_bounds  = [self.Kd_ss/7e2,1e-7]
-            high_bounds = [self.Kd_ss*7e2,10]
-
-        return p0, low_bounds, high_bounds
+        return [kd_guess, 0.01], [kd_lower, 1e-7], [kd_upper, 10]
 
     @store_fit_result('one_site_association')
     def fit_one_site_association(self, shared_smax=True, calc_loo=False):
@@ -1512,8 +1504,8 @@ class KineticsFitter(KineticsFitterGeneral):
         p0, low_bounds, high_bounds = self.get_k_off_initial_guess()
         self.model = "one_site_association_and_dissociation"
 
-        # Extend the lower bound for Kd_ss
-        low_bounds[0] = np.min([self.Kd_ss/1e3] + self.lig_conc_lst)  # Kd lower bound
+        # Extend the lower bound using the Kd seed and the doses in this fit.
+        low_bounds[0] = np.min([p0[0] / 1e3, *self.lig_conc_lst])
 
         smax_guesses = self.smax_guesses_unq if shared_smax else self.smax_guesses_shared
 

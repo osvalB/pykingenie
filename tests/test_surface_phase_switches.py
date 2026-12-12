@@ -53,8 +53,6 @@ def test_joint_one_to_one_fit_uses_recorded_phase_switch(tmp_path, single_cycle,
     assert fitter.phase_switches == ((30.0, 8.0 if sparse else 0.0),) * len(DOSES)
     assert (fitter.cycle_id is not None) == single_cycle
 
-    # Use a starting guess independent of steady-state QC.
-    fitter.Kd_ss = float(np.median(DOSES))
     successful, failed = analyzer.submit_kinetics_fitting(shared_smax=True, compute_k_obs=False, force=True)
     assert successful == [fitter] and not failed
 

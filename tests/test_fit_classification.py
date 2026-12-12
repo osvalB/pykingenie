@@ -11,6 +11,7 @@ from pykingenie.utils import plotting_xy
 from pykingenie.utils.quality_checks import has_rising_dissociation, successive_noise
 from pykingenie.utils.plotting import plot_steady_state
 from pykingenie.utils.signal_surface import (
+    one_site_association_analytical,
     steady_state_one_site,
     steady_state_two_site,
     steady_state_two_site_cooperative,
@@ -186,6 +187,40 @@ def test_equilibrium_flag(slope, wiggle, flag):
     curves = analyzer(x=KineticsFitter([time], [signal], [1.0], name_lst=["x"])).classify_fittings()["x"]["curves"]
     assert curves["Equilibrium flag"][0] == flag
     assert curves["Normalised slope"][0] == pytest.approx(abs(slope), abs=0.05)
+
+
+@pytest.mark.parametrize(("region", "fit_key"), [
+    ("association", "one_site_association"),
+    ("association_dissociation", "one_site_association_and_dissociation"),
+])
+def test_mck_kinetics_starts_with_no_steady_state_guess_when_qc_allows_it(region, fit_key):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    doses = [0.10, 0.35, 1.40]
+    assoc_time = np.arange(0.0, 8.0, 0.2)
+    disso_time = np.arange(0.0, 90.0, 0.5)
+    associations = [
+        one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+        for dose in doses
+    ]
+    dissociations = [signal[-1] * np.exp(-koff * disso_time) for signal in associations]
+    fitter = KineticsFitter(
+        [assoc_time] * 3, associations, doses, [disso_time + 8.0] * 3, dissociations,
+        cycle_id=(None,) * 3,
+    )
+    kinetics = analyzer(sample=fitter)
+    assert kinetics.classify_fittings()["sample"]["flags"] == ["steady_state_blocked", "kinetics_possible"]
+
+    successful, failed = kinetics.submit_kinetics_fitting(
+        fitting_region=region, shared_smax=True, compute_k_obs=False,
+    )
+
+    assert successful == [fitter] and not failed
+    assert fitter.p0[0] == pytest.approx(np.median(doses))
+    assert fitter.Kd == pytest.approx(kd)
+    assert fitter.k_off == pytest.approx(koff)
+    assert fitter.Kd_ss is None and fitter.fit_params_ss is None
+    assert set(fitter.fit_results) == {fit_key}
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
 
 
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.

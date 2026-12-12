@@ -81,9 +81,11 @@ def test_get_k_off_initial_guess():
         lig_conc_lst=[1,2,3]
     )
 
-    # Verify raise ValueError if Kd_ss is not set
-    with pytest.raises(ValueError):
-        fitter_surface.get_k_off_initial_guess()
+    p0, low_bounds, high_bounds = fitter_surface.get_k_off_initial_guess()
+    assert p0 == [2, 0.01]
+    assert low_bounds[0] == 2 / 7e2
+    assert high_bounds[0] == 2 * 7e2
+    assert fitter_surface.Kd_ss is None
 
     # Set single cycle to True and run the method again - Kd_ss should be the median of the ligand concentrations
     fitter_surface.is_single_cycle = True
@@ -100,6 +102,28 @@ def test_get_k_off_initial_guess():
 
     # Verify that p0[0] is 5
     assert p0[0] == 5, f"Expected p0[0] to be 5, got {p0[0]}."
+
+
+@pytest.mark.parametrize("kd_ss", [np.nan, np.inf, 0.0, -1.0])
+def test_kinetic_kd_seed_uses_finite_positive_doses_when_kd_ss_is_invalid(kd_ss):
+    concentrations = np.array([0.0, -1.0, 0.05, 0.35, 1.4, np.nan, np.inf])
+    time = np.arange(3.0)
+    fitter = KineticsFitter([time] * len(concentrations), [time] * len(concentrations), concentrations)
+    fitter.Kd_ss = kd_ss
+
+    p0, _, _ = fitter.get_k_off_initial_guess()
+
+    assert p0[0] == pytest.approx(0.35)
+    np.testing.assert_equal(fitter.Kd_ss, kd_ss)
+    assert fitter.fit_params_ss is None
+
+
+def test_kinetic_kd_seed_requires_a_positive_dose_when_kd_ss_is_missing():
+    time = np.arange(3.0)
+    fitter = KineticsFitter([time, time], [time, time], [0.0, np.nan])
+
+    with pytest.raises(ValueError, match="requires a finite, positive concentration"):
+        fitter.get_k_off_initial_guess()
 
 
 def test_fit_steady_state():
@@ -383,13 +407,8 @@ def test_fit_one_site_association():
 
     fitter_surface = create_fitter(test_file_1)
 
-    # catch value error if we did not obtain Kd_ss first
-    with pytest.raises(ValueError):
-
-        fitter_surface.fit_one_site_association(shared_smax=True)
-
-    fitter_surface.fit_steady_state()
     fitter_surface.fit_one_site_association(shared_smax=True, calc_loo=True)
+    assert fitter_surface.Kd_ss is None
     # Check if the fitting was successful - Kd should be between 9 and 11
     assert 9 < fitter_surface.Kd < 11, f"Expected Kd to be between 9 and 11, got {fitter_surface.Kd}."
 
