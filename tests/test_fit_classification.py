@@ -317,6 +317,20 @@ def test_dissociation_only_fit_keeps_trace_order_when_a_trace_has_no_fit_points(
     assert fitter.fit_params_kinetics_ci95.loc[0, "95% CI lower"] == lower
 
 
+def test_dissociation_only_submission_reports_when_all_points_are_trimmed():
+    fitter = simulate(**MEDIUM)
+    fitter.trim_time = 250
+    kinetics = analyzer(sample=fitter)
+    assert "kinetics_possible" in kinetics.classify_fittings()["sample"]["flags"]
+
+    with pytest.warns(UserWarning, match="sample: dissociation-only fit failed.*two distinct retained times"):
+        successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation")
+
+    assert not successful and failed == [fitter]
+    assert fitter.active_fit_result is None
+    assert kinetics.postfit_qc_results == {}
+
+
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
 def test_only_allowed_fits_run():
     fits = {"slow": simulate(**SLOW), "medium": simulate(**MEDIUM), "fast": simulate(**FAST),

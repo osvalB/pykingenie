@@ -1179,7 +1179,8 @@ class KineticsAnalyzer:
         returned as failed, with a warning. After each successful surface fit,
         post-fit QC records a verdict in ``postfit_qc_results``. The successful
         and failed lists describe fitting outcomes regardless of post-fit verdicts.
-        Each QC stage can be disabled independently on the analyzer.
+        Each QC stage can be disabled independently on the analyzer. Failed
+        dissociation-only fits also warn with the reason for the failure.
 
         Parameters
         ----------
@@ -1295,8 +1296,10 @@ class KineticsAnalyzer:
                     kf.fit_bivalent_analyte_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0)
 
                 kf.create_fitting_bounds_table()
-            except Exception:
+            except Exception as error:
                 failed_fits.append(kf)
+                if fitting_region == 'dissociation':
+                    warnings.warn(f"{name}: dissociation-only fit failed, {error}", stacklevel=2)
                 continue
 
             successful_fits.append(kf)
