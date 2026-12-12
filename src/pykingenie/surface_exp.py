@@ -929,10 +929,12 @@ class SurfaceBasedExperiment:
         return None
 
     def _sck_transition(self, sensor_name, step):
-        """Return the unobserved dissociation tail and association head in seconds."""
+        """Return the SCK sampling gaps in seconds, or None when either phase is empty."""
         sensor = self.sensor_names.index(sensor_name)
-        before = self.xs[sensor][step - 1][-1]
-        after = self.xs[sensor][step][0]
+        disso, assoc = self.xs[sensor][step - 1:step + 1]
+        if not len(disso) or not len(assoc):
+            return None
+        before, after = disso[-1], assoc[0]
         boundary = self._phase_start_time(sensor, step)
         if before > after:
             # The injection order is known, but these timestamps cannot time the gap.

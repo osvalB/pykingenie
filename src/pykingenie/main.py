@@ -505,7 +505,6 @@ class KineticsAnalyzer:
         baseline_all   =  []
         cycles_all     =  []
         acquisitions   = []
-        transitions    = []
         phase_switch_all = []
 
         # Reset dataframe index
@@ -564,14 +563,10 @@ class KineticsAnalyzer:
             start = cycle_start(loading_loc, analyte_loc, replicate) if cycle_start is not None else None
             acquisition = (exp, sensor, start) if start is not None else None
             cycles_all.append((exp, cycle) if pd.notna(cycle) else acquisition)
-            step, transition = None, None
+            step = None
             if acquisition is not None:
                 step = experiment._association_step_index(loading_loc, analyte_loc, replicate)
-                get_transition = getattr(experiment, '_sck_transition', None)
-                if step > start and get_transition is not None:
-                    transition = get_transition(sensor, step)
             acquisitions.append((acquisition, step))
-            transitions.append(transition)
 
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
@@ -639,7 +634,10 @@ class KineticsAnalyzer:
                     previous_acquisition, previous_step = acquisitions[previous_row]
                     if acquisition is not None and acquisition == previous_acquisition:
                         if step == previous_step + 2:
-                            cycle_transitions[index] = transitions[row]
+                            experiment_name, sensor, _ = acquisition
+                            get_transition = getattr(self.experiments[experiment_name], '_sck_transition', None)
+                            if get_transition is not None:
+                                cycle_transitions[index] = get_transition(sensor, step)
                         elif step > previous_step + 2:
                             initial_state_traces.append(index)
                     elif previous_positive[row] != previous_row:

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pykingenie import KineticsAnalyzer, SprTextExperiment
+from pykingenie import KineticsAnalyzer, SprTextExperiment, SurfaceCsvExperiment
 import pykingenie.fitter_surface as surface
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import fit_one_site_association
@@ -18,7 +18,9 @@ from pykingenie.utils.signal_surface import (
     solve_bivalent_analyte_dissociation,
 )
 from .test_bivalent_analyte import TRUTH as BIVALENT_TRUTH
-from .test_surface_csv_single_cycle_models import CASES, CONCS, T_ASSOC, T_DISSO, T_DISSO_END
+from .test_surface_csv_single_cycle_models import (
+    CASES, CONCS, T_ASSOC, T_DISSO, T_DISSO_END, write_single_cycle_files,
+)
 
 SCALES = (0.8, 1.0, 1.25)
 SENSORS = ("Cycle=1_Fc=2-1", "Cycle=1_Fc=3-1", "Cycle=1_Fc=4-1")
@@ -527,6 +529,44 @@ def test_sparse_sck_does_not_chain_across_an_omitted_middle_injection(tmp_path, 
     fitter.fit_one_site_assoc_and_disso()
     assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.003)
     assert fitter.Kd == pytest.approx(KD, rel=0.02)
+
+
+@pytest.mark.parametrize("prefiltered", [False, True], ids=["deselected-row", "removed-row"])
+def test_excluded_sck_injection_with_empty_dissociation(tmp_path, monkeypatch, prefiltered):
+    steps, traces = write_single_cycle_files(
+        tmp_path, *_one_site(), noise_sd=0.0, missing_step="Dissociation2",
+    )
+    experiment = SurfaceCsvExperiment("sample")
+    with pytest.warns(UserWarning, match="No data points found for steps: .*Dissociation2"):
+        experiment.read_files(steps, traces, sample_id="sample")
+    experiment.align_association()
+    sensor = experiment.sensor_names[0]
+    transition = experiment._sck_transition
+    assert transition(sensor, 7) is None  # The association following Dissociation2.
+    timed_steps = []
+
+    def record_transition(sensor_name, step):
+        timed_steps.append(step)
+        return transition(sensor_name, step)
+
+    monkeypatch.setattr(experiment, "_sck_transition", record_transition)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    data = analyzer.combined_ligand_conc_df.copy()
+    data.loc[data.index[1], "Select"] = False
+    analyzer.generate_fittings(data[data["Select"]] if prefiltered else data)
+
+    fitter = analyzer.fittings["sample"]
+    assert timed_steps == [9, 11]  # The fourth and fifth injections follow retained injections.
+    assert fitter.lig_conc_lst == [CONCS[0], *CONCS[2:]]
+    assert fitter.initial_state_traces == (1,)
+    assert fitter.cycle_transitions == (None, None, (1.0, 0.0), (1.0, 0.0))
+
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    assert fitter.Kd == pytest.approx(KD, rel=0.02)
+    assert fitter.k_off == pytest.approx(KOFF, rel=0.02)
+    assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.003)
 
 
 def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(tmp_path):
