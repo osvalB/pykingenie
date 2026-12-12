@@ -106,9 +106,10 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError('optimizer failed')
 
-    monkeypatch.setattr(surface_module, 'fit_one_site_dissociation', fail)
-    with pytest.raises(RuntimeError, match='optimizer failed'):
-        fitter.fit_one_site_dissociation()
+    with monkeypatch.context() as patch:
+        patch.setattr(surface_module, 'fit_one_site_dissociation', fail)
+        with pytest.raises(RuntimeError, match='optimizer failed'):
+            fitter.fit_one_site_dissociation()
     assert set(fitter.fit_results) == {ONE_SITE}
     assert fitter.active_fit_result == ONE_SITE
     assert fitter.model == ONE_SITE
@@ -117,6 +118,7 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     assert fitter._fit_in_progress is False
 
     # The same guarantee applies to a failed refit of an existing key.
+    monkeypatch.setattr(surface_module, 'fit_one_site_assoc_and_disso', fail)
     with pytest.raises(RuntimeError, match='optimizer failed'):
         fitter.fit_one_site_assoc_and_disso(shared_smax=False)
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['params'], saved['params'])
