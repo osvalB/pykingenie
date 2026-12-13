@@ -353,6 +353,15 @@ successful surface fit and stores its verdict in ``postfit_qc_results``.
 A fit that converges stays on the successful list even if the verdict is
 ``fail``.
 
+When a new kinetic submission skips a sample at pre-fit QC or fails to
+fit it, the analyzer deactivates that sample's previous kinetic result.
+It disappears from the combined parameter table, fitted curve exports and
+active-fit diagnostics. Raw observations and saved fits remain available.
+Use ``fitter.restore_fit_result(model)`` to reactivate an earlier result.
+Restoring a fit does not change the latest submission's ``postfit_qc_results``.
+Call ``analyzer.get_fitting_results()`` to rebuild the table after a restore.
+It returns an empty table when there are no active kinetic fits.
+
 ``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
 fit with a stored kinetic parameter-bounds table. Fitters without such a
 kinetic fit are omitted. The result contains ``flag`` (``pass``, ``warn``,

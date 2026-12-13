@@ -389,6 +389,51 @@ def test_dissociation_only_submission_reports_when_all_points_are_trimmed():
 
 
 # Kinetics needs a starting Kd, but data out of equilibrium must not report a steady-state fit.
+def test_prefit_rejection_on_resubmission_removes_only_the_skipped_kinetics():
+    strong = simulate(**MEDIUM)
+    weak = simulate(**MEDIUM, smax=25.0)
+    strong.names, weak.names = ["strong"], ["weak"]
+    kinetics = analyzer(strong=strong, weak=weak)
+    assert kinetics.submit_kinetics_fitting() == ([strong, weak], [])
+    kinetics.get_fitting_results()
+    previous = weak.create_export_df(type="fit")
+    raw = kinetics.create_export_df()
+    saved_key = weak.active_fit_result
+
+    kinetics.set_prefit_qc(weak_association_min_signal_to_noise=40)
+    with pytest.warns(UserWarning, match="weak: kinetics fit skipped"):
+        assert kinetics.submit_kinetics_fitting() == ([strong], [weak])
+
+    assert weak.active_fit_result is None
+    assert weak.fit_params_kinetics is None
+    assert not hasattr(weak, "k_obs")
+    assert set(kinetics.postfit_qc_results) == {"strong"}
+    assert set(kinetics.classify_kinetics_fits()) == {"strong"}
+    assert set(kinetics.fit_params_kinetics_all["Name"]) == {"strong"}
+    pd.testing.assert_frame_equal(kinetics.get_fitting_results(), kinetics.fit_params_kinetics_all)
+    pd.testing.assert_frame_equal(kinetics.create_export_df(type="fit"), strong.create_export_df(type="fit"))
+    pd.testing.assert_frame_equal(kinetics.create_export_df(), raw)
+
+    weak.restore_fit_result(saved_key)
+    pd.testing.assert_frame_equal(weak.create_export_df(type="fit"), previous)
+    assert set(kinetics.get_fitting_results()["Name"]) == {"strong", "weak"}
+    assert set(kinetics.postfit_qc_results) == {"strong"}
+
+
+def test_fully_blocked_kinetics_returns_empty_table_and_preserves_steady_state():
+    fast = simulate(**FAST)
+    kinetics = analyzer(fast=fast)
+    kinetics.submit_steady_state_fitting()
+    steady = fast.fit_params_ss.copy()
+    with pytest.warns(UserWarning, match="fast: kinetics fit skipped"):
+        assert kinetics.submit_kinetics_fitting() == ([], [fast])
+    pd.testing.assert_frame_equal(fast.fit_params_ss, steady)
+    assert fast.active_fit_result == "steady_state_one_site"
+    assert kinetics.get_fitting_results().empty
+    assert kinetics.fit_params_kinetics_all.empty
+    assert kinetics.create_export_df(type="fit").empty
+
+
 def test_only_allowed_fits_run():
     fits = {"slow": simulate(**SLOW), "medium": simulate(**MEDIUM), "fast": simulate(**FAST),
             "none": simulate(**{**MEDIUM, "smax": 0.0})}

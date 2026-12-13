@@ -393,9 +393,9 @@ def test_prefit_force_still_runs_postfit_and_skips_previous_fits(monkeypatch):
     assert analyzer.submit_kinetics_fitting(force=True, compute_k_obs=False) == ([current], [previous])
     assert set(analyzer.postfit_qc_results) == {'sample'}
     assert analyzer.postfit_qc_results['sample']['flag'] == 'fail'
-    assert analyzer.classify_kinetics_fits(fitting_names=['previous']) == {
-        'previous': {'flag': 'pass', 'reasons': []},
-    }
+    assert analyzer.classify_kinetics_fits(fitting_names=['previous']) == {}
+    assert previous.create_export_df(type='fit').empty
+    assert not current.create_export_df(type='fit').empty
 
 
 def test_unexpected_kobs_error_keeps_successful_fit_and_postfit_qc(monkeypatch):

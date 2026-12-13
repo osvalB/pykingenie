@@ -1181,6 +1181,10 @@ class KineticsAnalyzer:
         and failed lists describe fitting outcomes regardless of post-fit verdicts.
         Each QC stage can be disabled independently on the analyzer. Failed
         dissociation-only fits also warn with the reason for the failure.
+        A skipped or failed submission deactivates the previous kinetic fit
+        for that sample. Its saved results remain available through
+        ``restore_fit_result()``. A converged fit stays active even if its
+        post-fit QC verdict is ``fail``.
 
         Parameters
         ----------
@@ -1318,6 +1322,19 @@ class KineticsAnalyzer:
                 except Exception as error:
                     warnings.warn(f"{name}: k_obs could not be evaluated, {error}", stacklevel=2)
 
+        # A skipped fit leaves the old result active, and a failed optimizer
+        # restores it. Keep its history, but exclude it from this batch.
+        for kf in failed_fits:
+            if isinstance(kf, KineticsFitter) and (
+                kf.fit_params_kinetics is not None or
+                kf.signal_assoc_fit is not None or kf.signal_disso_fit is not None
+            ):
+                kf.clear_fittings()
+
+        # Refresh an existing combined table without building one until requested.
+        if hasattr(self, 'fit_params_kinetics_all'):
+            self.get_fitting_results()
+
         return successful_fits, failed_fits
 
     def calculate_leave_one_out_errors(
@@ -1396,19 +1413,13 @@ class KineticsAnalyzer:
         return None
 
     def get_fitting_results(self):
-        """
-        Get the results of the fitting process as a DataFrame.
-
-        Parameters
-        ----------
-        None
+        """Combine active kinetic parameters and update ``fit_params_kinetics_all``.
 
         Returns
         -------
-        pandas.DataFrame or None
-            DataFrame containing fitting results from all fitting objects.
-            The DataFrame includes parameters like kon, koff, Kd, and their
-            confidence intervals. Returns None if no fitting results are available.
+        pandas.DataFrame
+            Fitted parameters with the fitting name in ``Name``. If no kinetic
+            results are active, the table is empty with a ``Name`` column.
         """
         dfs = []
 
@@ -1419,11 +1430,9 @@ class KineticsAnalyzer:
                 df['Name'] = name
                 dfs.append(df)
 
-        df = pd.concat(dfs, ignore_index=True)
-
+        df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(columns=['Name'])
         self.fit_params_kinetics_all = df.copy()
-
-        return None
+        return df
 
     def get_correlation_matrices(self, kind='kinetics'):
         """

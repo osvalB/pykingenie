@@ -233,6 +233,31 @@ def test_analyzer_updates_archived_bounds_and_kobs(fitter):
     assert set(fitter.fit_results) == {ONE_SITE, 'one_site_dissociation'}
 
 
+def test_analyzer_failed_refit_deactivates_previous_kinetics_but_keeps_history(fitter, monkeypatch):
+    analyzer = KineticsAnalyzer(postfit_qc=False)
+    analyzer.add_fitting(fitter, "sample")
+    assert analyzer.submit_kinetics_fitting(shared_smax=True) == ([fitter], [])
+    previous = fitter.fit_params_kinetics.copy()
+    previous_kobs = fitter.k_obs.copy()
+    analyzer.get_fitting_results()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("optimizer failed")
+
+    monkeypatch.setattr(surface_module, "fit_one_site_dissociation", fail)
+    with pytest.warns(UserWarning, match="dissociation-only fit failed, optimizer failed"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="dissociation", force=True) == ([], [fitter])
+
+    assert fitter.active_fit_result is None
+    assert fitter.fit_params_kinetics_bounds is None
+    assert analyzer.fit_params_kinetics_all.empty
+    assert analyzer.get_fitting_results().empty
+    assert analyzer.create_export_df(type="fit").empty
+    fitter.restore_fit_result(ONE_SITE, shared_smax=True)
+    pd.testing.assert_frame_equal(fitter.fit_params_kinetics, previous)
+    np.testing.assert_array_equal(fitter.k_obs, previous_kobs)
+
+
 def test_analyzer_can_skip_kobs(fitter):
     # This test is AI generated.
     analyzer = KineticsAnalyzer()
