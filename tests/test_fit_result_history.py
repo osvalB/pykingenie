@@ -440,6 +440,7 @@ def test_validation_rejects_changed_data_before_restore_or_save(fitter, attribut
         lambda: fitter.restore_fit_result('original'),
         lambda: fitter.save_fit_result('stale'),
         fitter.create_fitting_bounds_table,
+        lambda: fitter.create_export_df(type='fit'),
         fitter.compare_saved_fits,
     ):
         with pytest.raises(ValueError, match='Fitting data have changed'):
@@ -450,12 +451,78 @@ def test_validation_rejects_changed_data_before_restore_or_save(fitter, attribut
     assert fitter.fit_results['original']['fit_data_fingerprint'] == fingerprint
 
 
+def test_changed_dose_blocks_active_results_until_refit(fitter):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'edited')
+    assert analyzer.submit_kinetics_fitting() == ([fitter], [])
+    previous = analyzer.get_fitting_results()
+    verdicts = copy.deepcopy(analyzer.postfit_qc_results)
+    fitter.lig_conc_lst[0] = 0.02
+
+    for read in (
+        lambda: analyzer.create_export_df(type='fitted'),
+        analyzer.get_fitting_results,
+        analyzer.get_correlation_matrices,
+        analyzer.classify_kinetics_fits,
+        analyzer.check_parameter_bounds,
+        analyzer.check_kinetics_fit_rmse,
+    ):
+        with pytest.raises(ValueError, match='edited.*Fitting data have changed.*run a new fit'):
+            read()
+
+    # Reading the edited inputs and inspecting the previous submission remain possible.
+    assert analyzer.create_export_df()['Injection_concentration_micromolar'].iloc[0] == 0.02
+    assert 'edited' in analyzer.classify_fittings()
+    assert analyzer.postfit_qc_results == verdicts
+    pd.testing.assert_frame_equal(analyzer.fit_params_kinetics_all, previous)
+
+    assert analyzer.submit_kinetics_fitting(force=True) == ([fitter], [])
+    assert analyzer.get_fitting_results()['Concentration [µM]'].iloc[0] == 0.02
+    assert analyzer.create_export_df(type='fit')['Injection_concentration_micromolar'].iloc[0] == 0.02
+    assert 'edited' in analyzer.classify_kinetics_fits()
+
+
+def test_stale_dissociation_window_does_not_block_other_fits(fitter):
+    other = copy.deepcopy(fitter)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'edited')
+    analyzer.add_fitting(other, 'valid')
+    fitter.fit_one_site_dissociation(time_limit=100)
+    other.fit_one_site_assoc_and_disso()
+    fitter.trim_time = 5
+
+    with pytest.raises(ValueError, match='Fitting data have changed'):
+        fitter.get_dissociated_fractions()
+    with pytest.raises(ValueError, match='edited.*Fitting data have changed'):
+        analyzer.check_dissociation_fraction()
+    assert set(analyzer.classify_kinetics_fits(fitting_names=['valid'])) == {'valid'}
+    with pytest.raises(ValueError, match='edited.*Fitting data have changed'):
+        analyzer.classify_kinetics_fits()
+    fitter.trim_time = 0
+    assert set(analyzer.classify_kinetics_fits()) == {'edited', 'valid'}
+
+
+def test_changed_cycle_assignment_invalidates_predictions_and_qc(fitter):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'cycles')
+    fitter.cycle_id = (0, 1, 2, 3)
+    fitter.is_single_cycle = True
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.cycle_id = (0, 0, 1, 1)
+    with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
+        analyzer.create_export_df(type='fit')
+    with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
+        analyzer.classify_kinetics_fits()
+    assert analyzer.create_export_df()['Cycle_ID'].unique().tolist() == [0, 1]
+
+
 def test_validation_accepts_equivalent_containers_and_recovered_data(fitter):
     fitter.fit_one_site_assoc_and_disso()
     fitter.assoc_lst = [trace.tolist() for trace in fitter.assoc_lst]
     fitter.lig_conc_lst = np.asarray(fitter.lig_conc_lst)
     fitter.names = ['renamed'] * 4
     assert fitter.validate_fit_result() is True
+    assert fitter.create_export_df(type='fit')['ID'].unique().tolist() == ['renamed']
     assert fitter.validate_fit_result(ONE_SITE, shared_smax=True) is True
     original = fitter.assoc_lst[0][0]
     fitter.assoc_lst[0][0] += 1

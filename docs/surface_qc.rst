@@ -362,6 +362,18 @@ Restoring a fit does not change the latest submission's ``postfit_qc_results``.
 Call ``analyzer.get_fitting_results()`` to rebuild the table after a restore.
 It returns an empty table when there are no active kinetic fits.
 
+Before exporting fitted curves, combining parameters or running post-fit QC,
+the analyzer checks the inputs against those used for the active fit. For
+example, editing a concentration from 0.05 to 0.005 µM raises a
+``ValueError`` when exporting predictions. The error identifies the affected
+sample. Restore the original inputs or refit the edited data. This check
+also covers signals, time points, trimming, Smax groups, cycle assignments
+and recorded phase transitions. Display names can change freely.
+
+Raw exports and pre-fit QC use the current data. Previously computed
+``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
+An input edit alone does not recompute them.
+
 ``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
 fit with a stored kinetic parameter-bounds table. Fitters without such a
 kinetic fit are omitted. The result contains ``flag`` (``pass``, ``warn``,

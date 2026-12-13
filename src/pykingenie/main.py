@@ -819,7 +819,10 @@ class KineticsAnalyzer:
         for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
-            df = self.fittings[name].get_dissociated_fractions()
+            try:
+                df = self.fittings[name].get_dissociated_fractions()
+            except ValueError as error:
+                raise ValueError(f"{name}: {error}") from error
             df['Above threshold'] = df['Dissociated fraction'] > threshold
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
             if top['Dissociated fraction'].isna().all():
@@ -1412,6 +1415,15 @@ class KineticsAnalyzer:
 
         return None
 
+    def _validate_surface_result(self, name):
+        """Check a recorded surface result and identify the sample if its inputs changed."""
+        fit = self.fittings[name]
+        if isinstance(fit, KineticsFitter) and fit.active_fit_result is not None:
+            try:
+                fit.validate_fit_result()
+            except ValueError as error:
+                raise ValueError(f"{name}: {error}") from error
+
     def get_fitting_results(self):
         """Combine active kinetic parameters and update ``fit_params_kinetics_all``.
 
@@ -1420,12 +1432,19 @@ class KineticsAnalyzer:
         pandas.DataFrame
             Fitted parameters with the fitting name in ``Name``. If no kinetic
             results are active, the table is empty with a ``Name`` column.
+
+        Raises
+        ------
+        ValueError
+            If a surface fit no longer matches its inputs. The previous
+            combined table is left unchanged.
         """
         dfs = []
 
         for name in self.fittings_names:
             fit_params = self.fittings[name].fit_params_kinetics
             if fit_params is not None:
+                self._validate_surface_result(name)
                 df = fit_params.copy()
                 df['Name'] = name
                 dfs.append(df)
@@ -1464,6 +1483,7 @@ class KineticsAnalyzer:
         for name in self.fittings_names:
             corr = getattr(self.fittings[name], attributes[kind], None)
             if corr is not None:
+                self._validate_surface_result(name)
                 matrices[name] = corr.copy()
 
         return matrices
@@ -1522,6 +1542,7 @@ class KineticsAnalyzer:
             bounds = getattr(self.fittings[name], attributes[kind], None)
             if bounds is None:
                 continue
+            self._validate_surface_result(name)
             df = bounds.copy()
             at_low = np.isclose(df['Value'], df['Lower bound'], rtol=threshold, atol=0)
             at_high = np.isclose(df['Value'], df['Upper bound'], rtol=threshold, atol=0)
@@ -1691,6 +1712,8 @@ class KineticsAnalyzer:
         for name in names:
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
+            if self.fittings[name].fit_params_kinetics is not None:
+                self._validate_surface_result(name)
             traces = kinetics_fit_errors(
                 self.fittings[name], threshold_percent, min_response,
                 fail_threshold_percent, min_signal_to_noise)
@@ -1787,7 +1810,12 @@ class KineticsAnalyzer:
         pandas.DataFrame
             The combined data. Surface trace numbers restart for each fitting.
         """
-        frames = [self.fittings[name].create_export_df(type=type) for name in self.fittings_names]
+        frames = []
+        for name in self.fittings_names:
+            try:
+                frames.append(self.fittings[name].create_export_df(type=type))
+            except ValueError as error:
+                raise ValueError(f"{name}: {error}") from error
         # Empty exports from skipped fits can coerce numerical columns to object.
         populated = [frame for frame in frames if not frame.empty]
         if not populated:

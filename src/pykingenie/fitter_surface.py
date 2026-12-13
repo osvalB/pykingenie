@@ -468,6 +468,9 @@ class KineticsFitter(KineticsFitterGeneral):
             - Dissociated fraction: fraction of the start signal lost. NaN if the
               step has fewer than 2 points or its start signal is not positive.
         """
+        # A dissociation-only fit can supply a saved, time-limited window.
+        if self.active_fit_result is not None and hasattr(self, 'disso_lst_subset'):
+            self.validate_fit_result()
         signals = getattr(self, 'disso_lst_subset', self.disso_lst)
         signals = [] if signals is None else signals
         times = getattr(self, 'time_disso_lst_subset', self.time_disso_lst)
@@ -3566,10 +3569,18 @@ class KineticsFitter(KineticsFitterGeneral):
             matching post-fit QC. ``Cycle_ID`` is the fitter's cycle identifier
             when available. ``ID`` is the Smax group name or an explicit trace name.
             An unfitted series produces an empty fitted export.
+
+        Raises
+        ------
+        ValueError
+            If a fitted export would pair predictions with changed inputs.
+            Restore the original inputs or refit before exporting predictions.
         """
         raw = type == 'raw'
         disso_times = self.time_disso_lst
         if not raw:
+            if self.active_fit_result is not None and self.fit_params_kinetics is not None:
+                self.validate_fit_result()
             disso_times = getattr(self, 'time_disso_lst_subset', disso_times)
         phases = (
             ('Association', self.time_assoc_lst, self.assoc_lst if raw else self.signal_assoc_fit),
