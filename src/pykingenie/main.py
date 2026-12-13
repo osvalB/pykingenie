@@ -12,6 +12,7 @@ from .fitter_solution import KineticsFitterSolution
 from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC
 
 from .utils.processing import get_plotting_df
+from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
@@ -1189,6 +1190,12 @@ class KineticsAnalyzer:
         ``restore_fit_result()``. A converged fit stays active even if its
         post-fit QC verdict is ``fail``.
 
+        Independent 1:1 association-only fits require at least two distinct
+        positive concentrations after trimming, even with ``force=True``.
+        SCK carryover across a dissociation can supply the extra information.
+        If the requirement fails, the fitter is returned in the failed list
+        with a warning. It still gets per-trace ``k_obs`` when requested.
+
         Parameters
         ----------
         fitting_model : str, optional
@@ -1265,6 +1272,11 @@ class KineticsAnalyzer:
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         for name, kf in self.fittings.items():
 
+            # Standalone observed rates have no active kinetic snapshot to clear
+            # if this submission is skipped or fails before fitting.
+            if isinstance(kf, KineticsFitter) and hasattr(kf, 'k_obs') and kf.active_fit_result is None:
+                del kf.k_obs
+
             if name in not_allowed:
                 failed_fits.append(kf)
                 continue
@@ -1303,21 +1315,26 @@ class KineticsAnalyzer:
                     kf.fit_bivalent_analyte_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0)
 
                 kf.create_fitting_bounds_table()
+            except _UnidentifiableAssociation as error:
+                # Detach the previous snapshot before storing standalone rates.
+                kf.clear_fittings()
+                failed_fits.append(kf)
+                warnings.warn(f"{name}: {error}", stacklevel=2)
             except Exception as error:
                 failed_fits.append(kf)
                 if fitting_region == 'dissociation':
                     warnings.warn(f"{name}: dissociation-only fit failed, {error}", stacklevel=2)
                 continue
-
-            successful_fits.append(kf)
-            if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
-                try:
-                    verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
-                except Exception as error:
-                    verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
-                if verdict is None:
-                    verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
-                self._postfit_qc_results[name] = verdict
+            else:
+                successful_fits.append(kf)
+                if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
+                    try:
+                        verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
+                    except Exception as error:
+                        verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+                    if verdict is None:
+                        verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
+                    self._postfit_qc_results[name] = verdict
 
             if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
                 try:
@@ -1353,6 +1370,8 @@ class KineticsAnalyzer:
 
             - This function must be called after running 'submit_kinetics_fitting'
             - This function will create 'df_fit_loo' attribute with the mean and std of the leave-one-out method
+            - For 1:1 association-only fits, fewer than two valid refits put the
+              fitter on the failed list and leave the summary as NaN.
 
         """
 
@@ -1364,6 +1383,9 @@ class KineticsAnalyzer:
             try:
 
                 kf.calc_leave_one_out_errors()
+                if kf.model == 'one_site_association' and len(kf.Kd_loo) < 2:
+                    failed_fits.append(kf)
+                    continue
                 successful_fits.append(kf)
 
             except Exception as e:

@@ -343,6 +343,32 @@ reporting a steady-state fit. ``force=True`` bypasses the steady-state gates
 and curve exclusions for MCK. The steady-state submission method skips SCK
 fitters even with ``force=True``.
 
+For a **1:1 association-only fit** with free Smax, independent curves must
+cover at least two distinct positive concentrations. A dose counts if it
+has a retained point after the modeled association start. Replicates at
+one dose, a blank, and a fully trimmed second dose cannot supply the second
+concentration. This applies to both local and shared Smax. A single curve
+can still support a joint association and dissociation fit.
+
+At one dose the association plateau and observed rate can be measured, but
+multiple combinations of KD, off-rate and Smax give the same curve. SCK
+can also constrain the off-rate when the model carries the response across
+a nonzero dissociation between observed injections. Starting a new cycle
+or estimating a new initial response breaks that link.
+
+This requirement applies even with ``force=True`` or pre-fit QC disabled.
+If the requirement fails, the analyzer warns, places the fitter on the
+failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
+per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
+to ``fit_one_site_association()`` raise ``ValueError``. Use
+``fit_single_exponentials()`` to estimate the observed rates separately.
+
+Each association-only leave-one-out refit applies the same requirement
+after removing the curve. With two independent curves at different doses,
+neither refit qualifies. With fewer than two successful refits, the mean,
+standard deviation and summary table contain NaN. The analyzer lists the
+uncertainty calculation as failed and preserves the full fit.
+
 .. _surface-postfit-qc:
 
 Post-fit QC for kinetics

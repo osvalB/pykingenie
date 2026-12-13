@@ -1146,6 +1146,14 @@ class KineticsFitter(KineticsFitterGeneral):
             - Kd: The equilibrium dissociation constant
             - k_off: The dissociation rate constant
             - Smax: The maximum signal values
+
+        Raises
+        ------
+        ValueError
+            Independent association curves must cover at least two distinct
+            positive concentrations after trimming. At a single dose, use
+            ``fit_single_exponentials()`` for k_obs or fit both phases. A linked
+            SCK transition across a nonzero dissociation can also constrain k_off.
         """
         # This function contains AI-generated changes (PR #19).
 
@@ -1211,6 +1219,9 @@ class KineticsFitter(KineticsFitterGeneral):
         
         This function calculates the LOO estimates for Kd and k_off by fitting
         the association curves while leaving out one curve at a time.
+        Each refit must meet the same concentration or carryover requirement
+        as the original fit. Fewer than two successful refits leave the
+        summary statistics and table as NaN. Individual estimates are kept.
         
         Returns
         -------
@@ -1229,14 +1240,8 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        """
-        Leave-one-out curve method for error estimation of the fitted parameters.
-        """
-
         Kd_loo = []
         k_off_loo = []
-        n_fits_loo_ok = 0
-        n_fits_loo_fail = 0
 
         state_refits = set()
         if self.cycle_id is not None and self.time_disso_lst is not None:
@@ -1286,14 +1291,17 @@ class KineticsFitter(KineticsFitterGeneral):
                 Kd_loo.append(fit_loo[0])
                 k_off_loo.append(fit_loo[1])
 
-                n_fits_loo_ok += 1
-
-            except Exception as e:
-                n_fits_loo_fail += 1
-                pass  # If the fitting fails, we just skip this iteration
+            except Exception:
+                continue
 
         self.Kd_loo = Kd_loo
         self.k_off_loo = k_off_loo
+
+        if len(Kd_loo) < 2:
+            self.Kd_loo_mean = self.k_off_loo_mean = np.nan
+            self.Kd_loo_std = self.k_off_loo_std = np.nan
+            self.df_fit_loo = pd.DataFrame(np.nan, index=[0], columns=['Kd [µM]', 'k_off [1/s]'])
+            return None
 
         self.Kd_loo_mean = np.mean(Kd_loo)
         self.k_off_loo_mean = np.mean(k_off_loo)

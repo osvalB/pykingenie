@@ -1151,6 +1151,34 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
     return intervals
 
 
+class _UnidentifiableAssociation(ValueError):
+    """The association observations cannot separate Kd and k_off with free Smax."""
+
+
+def _check_association_doses(concentrations, times, masks, chained, disso_durations):
+    """Check the dose information actually retained in this fit or refit."""
+    # Independent curves at one dose only determine a plateau and k_obs.
+    # An observed SCK transition across a dissociation also constrains k_off.
+    previous_positive = False
+    doses = set()
+    for i, (dose, t) in enumerate(zip(concentrations, times)):
+        retained = t if masks is None else t[np.asarray(masks[i], dtype=bool)]
+        observed = np.any(np.isfinite(retained) & (retained > 0))
+        if previous_positive and chained[i] and observed and disso_durations[i - 1] > 0:
+            return
+        previous_positive = observed and np.isfinite(dose) and dose > 0
+        if previous_positive:
+            doses.add(np.asarray(dose).item())
+            if len(doses) >= 2:
+                return
+
+    raise _UnidentifiableAssociation(
+        "A 1:1 association-only fit with free Smax requires two distinct positive "
+        "concentrations or SCK carryover across a dissociation to estimate Kd and k_off. "
+        "Fit both phases or use fit_single_exponentials() for k_obs."
+    )
+
+
 def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              initial_parameters, low_bounds, high_bounds,
                              smax_idx=None,
@@ -1220,6 +1248,14 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         Covariance matrix of the fitted parameters.
     list
         Fitted values for each signal, same dimensions as signal_lst.
+
+    Raises
+    ------
+    ValueError
+        When Kd and k_off are both free, independent association curves
+        require two distinct positive concentrations after masking. A linked
+        SCK transition across a nonzero dissociation can supply the additional
+        information at one dose.
     """
     all_signal = concat_signal_lst(signal_lst)
 
@@ -1236,12 +1272,20 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
         for i, empty in enumerate(starts_empty):
-            if empty and i not in guess_s0_at:
+            if i in guess_s0_at:
+                chained[i] = False
+            elif empty:
                 s0_guesses[i] = 0.0
     tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst))
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
     time_lst = [np.array(t) - np.min(t) + head for t, head in zip(time_lst, heads)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
+    durations = None
+    if cycle_id is not None:
+        durations = np.array([t[-1] - t[0] for t in disso_time_lst]) + disso_heads + tails
+    mask = _concat_masks([mask_lst], [signal_lst])
+    if not fixed_Kd and not fixed_koff:
+        _check_association_doses(analyte_conc_lst, time_lst, mask_lst, chained, durations)
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
 
@@ -1266,16 +1310,15 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             t            = assoc_grid[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            s0 = prev_disso_end if chained[i] and i not in guess_s0_at else s0_guesses[i]
+            s0 = prev_disso_end if chained[i] else s0_guesses[i]
             predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
             out[_offsets[i]:_offsets[i + 1]] = predicted[:_lengths[i]]
-            if cycle_id is not None:
-                duration = disso_time_lst[i][-1] - disso_time_lst[i][0] + disso_heads[i] + tails[i]
-                prev_disso_end = predicted[-1] * np.exp(-Koff * duration)
+            if durations is not None:
+                prev_disso_end = predicted[-1] * np.exp(-Koff * durations[i])
         return out
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
-    fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, _concat_masks([mask_lst], [signal_lst]))
+    fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
     global_fit_params, cov = curve_fit(fit_fx_points, 1, signal_points,
                                        p0=initial_parameters,
