@@ -1764,31 +1764,23 @@ class KineticsAnalyzer:
 
         return results
 
-    def create_export_df(self,type='raw'):
-
-        """
-        Creates a DataFrame for exporting the kinetics data.
+    def create_export_df(self, type='raw'):
+        """Combine the kinetics exports in fitting order.
 
         Parameters
-        -------
-        type : str, optional
-            Type of data to include in the export. Options: 'raw', 'fitted'. Default is 'raw'.
+        ----------
+        type : {'raw', 'fit', 'fitted'}, optional
+            Export observations (default) or kinetic predictions. Surface
+            fits contribute only phases with predictions to fitted exports.
 
         Returns
         -------
         pandas.DataFrame
-            DataFrame containing the data to be exported.
+            The combined data. Surface trace numbers restart for each fitting.
         """
-
-        df_list = []
-
-        for fit_name in self.fittings_names:
-
-            fit = self.fittings[fit_name]
-
-            df = fit.create_export_df(type=type)
-            df_list.append(df)
-
-        df_export = pd.concat(df_list, ignore_index=True)
-
-        return df_export
+        frames = [self.fittings[name].create_export_df(type=type) for name in self.fittings_names]
+        # Empty exports from skipped fits can coerce numerical columns to object.
+        populated = [frame for frame in frames if not frame.empty]
+        if not populated:
+            return frames[0] if frames else pd.DataFrame()
+        return pd.concat(populated, ignore_index=True)

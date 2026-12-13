@@ -3546,81 +3546,69 @@ class KineticsFitter(KineticsFitterGeneral):
         return loo_methods[model]()
 
 
-    def create_export_df(self,type='raw'):
-
-        """
-        Create a data frame with the raw or fitted signals for the association and dissociation phases.
+    def create_export_df(self, type='raw'):
+        """Export surface traces in fitter order, association first within each trace.
 
         Parameters
         ----------
-        type : str, optional
-         The type of signal to include in the 'Signal' column. If 'raw', the raw association and dissociation signals are used.
-         If 'fit', the fitted association and dissociation signals are used. Default is 'raw'.
+        type : {'raw', 'fit', 'fitted'}, optional
+            Export all observations (default) or only phases with predictions.
+            Fitted curves include predictions during the initial trim and
+            respect the time limit of a dissociation-only fit.
 
         Returns
         -------
-        pd.DataFrame
-            A DataFrame with the following columns:
-            - 'Time': Time points for the association and dissociation signals.
-            - 'Signal': The corresponding signal values (raw or fitted).
-            - 'Analyte_concentration_micromolar': The analyte concentration in micromolar for each signal.
-            - 'Type': A categorical variable indicating whether the signal is from the association or dissociation phase.
-            - 'ID': The identifier corresponding to the fitter name for each signal.
-
+        pandas.DataFrame
+            One row per time point with ``Time``, ``Signal`` and phase (``Type``).
+            ``Analyte_concentration_micromolar`` is zero during dissociation.
+            ``Injection_concentration_micromolar`` gives the injected dose in both
+            phases. ``Trace`` is the one-based curve number within this fitter,
+            matching post-fit QC. ``Cycle_ID`` is the fitter's cycle identifier
+            when available. ``ID`` is the Smax group name or an explicit trace name.
+            An unfitted series produces an empty fitted export.
         """
+        raw = type == 'raw'
+        disso_times = self.time_disso_lst
+        if not raw:
+            disso_times = getattr(self, 'time_disso_lst_subset', disso_times)
+        phases = (
+            ('Association', self.time_assoc_lst, self.assoc_lst if raw else self.signal_assoc_fit),
+            ('Dissociation', disso_times, self.disso_lst if raw else self.signal_disso_fit),
+        )
 
-        df_list = []
+        # Analyzer-generated names label groups. Direct callers can also
+        # supply a name per trace or a single name for the entire series.
+        names = self.names
+        if names is None or len(names) == 0:
+            names = [f'group_{group}' for group in self.smax_id]
+        elif len(names) == 1:
+            names = [names[0]] * len(self.smax_id)
+        elif len(names) != len(self.smax_id):
+            names = [names[group] for group in self.smax_id]
 
-        for i, name in enumerate(self.names):
+        frames = []
+        for i, (name, dose) in enumerate(zip(names, self.lig_conc_lst, strict=True)):
+            for phase, times, signals in phases:
+                if times is None or signals is None or signals[i] is None:
+                    continue
+                signal = signals[i]
+                # Fully trimmed traces use all-NaN placeholders for missing predictions.
+                if not len(signal) or (not raw and np.isnan(signal).all()):
+                    continue
+                frames.append(pd.DataFrame({
+                    'Time': times[i],
+                    'Signal': signal,
+                    'Analyte_concentration_micromolar': dose if phase == 'Association' else 0,
+                    'Type': phase,
+                    'ID': name,
+                    'Trace': i + 1,
+                    'Injection_concentration_micromolar': dose,
+                    'Cycle_ID': self.cycle_id[i] if self.cycle_id is not None else None,
+                }))
 
-            time_assoc = self.time_assoc_lst[i]
-
-            if type == 'raw':
-                signal_assoc = self.assoc_lst[i]
-            else:
-                signal_assoc = self.signal_assoc_fit[i]
-
-            lig_conc = self.lig_conc_lst[i]
-
-            dic = {
-                'Time': time_assoc,
-                'Signal': signal_assoc,
-                'Analyte_concentration_micromolar': lig_conc,
-                'Type': 'Association',
-                'ID': name
-            }
-
-            df = pd.DataFrame(dic)
-            df_list.append(df)
-
-            if self.disso_lst is not None and self.time_disso_lst is not None:
-
-                time_disso = self.time_disso_lst[i]
-
-                signal_disso = None
-
-                if type == 'raw':
-                    signal_disso = self.disso_lst[i]
-                else:
-
-                    if self.signal_disso_fit is not None:
-
-                        signal_disso = self.signal_disso_fit[i]
-
-                # Append only if we have signal_disso
-                if signal_disso is not None:
-
-                    dic = {
-                        'Time': time_disso,
-                        'Signal': signal_disso,
-                        'Analyte_concentration_micromolar': 0,
-                        'Type': 'Dissociation',
-                        'ID': name
-                    }
-
-                    df = pd.DataFrame(dic)
-                    df_list.append(df)
-
-        df = pd.concat(df_list, ignore_index=True)
-
-        return df
+        if not frames:
+            return pd.DataFrame(columns=[
+                'Time', 'Signal', 'Analyte_concentration_micromolar', 'Type', 'ID',
+                'Trace', 'Injection_concentration_micromolar', 'Cycle_ID',
+            ])
+        return pd.concat(frames, ignore_index=True)
