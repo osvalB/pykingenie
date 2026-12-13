@@ -18,6 +18,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from .fit_results import _validate_plotted_fits
 from .math import median_filter
 from .palettes import CONCENTRATION_PALETTES
 from .processing import (
@@ -1282,6 +1283,8 @@ def plot_steady_state(
         trace.line_width if trace.fit_line_width is None else trace.fit_line_width
     )
     charts = []
+    # Even without a fitted line, the exclusion markers use saved predictions.
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     # Fittings are keyed by sample name; their own names add "_id_<Smax ID>".
     for sample, fit in pyKinetics.fittings.items():
         marks = []
@@ -1402,6 +1405,8 @@ def plot_association_dissociation(
     fit_width = (
         trace.line_width if trace.fit_line_width is None else trace.fit_line_width
     )
+    if trace.show_fit and fit_width > 0:
+        _validate_plotted_fits(pyKinetics.fittings)
     low, high = _kinetics_concentration_range(pyKinetics)
     colorbar = _concentration_colorbar(low, high, plot.palette)
     colorbar["needs_color_mark"] = trace.smooth_curves or trace.marker_size <= 0
@@ -1512,6 +1517,7 @@ def plot_steady_state_residuals(
     layout = _resolve_config(layout_config, LayoutConfig, outer_labels=True)
     trace = _resolve_config(trace_config, TraceConfig, marker_size=5)
     charts, fitted = [], []
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     for sample, fit in pyKinetics.fittings.items():
         if fit.signal_ss_fit is None:
             continue
@@ -1583,6 +1589,7 @@ def plot_association_dissociation_residuals(
     trace = _resolve_config(
         trace_config, TraceConfig, marker_size=4, line_width=2, max_points=2000
     )
+    _validate_plotted_fits(pyKinetics.fittings)
     low, high = _kinetics_concentration_range(pyKinetics)
     colorbar = _concentration_colorbar(low, high, plot.palette)
     colorbar["needs_color_mark"] = trace.smooth_curves or trace.marker_size <= 0

@@ -12,6 +12,7 @@ from .fitter_solution import KineticsFitterSolution
 from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC
 
 from .utils.processing import get_plotting_df
+from .utils.fit_results import _validate_active_result
 from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
@@ -1440,11 +1441,8 @@ class KineticsAnalyzer:
     def _validate_surface_result(self, name):
         """Check a recorded surface result and identify the sample if its inputs changed."""
         fit = self.fittings[name]
-        if isinstance(fit, KineticsFitter) and fit.active_fit_result is not None:
-            try:
-                fit.validate_fit_result()
-            except ValueError as error:
-                raise ValueError(f"{name}: {error}") from error
+        if isinstance(fit, KineticsFitter):
+            _validate_active_result(name, fit)
 
     def get_fitting_results(self):
         """Combine active kinetic parameters and update ``fit_params_kinetics_all``.
