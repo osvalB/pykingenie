@@ -144,6 +144,28 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
     return *selected, remapped_ids, retained_groups
 
 
+_LOO_COLUMNS = {
+    'Kd': 'Kd [µM]', 'k_off': 'k_off [1/s]', 'sigma': 'sigma',
+    'Kd1': 'Kd1 [µM]', 'k_off1': 'k_off1 [1/s]',
+    'Kd2': 'Kd2 [µM]', 'k_off2': 'k_off2 [1/s]', 'fraction_site1': 'fraction_site1',
+    'k_a2': 'k_a2 [1/(signal·s)]', 'k_d2': 'k_d2 [1/s]',
+    'k_on': 'k_on [1/(s*µM)]', 'k_c': 'k_c [1/s]', 'k_rev': 'k_rev [1/s]',
+    'signal_ratio': 'Signal ratio (AL/ALint)',
+}
+
+
+def _loo_summary(estimates, informative=None):
+    """Return the mean, SD and table entry for one parameter or one Ktr group."""
+    values = np.asarray(estimates, dtype=float)
+    if informative is not None:
+        values = values[np.asarray(informative, dtype=bool)]
+    values = values[np.isfinite(values)]
+    if values.size < 2:
+        return np.nan, np.nan, np.nan
+    mean, std = np.mean(values), np.std(values)
+    return mean, std, f'{mean:.2e} ± {std:.2e}'
+
+
 def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None, cycle_transitions=None):
     """Find omissions whose successor needs a new starting state at the vacated index."""
     _, chained = association_state_flags(
@@ -1216,6 +1238,33 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return  None
 
+    def _loo_omissions(self):
+        """Skip the empty refit that would result from omitting the only curve."""
+        count = len(self.assoc_lst)
+        return range(count) if count > 1 else range(0)
+
+    def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
+        """Keep individual refits and summarize each parameter independently."""
+        row = {}
+        for name, values in estimates.items():
+            mean, std, summary = _loo_summary(values, informative)
+            row[_LOO_COLUMNS[name]] = summary
+            setattr(self, f'{name}_loo', values)
+            setattr(self, f'{name}_loo_mean', mean)
+            setattr(self, f'{name}_loo_std', std)
+
+        if ktrs is not None:
+            self.ktr_loo = ktrs
+            self.ktr_loo_means = []
+            self.ktr_loo_stds = []
+            for group, values in enumerate(ktrs):
+                mean, std, summary = _loo_summary(values)
+                self.ktr_loo_means.append(mean)
+                self.ktr_loo_stds.append(std)
+                row[f'Ktr [signal/(µM·s)] - Replicate {group}'] = summary
+
+        self.df_fit_loo = pd.DataFrame([row])
+
     @update_fit_result
     def one_site_association_loo(self):
         """
@@ -1253,7 +1302,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         # Iterate over replicates that may share Smax ID
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -1298,30 +1347,7 @@ class KineticsFitter(KineticsFitterGeneral):
             except Exception:
                 continue
 
-        self.Kd_loo = Kd_loo
-        self.k_off_loo = k_off_loo
-
-        if len(Kd_loo) < 2:
-            self.Kd_loo_mean = self.k_off_loo_mean = np.nan
-            self.Kd_loo_std = self.k_off_loo_std = np.nan
-            self.df_fit_loo = pd.DataFrame(np.nan, index=[0], columns=['Kd [µM]', 'k_off [1/s]'])
-            return None
-
-        self.Kd_loo_mean = np.mean(Kd_loo)
-        self.k_off_loo_mean = np.mean(k_off_loo)
-
-        self.Kd_loo_std = np.std(Kd_loo)
-        self.k_off_loo_std = np.std(k_off_loo)
-
-        # Create a dataframe with mean ± SD
-        df_fit_loo = pd.DataFrame({
-            'Kd [µM]': [f'{self.Kd_loo_mean:.2e} ± {self.Kd_loo_std:.2e}'],
-            'k_off [1/s]': [f'{self.k_off_loo_mean:.2e} ± {self.k_off_loo_std:.2e}']
-        })
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo)
 
     def _dissociation_fit_data(self):
         """Slice each trace so its fitted amplitude refers to its first retained sample."""
@@ -1456,7 +1482,8 @@ class KineticsFitter(KineticsFitterGeneral):
         """Estimate dissociation-rate uncertainty by doing n-fits and leaving out each curve at a time.
 
         Stores the leave-one-out rate estimates and their mean and standard
-        deviation on the fitter.
+        deviation on the fitter. Only omissions of curves with at least
+        two distinct retained times contribute to the summary.
 
         Notes
         -----
@@ -1470,6 +1497,7 @@ class KineticsFitter(KineticsFitterGeneral):
         _, signals, times, _, delays = self._dissociation_fit_data()
         params, lower, upper = self._dissociation_refit_parameters(delays)
         k_off_loo = []
+        informative = []
         for i in range(len(signals)):
             fold_times = remove_at(times, i)
             if not _has_distinct_dissociation_times(fold_times):
@@ -1483,21 +1511,13 @@ class KineticsFitter(KineticsFitterGeneral):
                     low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )
                 k_off_loo.append(fit_loo[0])
+                # Dropping a trace with only one retained time removes an
+                # amplitude but no information about the shared rate.
+                informative.append(_has_distinct_dissociation_times([times[i]]))
             except Exception:
                 continue
 
-        self.k_off_loo = k_off_loo
-        self.k_off_loo_mean = np.mean(k_off_loo) if k_off_loo else np.nan
-        self.k_off_loo_std = np.std(k_off_loo) if k_off_loo else np.nan
-
-        # Create a dataframe with mean ± SD
-        df_fit_loo = pd.DataFrame({
-            'k_off [1/s]': [f'{self.k_off_loo_mean:.2e} ± {self.k_off_loo_std:.2e}']
-        })
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+        self._store_loo_results(k_off=k_off_loo, informative=informative)
 
     @update_fit_result
     def fit_single_exponentials(self):
@@ -1772,7 +1792,9 @@ class KineticsFitter(KineticsFitterGeneral):
         """Estimate one-site kinetic parameter uncertainty by leave-one-out fits.
 
         Repeats the global association/dissociation fit after omitting each
-        curve and stores the resulting parameter distributions.
+        curve and stores the resulting parameter distributions. For mass
+        transport, ``ktr_loo`` stores the estimates for each Smax group.
+        Each group needs two finite estimates for its own mean and SD.
 
         Notes
         -----
@@ -1793,14 +1815,8 @@ class KineticsFitter(KineticsFitterGeneral):
         fit_ktr = self.fit_ktr
         fixed_t0 = self.fixed_t0
         shared_smax = self.shared_smax
-        n_ktr = len(np.unique(self.smax_id))
-        n_fits_loo_ok = 0
-        n_fits_loo_fail = 0
-
-        if fit_ktr:
-
-            # one ktr per Smax group - replicates with the same Smax ID share the same ktr
-            ktrs_loo = [[] for _ in range(n_ktr)]
+        # Each Ktr can only be estimated in folds that retain its Smax group.
+        ktrs_loo = [[] for _ in np.unique(self.smax_id)] if fit_ktr else None
 
         state_refits = set()
         if fit_ktr or self.cycle_id is not None:
@@ -1808,7 +1824,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
         # Iterate over replicates that may share Smax ID
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -1868,45 +1884,10 @@ class KineticsFitter(KineticsFitterGeneral):
                 if fit_ktr:
                     for group, ktr in zip(retained_groups, ktrs):
                         ktrs_loo[group].append(ktr)
-
-                n_fits_loo_ok += 1
             except Exception:
-                n_fits_loo_fail += 1
+                continue
 
-        self.Kd_loo = Kd_loo
-        self.k_off_loo = k_off_loo
-
-        self.Kd_loo_mean = np.mean(Kd_loo)
-        self.k_off_loo_mean = np.mean(k_off_loo)
-
-        self.Kd_loo_std = np.std(Kd_loo)
-        self.k_off_loo_std = np.std(k_off_loo)
-
-        # Create a dataframe with mean ± SD
-        df_fit_loo = pd.DataFrame({
-            'Kd [µM]': [f'{self.Kd_loo_mean:.2e} ± {self.Kd_loo_std:.2e}'],
-            'k_off [1/s]': [f'{self.k_off_loo_mean:.2e} ± {self.k_off_loo_std:.2e}']
-        })
-
-        if fit_ktr:
-
-            ktr_loo_means = []
-            ktr_loo_stds = []
-
-            for j, ktr_loo in enumerate(ktrs_loo):
-
-                ktr_loo_means.append(np.mean(ktr_loo))
-                ktr_loo_stds.append(np.std(ktr_loo))
-
-                df_fit_loo['Ktr [signal/(µM·s)] - Replicate ' + str(j)] = [
-                    f'{np.mean(ktr_loo):.2e} ± {np.std(ktr_loo):.2e}']
-
-            self.ktr_loo_means = ktr_loo_means
-            self.ktr_loo_stds = ktr_loo_stds
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo, ktrs=ktrs_loo)
 
     @store_fit_result('two_site_association_and_dissociation', fit_sigma='two_site_cooperative')
     def fit_two_site_assoc_and_disso(self, shared_smax=True, fixed_t0=True, fit_sigma=False, calc_loo=False):
@@ -2156,8 +2137,6 @@ class KineticsFitter(KineticsFitterGeneral):
         shared_smax = self.shared_smax
         fixed_t0 = self.fixed_t0
         fit_sigma = self.fit_sigma
-        n_fits_loo_ok = 0
-        n_fits_loo_fail = 0
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
@@ -2168,7 +2147,7 @@ class KineticsFitter(KineticsFitterGeneral):
             sigma_loo = []
 
         # Iterate over replicates that may share Smax ID
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -2219,37 +2198,13 @@ class KineticsFitter(KineticsFitterGeneral):
                 k_off_loo.append(k_off)
                 if fit_sigma:
                     sigma_loo.append(sigma)
-
-                n_fits_loo_ok += 1
             except Exception:
-                n_fits_loo_fail += 1
+                continue
 
-        self.Kd_loo = Kd_loo
-        self.k_off_loo = k_off_loo
-
-        self.Kd_loo_mean = np.mean(Kd_loo)
-        self.k_off_loo_mean = np.mean(k_off_loo)
-        self.Kd_loo_std = np.std(Kd_loo)
-        self.k_off_loo_std = np.std(k_off_loo)
-
-
-        df_fit_loo = pd.DataFrame({
-            'Kd [µM]': [f'{self.Kd_loo_mean:.2e} ± {self.Kd_loo_std:.2e}'],
-            'k_off [1/s]': [f'{self.k_off_loo_mean:.2e} ± {self.k_off_loo_std:.2e}']
-        })
-
-        # Add sigma to the dataframe if it was fitted
+        estimates = {'Kd': Kd_loo, 'k_off': k_off_loo}
         if fit_sigma:
-
-            self.sigma_loo = sigma_loo
-            self.sigma_loo_mean = np.mean(sigma_loo) 
-            self.sigma_loo_std = np.std(sigma_loo) 
-
-            df_fit_loo['sigma'] = [f'{self.sigma_loo_mean:.2e} ± {self.sigma_loo_std:.2e}']
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+            estimates['sigma'] = sigma_loo
+        self._store_loo_results(**estimates)
 
     @store_fit_result('two_site_heterogeneous_ligand_association_and_dissociation')
     def fit_two_site_heterogeneous_ligand_assoc_and_disso(
@@ -2565,8 +2520,6 @@ class KineticsFitter(KineticsFitterGeneral):
 
         shared_smax = self.shared_smax
         fixed_t0 = self.fixed_t0
-        n_fits_loo_ok = 0
-        n_fits_loo_fail = 0
 
         Kd1_loo = []
         k_off1_loo = []
@@ -2576,7 +2529,7 @@ class KineticsFitter(KineticsFitterGeneral):
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -2625,39 +2578,13 @@ class KineticsFitter(KineticsFitterGeneral):
                 Kd2_loo.append(Kd2)
                 k_off2_loo.append(k_off2)
                 fraction_site1_loo.append(fraction_site1)
-                n_fits_loo_ok += 1
             except Exception:
-                n_fits_loo_fail += 1
+                continue
 
-        self.Kd1_loo = Kd1_loo
-        self.k_off1_loo = k_off1_loo
-        self.Kd2_loo = Kd2_loo
-        self.k_off2_loo = k_off2_loo
-        self.fraction_site1_loo = fraction_site1_loo
-
-        self.Kd1_loo_mean = np.mean(Kd1_loo)
-        self.k_off1_loo_mean = np.mean(k_off1_loo)
-        self.Kd2_loo_mean = np.mean(Kd2_loo)    
-        self.k_off2_loo_mean = np.mean(k_off2_loo)
-        self.fraction_site1_loo_mean = np.mean(fraction_site1_loo)
-
-        self.Kd1_loo_std = np.std(Kd1_loo)
-        self.k_off1_loo_std = np.std(k_off1_loo)
-        self.Kd2_loo_std = np.std(Kd2_loo)
-        self.k_off2_loo_std = np.std(k_off2_loo)
-        self.fraction_site1_loo_std = np.std(fraction_site1_loo)
-
-        df_fit_loo = pd.DataFrame({
-            'Kd1 [µM]': [f'{self.Kd1_loo_mean:.2e} ± {self.Kd1_loo_std:.2e}'],
-            'k_off1 [1/s]': [f'{self.k_off1_loo_mean:.2e} ± {self.k_off1_loo_std:.2e}'],
-            'Kd2 [µM]': [f'{self.Kd2_loo_mean:.2e} ± {self.Kd2_loo_std:.2e}'],
-            'k_off2 [1/s]': [f'{self.k_off2_loo_mean:.2e} ± {self.k_off2_loo_std:.2e}'],
-            'fraction_site1': [f'{self.fraction_site1_loo_mean:.2e} ± {self.fraction_site1_loo_std:.2e}']
-        })
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+        self._store_loo_results(
+            Kd1=Kd1_loo, k_off1=k_off1_loo, Kd2=Kd2_loo, k_off2=k_off2_loo,
+            fraction_site1=fraction_site1_loo,
+        )
 
     @store_fit_result('bivalent_analyte_association_and_dissociation')
     def fit_bivalent_analyte_assoc_and_disso(self, shared_smax=True, fixed_t0=True,
@@ -2924,12 +2851,11 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function is AI generated.
         names = ['Kd1', 'k_off1', 'k_a2', 'k_d2']
-        columns = ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]']
         estimates = {name: [] for name in names}
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
             temp_time_assoc_lst = remove_at(copy.deepcopy(self.time_assoc_lst), i)
             temp_time_disso_lst = remove_at(copy.deepcopy(self.time_disso_lst), i)
 
@@ -2951,17 +2877,7 @@ class KineticsFitter(KineticsFitterGeneral):
             for name, value in zip(names, fit_loo[:4]):
                 estimates[name].append(value)
 
-        df_fit_loo = {}
-        for name, column in zip(names, columns):
-            values = estimates[name]
-            setattr(self, f'{name}_loo', values)
-            setattr(self, f'{name}_loo_mean', np.mean(values))
-            setattr(self, f'{name}_loo_std', np.std(values))
-            df_fit_loo[column] = [f'{np.mean(values):.2e} ± {np.std(values):.2e}']
-
-        self.df_fit_loo = pd.DataFrame(df_fit_loo)
-
-        return None
+        self._store_loo_results(**estimates)
 
     @update_fit_result
     def calculate_ci95(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
@@ -3448,12 +3364,10 @@ class KineticsFitter(KineticsFitterGeneral):
         k_c_loo = []
         k_rev_loo = []
         signal_ratio_loo = []
-        n_fits_loo_ok = 0
-        n_fits_loo_fail = 0
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        for i in range(len(self.assoc_lst)):
+        for i in self._loo_omissions():
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -3503,45 +3417,21 @@ class KineticsFitter(KineticsFitterGeneral):
                 k_rev_loo.append(k_rev)
                 if fit_signal_ratio:
                     signal_ratio_loo.append(fit_loo[4])
-                n_fits_loo_ok += 1
             except Exception:
-                n_fits_loo_fail += 1
+                continue
 
-        self.k_on_loo = k_on_loo
-        self.k_off_loo = k_off_loo
-        self.k_c_loo = k_c_loo
-        self.k_rev_loo = k_rev_loo  
-
-        self.k_on_loo_mean = np.mean(k_on_loo)
-        self.k_off_loo_mean = np.mean(k_off_loo)
-        self.k_c_loo_mean = np.mean(k_c_loo)
-        self.k_rev_loo_mean = np.mean(k_rev_loo)
-
-        self.k_on_loo_std = np.std(k_on_loo)
-        self.k_off_loo_std = np.std(k_off_loo)
-        self.k_c_loo_std = np.std(k_c_loo)
-        self.k_rev_loo_std = np.std(k_rev_loo)
-
-        df_fit_loo = pd.DataFrame({
-            'k_on [1/(s*µM)]': [f'{self.k_on_loo_mean:.2e} ± {self.k_on_loo_std:.2e}'],
-            'k_off [1/s]': [f'{self.k_off_loo_mean:.2e} ± {self.k_off_loo_std:.2e}'],
-            'k_c [1/s]': [f'{self.k_c_loo_mean:.2e} ± {self.k_c_loo_std:.2e}'],
-            'k_rev [1/s]': [f'{self.k_rev_loo_mean:.2e} ± {self.k_rev_loo_std:.2e}']
-        })
-
+        estimates = {'k_on': k_on_loo, 'k_off': k_off_loo, 'k_c': k_c_loo, 'k_rev': k_rev_loo}
         if fit_signal_ratio:
-            self.signal_ratio_loo = signal_ratio_loo
-            self.signal_ratio_loo_mean = np.mean(signal_ratio_loo)
-            self.signal_ratio_loo_std = np.std(signal_ratio_loo)
-            df_fit_loo['Signal ratio (AL/ALint)'] = [
-                f'{self.signal_ratio_loo_mean:.2e} ± {self.signal_ratio_loo_std:.2e}']
-
-        self.df_fit_loo = df_fit_loo
-
-        return None
+            estimates['signal_ratio'] = signal_ratio_loo
+        self._store_loo_results(**estimates)
 
     def calc_leave_one_out_errors(self):
-        """Calculate leave-one-out estimates for the currently fitted model."""
+        """Calculate leave-one-out estimates for the currently fitted model.
+
+        Each parameter, including each fitted Ktr group, needs at least two
+        finite refit estimates. Otherwise its mean, SD and table cell are NaN.
+        The full fit and individual refit estimates remain available.
+        """
         loo_methods = {
             "one_site_association": self.one_site_association_loo,
             "one_site_dissociation": self.one_site_dissociation_loo,

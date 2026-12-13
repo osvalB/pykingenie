@@ -394,11 +394,27 @@ per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
 to ``fit_one_site_association()`` raise ``ValueError``. Use
 ``fit_single_exponentials()`` to estimate the observed rates separately.
 
-Each association-only leave-one-out refit applies the same requirement
-after removing the curve. With two independent curves at different doses,
-neither refit qualifies. With fewer than two successful refits, the mean,
-standard deviation and summary table contain NaN. The analyzer lists the
-uncertainty calculation as failed and preserves the full fit.
+Leave-one-out uncertainty for surface kinetics
+----------------------------------------------
+
+For both MCK and SCK, each refit omits one curve. With a single curve,
+there is no refit. Each reported parameter needs at least two finite
+estimates from successful refits. Otherwise its mean, standard deviation
+and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
+
+* Association-only refits must still meet the sampling and dose requirements
+  above. With two independent curves at different doses, neither refit qualifies.
+* For dissociation-only fits, both the omitted curve and at least one retained
+  curve must have two distinct retained times to contribute to the rate
+  summary. A single time point only constrains a curve's own amplitude.
+* Each mass-transport Ktr is evaluated separately. With two curves in
+  different Smax groups, each Ktr has only one refit. Both Ktr summaries
+  are NaN even if both refits estimate Kd and k_off successfully. The
+  individual Ktr estimates are grouped by Smax ID in ``fitter.ktr_loo``.
+
+``calculate_leave_one_out_errors()`` lists the fitter as successful if any
+parameter has a summary. If none does, it lists the uncertainty calculation
+as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
 .. _surface-postfit-qc:
 
