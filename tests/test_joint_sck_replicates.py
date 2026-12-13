@@ -192,6 +192,33 @@ def test_explicit_cycle_ids_are_independent_of_smax_group(tmp_path):
         fitter.validate_fit_result()
 
 
+def test_loo_combines_a_cycle_and_independent_curves_with_shared_smax(tmp_path):
+    """Every omission must preserve the independent starts outside the cycle."""
+    analyzer = _experiment(tmp_path, "one_to_one", scales=(1.0, 1.0, 1.0), legacy_timing=True)
+    raw = analyzer.experiments["replicates"]
+    # Use only the table's cycle IDs, without instrument-specific cycle metadata.
+    analyzer.add_experiment(SimpleNamespace(get_step_xy=raw.get_step_xy), "replicates")
+    table = analyzer.combined_ligand_conc_df
+    concentration = next(name for name in table if "[Analyte]" in name)
+    # One complete SCK series and two independent first injections.
+    selected = table[(table["Sensor"] == SENSORS[0]) | (table[concentration] == CONCS[0])].copy()
+    selected["Experiment"] = "replicates"
+    selected["Cycle_ID"] = selected["Sensor"].map({SENSORS[0]: "series"})
+    selected["Smax_ID"] = 1
+    analyzer.generate_fittings(selected)
+    fitter = analyzer.fittings["sample"]
+    assert fitter.cycle_id == (0,) * len(CONCS) + (None, None)
+    assert fitter.initial_state_traces == ()
+
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    assert analyzer.calculate_leave_one_out_errors() == ([fitter], [])
+    assert len(fitter.Kd_loo) == len(fitter.k_off_loo) == len(selected)
+    for values, truth, sd in [(fitter.Kd_loo, KD, fitter.Kd_loo_std),
+                              (fitter.k_off_loo, KOFF, fitter.k_off_loo_std)]:
+        np.testing.assert_allclose(values, truth, rtol=0.03)
+        assert sd == pytest.approx(np.std(values))
+
+
 def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
     """A shorter replicate's final dissociation must still participate in QC."""
     analyzer = _experiment(tmp_path, 'one_to_one')
