@@ -21,6 +21,7 @@ import numpy as np
 from .math import median_filter
 from .palettes import CONCENTRATION_PALETTES
 from .processing import (
+    _has_kinetic_phase,
     _kinetic_group_names,
     _kinetic_trace_groups,
     get_colors_from_numeric_values,
@@ -1370,7 +1371,7 @@ def plot_association_dissociation(
     legend_config: LegendConfig | None = None,
     trace_config: TraceConfig | None = None,
 ):
-    """Plot kinetics observations and fitted curves, colored by concentration.
+    """Plot observed phases and their fitted curves, colored by concentration.
 
     One colorbar beside the top-right panel shows the ligand concentration
     (log-scaled; Viridis, or Blues via ``PlotConfig(palette="blues")``),
@@ -1422,8 +1423,10 @@ def plot_association_dissociation(
                     ("Assoc", fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
                     ("Disso", fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit),
                 ):
+                    if not _has_kinetic_phase(times, raw, counter):
+                        continue
                     x, y = np.asarray(times[counter]), np.asarray(raw[counter])
-                    if trace.smooth_curves:
+                    if trace.smooth_curves and x.size > 1:
                         y = median_filter(y, x, trace.rolling_window)
                     x, y = subset_data(x, limit), subset_data(y, limit)
                     if trace.smooth_curves and trace.line_width > 0:
