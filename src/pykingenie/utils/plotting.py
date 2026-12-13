@@ -514,6 +514,9 @@ def plot_association_dissociation(
     """
     Plot association and dissociation traces for a KineticsAnalyzer experiment.
 
+    For a time-limited dissociation fit, the observations span the entire
+    phase and the fitted line uses the prediction times within the limit.
+
     Parameters
     ----------
     pyKinetics : KineticsAnalyzer
@@ -672,12 +675,15 @@ def plot_association_dissociation(
                     ),
                     row=row, col=col
                 )
-                if fitted_curves_disso:
+                if (fitted_curves_disso and fitted_curves_disso[fc_counter] is not None
+                        and np.isfinite(fitted_curves_disso[fc_counter]).any()):
+                    fit_times = getattr(fit, 'time_disso_lst_subset', time_disso)
+                    x_fit_disso = subset_data(np.asarray(fit_times[fc_counter]), max_points_per_trace)
                     y_fit_disso = np.array(fitted_curves_disso[fc_counter])
                     y_fit_disso = subset_data(y_fit_disso, max_points_per_trace)
                     fig.add_trace(
                         go.Scatter(
-                            x=x_disso, y=y_fit_disso, mode='lines',
+                            x=x_fit_disso, y=y_fit_disso, mode='lines',
                             line=dict(width=line_width, color='black'),
                             name=f'Disso fit {i+1} {l_conc:.2g}',
                             showlegend=False

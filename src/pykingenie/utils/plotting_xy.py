@@ -1374,7 +1374,8 @@ def plot_association_dissociation(
     (log-scaled; Viridis, or Blues via ``PlotConfig(palette="blues")``),
     shared by all panels. LayoutConfig controls
     splitting by Smax ID. TraceConfig controls fitted overlays, median
-    smoothing and the sampling budget per Smax group.
+    smoothing and the sampling budget per Smax group. A dissociation time
+    limit restricts the fitted line while keeping the full raw trace visible.
     """
     xy = _xy()
     plot = _plot_settings(
@@ -1452,10 +1453,13 @@ def plot_association_dissociation(
                         and len(fitted)
                         and fitted[counter] is not None
                         and fit_width > 0
+                        and np.isfinite(fitted[counter]).any()
                     ):
+                        fit_times = (getattr(fit, "time_disso_lst_subset", times)
+                                     if phase == "Disso" else times)
                         marks.append(
                             xy.line(
-                                x,
+                                subset_data(np.asarray(fit_times[counter]), limit),
                                 subset_data(np.asarray(fitted[counter]), limit),
                                 color=trace.fit_color,
                                 width=fit_width,
@@ -1562,6 +1566,8 @@ def plot_association_dissociation_residuals(
     Panels, colors and the shared concentration colorbar match
     ``plot_association_dissociation``. Traces without a fitted curve are left
     out, and a horizontal line at zero marks a perfect fit.
+    A dissociation time limit restricts both observations and predictions
+    to that window before subtraction, smoothing and subsampling.
     ``TraceConfig(smooth_curves=True)`` median-smooths the residuals.
     """
     xy = _xy()
@@ -1596,16 +1602,18 @@ def plot_association_dissociation_residuals(
             for concentration in group:
                 for times, raw, fitted in (
                     (fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
-                    (fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit),
+                    (getattr(fit, "time_disso_lst_subset", fit.time_disso_lst),
+                     getattr(fit, "disso_lst_subset", fit.disso_lst), fit.signal_disso_fit),
                 ):
-                    if fitted is None or not len(fitted) or fitted[counter] is None:
+                    if (fitted is None or not len(fitted) or fitted[counter] is None
+                            or not np.isfinite(fitted[counter]).any()):
                         continue
                     has_fit = True
                     x = np.asarray(times[counter], dtype=float)
                     y = np.asarray(raw[counter], dtype=float) - np.asarray(
                         fitted[counter], dtype=float
                     )
-                    if trace.smooth_curves:
+                    if trace.smooth_curves and x.size > 1:
                         y = median_filter(y, x, trace.rolling_window)
                     x, y = subset_data(x, limit), subset_data(y, limit)
                     if trace.smooth_curves and trace.line_width > 0:
