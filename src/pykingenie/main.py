@@ -1192,6 +1192,8 @@ class KineticsAnalyzer:
 
         Independent 1:1 association-only fits require at least two distinct
         positive concentrations after trimming, even with ``force=True``.
+        With local Smax, each qualifying dose needs at least one trace
+        retaining two distinct times after the modeled association start.
         SCK carryover across a dissociation can supply the extra information.
         If the requirement fails, the fitter is returned in the failed list
         with a warning. It still gets per-trace ``k_obs`` when requested.
