@@ -360,6 +360,36 @@ def expand_parameter_list(parameter_lst, id_list):
     expanded_parameters = [parameter_lst[i] for i in id_list]
     return expanded_parameters
 
+def _kinetic_trace_groups(fit):
+    """Pair original trace indices with their doses in each Smax group.
+
+    A fitter stores signals, predictions and times in acquisition order.
+    Smax groups can be interleaved and doses can repeat within a group.
+    """
+    ids = getattr(fit, "smax_id", None)
+    doses = getattr(fit, "lig_conc_lst", None)
+    if ids is None:
+        # Grouped-only plotting inputs store their curves contiguously.
+        indices = itertools.count()
+        return [[(next(indices), c) for c in group] for group in fit.lig_conc_lst_per_id]
+
+    # KineticsFitter numbers groups from zero in order of first appearance.
+    groups = [[] for _ in set(ids)]
+    for index, group_id in enumerate(ids):
+        group = groups[group_id]
+        dose = doses[index] if doses is not None else fit.lig_conc_lst_per_id[group_id][len(group)]
+        group.append((index, dose))
+    return groups
+
+
+def _kinetic_group_names(sample, fit, groups):
+    """Use panel names from the analyzer or generate one per Smax group."""
+    names = getattr(fit, "names", None)
+    if names is not None and len(names) == len(groups):
+        return names
+    return [f"{sample}_id_{i}" for i in range(len(groups))]
+
+
 def combine_sequences(seq1, seq2):
     """
     Combine two sequences to generate all possible combinations of their elements.
