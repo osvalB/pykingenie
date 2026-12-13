@@ -572,6 +572,21 @@ def test_fit_single_exponentials_uses_distinct_finite_points_after_trimming():
     assert fitter.k_obs[-1] == pytest.approx(0.2)
 
 
+def test_kobs_skips_constant_retained_signals_but_keeps_small_responses():
+    time = np.arange(121.0)
+    plateau = np.full_like(time, 5.0)
+    plateau[:2] = [0.0, 2.0]
+    tiny = 2e-9 * (1 - np.exp(-0.1 * time))
+    fitter = KineticsFitter(
+        [time] * 4, [np.zeros_like(time), np.ones_like(time), plateau, tiny],
+        [0.0, 0.15, 0.5, 1.0], trim_time=2.0,
+    )
+    fitter.fit_single_exponentials()
+
+    assert np.isnan(fitter.k_obs[:3]).all()
+    assert fitter.k_obs[3] == pytest.approx(0.1)
+
+
 def test_fit_one_site_assoc_and_disso_0():
 
     fitter_surface = create_fitter(test_file_1)
