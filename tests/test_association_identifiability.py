@@ -219,3 +219,84 @@ def test_a_single_valid_loo_refit_does_not_give_zero_uncertainty():
     np.testing.assert_allclose(fitter.k_off_loo, [KOFF])
     assert np.isnan(fitter.Kd_loo_std) and np.isnan(fitter.k_off_loo_std)
     assert fitter.df_fit_loo.isna().all().all()
+
+
+def _short_second_injection(samples=6, *, trim_time=1.0, groups=None):
+    """Two 1 µM injections with a 12 second wash, KD = 9 µM and k_off = 0.09/s."""
+    t = np.arange(601) * 0.2
+    wash = np.arange(61) * 0.2
+    first = one_site_association_analytical(t, 0.0, 50.0, 0.09, 9.0, 1.0)
+    decay = first[-1] * np.exp(-0.09 * wash)
+    second = one_site_association_analytical(t[:samples], decay[-1], 50.0, 0.09, 9.0, 1.0)
+    return KineticsFitter(
+        [t, 132.0 + t[:samples]], [first, second], [1.0, 1.0],
+        [120.0 + wash, 132.0 + t[samples - 1] + wash], [decay, second[-1] * np.exp(-0.09 * wash)],
+        cycle_id=(1, 1), cycle_transitions=(None, (0.0, 0.0)), trim_time=trim_time, smax_id=groups,
+    )
+
+
+def test_one_retained_sck_sample_cannot_separate_carryover_from_local_smax():
+    # Previously the fit passed both QC stages with KD = 2.33 µM.
+    fit = _short_second_injection()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sck")
+    assert "kinetics_possible" in analyzer.classify_fittings()["sck"]["flags"]
+    with pytest.warns(UserWarning, match="sck: .*SCK carryover"):
+        assert analyzer.submit_kinetics_fitting(
+            fitting_region="association", shared_smax=False) == ([], [fit])
+    assert fit.params is None and not fit.fit_results
+    assert not analyzer.postfit_qc_results
+    np.testing.assert_allclose(fit.k_obs, [0.1, np.nan])
+
+    # One point is sufficient when it uses the preceding Smax, or the
+    # dissociation observations constrain the off-rate in a joint fit.
+    fit.fit_one_site_association(shared_smax=True)
+    np.testing.assert_allclose(fit.params, [9.0, 0.09, 50.0])
+    fit.fit_one_site_assoc_and_disso(shared_smax=False)
+    np.testing.assert_allclose(fit.params, [9.0, 0.09, 50.0, 50.0])
+
+
+@pytest.mark.parametrize("samples,trim", [(7, 1.0), (2, 0.0), (35, 1.0)])
+def test_local_sck_can_separate_carryover_with_two_retained_times(samples, trim):
+    # The response at the exact injection boundary measures carryover directly.
+    fit = _short_second_injection(samples, trim_time=trim)
+    fit.fit_one_site_association(shared_smax=False)
+    np.testing.assert_allclose(fit.params, [9.0, 0.09, 50.0, 50.0], rtol=1e-5)
+
+
+def test_duplicate_times_and_separate_smax_groups_do_not_resolve_carryover():
+    fit = _short_second_injection(groups=[0, 1])
+    fit.time_assoc_lst[1] = np.append(fit.time_assoc_lst[1], fit.time_assoc_lst[1][-1])
+    fit.assoc_lst[1] = np.append(fit.assoc_lst[1], fit.assoc_lst[1][-1])
+    with pytest.raises(ValueError, match="SCK carryover"):
+        fit.fit_one_site_association(shared_smax=True)
+
+
+@pytest.mark.parametrize("shared,second", [(True, [0, 120]), (False, [0, 2, 120])])
+def test_sck_with_one_positive_time_in_first_injection_needs_enough_later_samples(shared, second):
+    fit = series([1.0, 1.0], linked=True, trim_time=1.0)
+    for i, indices in enumerate(([0, 120], second)):
+        fit.time_assoc_lst[i] = fit.time_assoc_lst[i][indices]
+        fit.assoc_lst[i] = fit.assoc_lst[i][indices]
+    with pytest.raises(ValueError, match="SCK carryover"):
+        fit.fit_one_site_association(shared_smax=shared)
+
+    # The next injection can still resolve the incoming response, its own
+    # amplitude and the observed rate when its full time course is available.
+    full = series([1.0, 1.0], linked=True, trim_time=1.0)
+    fit.time_assoc_lst[1] = full.time_assoc_lst[1]
+    fit.assoc_lst[1] = full.assoc_lst[1]
+    fit.fit_one_site_association(shared_smax=shared)
+    np.testing.assert_allclose(fit.params[:2], [KD, KOFF])
+
+
+def test_sck_loo_skips_pair_with_only_one_retained_point_after_wash():
+    fit = series([1.0] * 3, linked=True, trim_time=1.0)
+    fit.time_assoc_lst[-1] = fit.time_assoc_lst[-1][:3]
+    fit.assoc_lst[-1] = fit.assoc_lst[-1][:3]
+    fit.fit_one_site_association(shared_smax=False, calc_loo=True)
+    # Only dropping the last injection leaves a well-sampled linked pair.
+    np.testing.assert_allclose(fit.params[:2], [KD, KOFF])
+    np.testing.assert_allclose(fit.Kd_loo, [KD])
+    np.testing.assert_allclose(fit.k_off_loo, [KOFF])
+    assert fit.df_fit_loo.isna().all().all()
