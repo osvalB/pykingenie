@@ -1189,11 +1189,12 @@ def _check_association_doses(concentrations, times, masks, chained, disso_durati
         return
 
     raise _UnidentifiableAssociation(
-        "A 1:1 association-only fit with free Smax requires two distinct positive "
-        "concentrations or sufficiently sampled SCK carryover to estimate Kd and k_off. "
+        "A 1:1 fit with free Smax and no retained dissociation data after the switch "
+        "requires two distinct positive concentrations or sufficiently sampled SCK "
+        "carryover to estimate Kd and k_off. "
         "With local Smax, independent traces need two distinct positive elapsed times "
         "to qualify and one point after a wash cannot establish carryover. "
-        "Fit both phases or use fit_single_exponentials() for k_obs."
+        "Include post-switch observations or use fit_single_exponentials() for k_obs."
     )
 
 
@@ -1478,7 +1479,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  s0_guesses=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, cycle_id=None, guess_s0_at=None, cycle_transitions=None, phase_switches=None):
+                                 *, cycle_id=None, guess_s0_at=None, cycle_transitions=None, phase_switches=None,
+                                 _seed_only=False):
     """
     Global fit to a set of association and dissociation traces - one-to-one binding model.
     
@@ -1538,6 +1540,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     guess_s0_at : int or sequence of int, optional
         Estimate the starting signal from the observations at this injection.
         Used when a preceding injection is omitted during leave-one-out.
+    _seed_only : bool, optional
+        Internal optimization used only to initialize another kinetic model.
 
     Returns
     -------
@@ -1549,6 +1553,12 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         Fitted values for each association signal, same dimensions as assoc_signal_lst.
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
+
+    Raises
+    ------
+    ValueError
+        If both rates are free and neither post-switch observations nor
+        the retained association samples can distinguish Kd and k_off.
     """
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
@@ -1720,6 +1730,26 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     mask = _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst])
+    if not (_seed_only or fixed_Kd or fixed_koff):
+        # A sample at the switch measures the association endpoint. Only
+        # later samples can add a direct dissociation constraint.
+        retained_assoc = []
+        for i, td in enumerate(time_lst_disso):
+            if mask is not None:
+                td = td[mask[_d_offsets[i]:_d_offsets[i + 1]]]
+            if np.any(td > 0) and (analyte_conc_lst[i] > 0 or not starts_empty[i] or i in guess_s0_at):
+                break
+            ta = t_rel_assoc[i][:_a_lengths[i]]
+            if mask is not None:
+                ta = ta[mask[_a_offsets[i]:_a_offsets[i + 1]]]
+            if np.any(td == 0):
+                ta = np.append(ta, t_rel_assoc[i][-1])
+            retained_assoc.append(ta)
+        else:
+            links = [linked and i not in guess_s0_at for i, linked in enumerate(chained)]
+            groups = smax_idx if shared_smax else range(_n_traces)
+            _check_association_doses(analyte_conc_lst, retained_assoc, None, links, dissociation_end, groups)
+
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)

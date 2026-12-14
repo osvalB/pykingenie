@@ -1617,6 +1617,11 @@ class KineticsFitter(KineticsFitterGeneral):
         calc_loo : bool, optional
             Whether to calculate leave-one-out cross-validation, default is False.
 
+        Raises
+        ------
+        ValueError
+            If a standard 1:1 fit has no retained post-switch dissociation
+            sample and fails the association-only sampling requirements.
         """
         # This function contains AI-generated changes (PR #19).
         # Edited with AI assistance and reviewed by a human in PR #18: grid of starting points for the mass-transport fit.
@@ -1715,6 +1720,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 smax_idx=self.smax_id,
                 shared_smax=shared_smax,
                 fixed_t0=fixed_t0,
+                _seed_only=self.fit_model != self.model,
                 **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst, state_parameter='guess_s0_at'))
 
         self.signal_assoc_fit = fit_vals_assoc

@@ -361,7 +361,14 @@ add no new dose or time information.
   a complete curve and one point at another dose can qualify when they
   share Smax. Separate Smax groups cannot make that comparison.
 
-A single curve can still support a joint association and dissociation fit.
+A single curve can support a **joint 1:1 fit** if the fit retains a
+dissociation sample strictly after the modeled switch. The elapsed time
+includes any recorded delay to the first dissociation sample. A sample at
+the switch itself measures only the association endpoint. A blank starting
+empty contributes no decay information. If no curve supplies a post-switch
+measurement of a potentially bound state, the joint fit and each
+leave-one-out refit must meet the association-only requirements. This
+applies when Kd and k_off are both free.
 
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
@@ -391,7 +398,8 @@ This requirement applies even with ``force=True`` or pre-fit QC disabled.
 If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
 per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
-to ``fit_one_site_association()`` raise ``ValueError``. Use
+to ``fit_one_site_association()`` or ``fit_one_site_assoc_and_disso()``
+raise ``ValueError``. Use
 ``fit_single_exponentials()`` to estimate the observed rates separately.
 
 Leave-one-out uncertainty for surface kinetics
