@@ -20,7 +20,7 @@ from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
     inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_influence, loo_robustness,
-    plateau_saturation, rss_precision,
+    plateau_saturation, posterror_summary, rss_precision,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -1442,8 +1442,9 @@ class KineticsAnalyzer:
             most a warning. Disabled post-error QC returns an empty dictionary.
             This check never runs refits.
         """
-        return self._check_loo(loo_coverage, loo_coverage_pass=loo_coverage_pass,
-                               loo_coverage_fail=loo_coverage_fail)
+        return self._check_surface_errors(
+            loo_coverage, kinetics_only=True, loo_coverage_pass=loo_coverage_pass,
+            loo_coverage_fail=loo_coverage_fail)
 
     def check_loo_robustness(self, *, loo_cv_warn=None, loo_cv_fail=None):
         """Evaluate existing surface kinetic LOO estimates without refitting.
@@ -1465,7 +1466,8 @@ class KineticsAnalyzer:
             an evaluable primary parameter the flag is ``not_evaluated``.
             Disabled post-error QC returns an empty dictionary.
         """
-        return self._check_loo(loo_robustness, loo_cv_warn=loo_cv_warn, loo_cv_fail=loo_cv_fail)
+        return self._check_surface_errors(
+            loo_robustness, kinetics_only=True, loo_cv_warn=loo_cv_warn, loo_cv_fail=loo_cv_fail)
 
     def check_loo_influence(self, *, loo_influence_warn=None, loo_influence_fail=None):
         """Find the omitted curve that changes each kinetic parameter the most.
@@ -1490,21 +1492,9 @@ class KineticsAnalyzer:
             Missing comparisons warn. Disabled post-error QC returns an
             empty dictionary.
         """
-        return self._check_loo(loo_influence, loo_influence_warn=loo_influence_warn,
-                               loo_influence_fail=loo_influence_fail)
-
-    def _check_loo(self, check, **overrides):
-        """Apply an uncertainty check to the saved refits of active kinetic fits."""
-        if self.posterror_qc is False:
-            return {}
-        config = replace(self.posterror_qc, **{k: v for k, v in overrides.items() if v is not None})
-        results = {}
-        for name, fit in self.fittings.items():
-            if not isinstance(fit, KineticsFitter) or fit.fit_params_kinetics is None:
-                continue
-            self._validate_surface_result(name)
-            results[name] = check(fit, config)
-        return results
+        return self._check_surface_errors(
+            loo_influence, kinetics_only=True, loo_influence_warn=loo_influence_warn,
+            loo_influence_fail=loo_influence_fail)
 
     def calculate_asymmetric_error(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
         """
@@ -1573,21 +1563,44 @@ class KineticsAnalyzer:
             warning. A secondary failure contributes only a warning to the fit.
             Disabled post-error QC returns an empty dictionary.
         """
-        if self.posterror_qc is False:
+        return self._check_surface_errors(
+            rss_precision, rss_width_warn=rss_width_warn, rss_width_fail=rss_width_fail)
+
+    def classify_posterror_qc(self):
+        """Combine recorded uncertainty checks for active surface fits.
+
+        Existing LOO results activate robustness, coverage and influence.
+        Existing RSS profiles activate precision, including for steady-state
+        fits. This method never refits or changes pre-fit or post-fit QC.
+
+        Returns
+        -------
+        dict of str to dict
+            Each fit has a ``flag``, ``reasons``, a ``parameters`` table and the
+            individual results in ``checks``. Only a primary failure can fail
+            the combined verdict. Secondary failures count as warnings.
+            Uncalculated methods are skipped. Without any uncertainty results,
+            the verdict is ``not_evaluated``. Disabled post-error QC returns
+            an empty dictionary.
+        """
+        return self._check_surface_errors(posterror_summary)
+
+    def _check_surface_errors(self, check, *, kinetics_only=False, **overrides):
+        """Validate each active surface fit once before reading saved diagnostics."""
+        config = self.posterror_qc
+        if config is False:
             return {}
-        config = replace(
-            self.posterror_qc,
-            rss_width_warn=self.posterror_qc.rss_width_warn if rss_width_warn is None else rss_width_warn,
-            rss_width_fail=self.posterror_qc.rss_width_fail if rss_width_fail is None else rss_width_fail,
-        )
+        changes = {key: value for key, value in overrides.items() if value is not None}
+        if changes:
+            config = replace(config, **changes)
         results = {}
         for name, fit in self.fittings.items():
             if not isinstance(fit, KineticsFitter):
                 continue
-            if fit.fit_params_kinetics is None and fit.fit_params_ss is None:
+            if fit.fit_params_kinetics is None and (kinetics_only or fit.fit_params_ss is None):
                 continue
             self._validate_surface_result(name)
-            results[name] = rss_precision(fit, config)
+            results[name] = check(fit, config)
         return results
 
     def _validate_surface_result(self, name):

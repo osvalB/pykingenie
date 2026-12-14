@@ -176,7 +176,9 @@ def _ci95_details(diagnostics, intervals, labels=None):
     return pd.DataFrame(rows)
 
 
-def _ktr_column(group):
+def _ktr_column(group, *, rss=False):
+    if rss:
+        return f'Ktr {group + 1} [signal/(µM·s)]'
     return f'Ktr [signal/(µM·s)] - Replicate {group}'
 
 
@@ -3514,12 +3516,22 @@ class KineticsFitter(KineticsFitterGeneral):
             groups = len(set(self.smax_id))
             start = 2 if self.fixed_t0 else 2 + groups
             for group in range(groups):
-                label = f'Ktr {group + 1} [signal/(µM·s)]' if rss else _ktr_column(group)
-                yield label, 'secondary', params[start + group]
+                yield _ktr_column(group, rss=rss), 'secondary', params[start + group]
         if rss and model == 'bivalent_analyte_association_and_dissociation':
             # This ratio has its own constrained profile, unlike derived k_on.
             ratio = params[3] / params[2] if params[2] else np.nan
             yield '(Derived) Kd2 [signal]', 'secondary', ratio
+
+    def _rss_to_loo_labels(self):
+        """Match RSS rows to the original parameter labels in the LOO tables."""
+        if self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            return {_ktr_column(g, rss=True): _ktr_column(g) for g in set(self.smax_id)}
+        if (self.model == 'two_site_heterogeneous_ligand_association_and_dissociation'
+                and self.params[0] > self.params[2]):
+            # RSS orders legacy sites by affinity. Move each off-rate with its Kd.
+            return {_LOO_COLUMNS[f'{name}{site}']: _LOO_COLUMNS[f'{name}{3 - site}']
+                    for name in ('Kd', 'k_off') for site in (1, 2)}
+        return {}
 
     def _loo_parameter_refits(self):
         """Identify finite, informative refits separately for each parameter."""

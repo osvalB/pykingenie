@@ -74,7 +74,8 @@ def loo_robustness(fit, config):
     """Score LOO CV per parameter and limit secondary contributions to warnings."""
     columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',
                'CV (%)', 'Flag', 'Reason']
-    if getattr(fit, 'df_fit_loo_details', None) is None:
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.columns.empty:
         return {'flag': 'not_evaluated', 'reasons': ['No LOO details available.'],
                 'parameters': pd.DataFrame(columns=columns)}
 
@@ -190,6 +191,69 @@ def rss_precision(fit, config):
         width, flag, reason = _rss_interval(lower, upper, left, right, config)
         rows.append([label, role, value, lower, upper, left, right, width, flag, reason])
     return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+_POSTERROR_COLUMNS = {
+    'loo_robustness': 'LOO CV',
+    'loo_coverage': 'LOO coverage',
+    'loo_influence': 'LOO influence',
+    'rss_precision': 'RSS precision',
+}
+
+
+def _combined_flag(flags, role='primary'):
+    """Ignore unscored cells and cap secondary failures at a warning."""
+    flags = set(flags)
+    if 'fail' in flags:
+        return 'fail' if role == 'primary' else 'warn'
+    if 'warn' in flags:
+        return 'warn'
+    return 'pass' if 'pass' in flags else 'not_evaluated'
+
+
+def posterror_summary(fit, config):
+    """Combine only methods recorded for this fit, keeping raw check results intact."""
+    checks = {}
+    # An empty table records an attempted calculation. Older fits may have
+    # summaries but lack the per-omission or per-endpoint diagnostics.
+    has_loo = fit.fit_params_kinetics is not None and any(
+        getattr(fit, name, None) is not None for name in ('df_fit_loo_details', 'df_fit_loo'))
+    has_rss = (getattr(fit, 'df_fit_ci95_details', None) is not None
+               or getattr(fit, 'fit_params_kinetics_ci95', None) is not None
+               or (fit.fit_params_ss is not None and any(str(c).endswith('_min95') for c in fit.fit_params_ss)))
+    if has_loo:
+        checks['loo_robustness'] = loo_robustness(fit, config)
+        checks['loo_coverage'] = loo_coverage(fit, config)
+        checks['loo_influence'] = loo_influence(fit, config)
+    if has_rss:
+        checks['rss_precision'] = rss_precision(fit, config)
+
+    rows, reasons = {}, []
+    columns = list(_POSTERROR_COLUMNS.values())
+    for key, check in checks.items():
+        column = _POSTERROR_COLUMNS[key]
+        aliases = fit._rss_to_loo_labels() if key == 'rss_precision' and has_loo else {}
+        table = check['parameters']
+        if table.empty:
+            reasons.extend(f'{column}: {reason}' for reason in check['reasons'])
+            continue
+        fields = table[['Parameter', 'Role', 'Full fit', 'Flag', 'Reason']]
+        for label, role, value, flag, reason in fields.itertuples(index=False, name=None):
+            label = aliases.get(label, label)
+            if label not in rows:
+                rows[label] = {'Parameter': label, 'Role': role, 'Full fit': value,
+                               **dict.fromkeys(columns, 'not_evaluated')}
+            rows[label][column] = flag
+            if pd.notna(reason):
+                reasons.append(f'{column}: {label}: {reason}')
+
+    for row in rows.values():
+        row['Flag'] = _combined_flag((row[column] for column in columns), row['Role'])
+    parameters = pd.DataFrame(rows.values(), columns=['Parameter', 'Role', 'Full fit', *columns, 'Flag'])
+    overall = _combined_flag(check['flag'] for check in checks.values())
+    if not checks:
+        reasons.append('No LOO or RSS results available.')
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters, 'checks': checks}
 
 
 def successive_noise(signal):
