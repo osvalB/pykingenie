@@ -1,5 +1,7 @@
 """Base abstractions for surface-based kinetic experiments."""
 
+import re
+
 import pandas as pd
 import numpy  as np
 
@@ -626,35 +628,61 @@ class SurfaceBasedExperiment:
 
         return None
 
-    def subtraction_by_column(self,sensors_column_one,sensors_column_two,inplace=True):
-        
-        """Subtract a whole column of sensors from another column of sensors.
-        All pairs must meet the sampling requirements of
-        :meth:`subtraction_one_to_one`. If any pair is incompatible, both
-        columns are left unchanged.
+    def subtraction_by_column(self, sensors_column_one, sensors_column_two, inplace=True):
+        """Subtract the matching reference well in each row of a plate column.
+
+        Only complete well names with one or two row letters and a numeric
+        column are matched. Column 1 includes A1 and B01, and skips A10 and
+        derived names such as "A1 aligned". All pairs must meet the sampling
+        requirements of :meth:`subtraction_one_to_one` before any data change.
 
         Parameters
         ----------
         sensors_column_one : int
             Column number of the sensors to subtract from.
         sensors_column_two : int
-            Column number of the sensors to subtract.
+            Column number of the reference sensors.
         inplace : bool, optional
-            If True, the subtraction is done in place, otherwise new sensors
-            are created, by default True.
+            If True, update the target sensors in place. Otherwise create copies.
+
         Returns
         -------
-        A list of strings mentioning which sensors were subtracted from which.
+        list of str
+            Subtraction messages in alphabetical order of target sensor name.
+
+        Raises
+        ------
+        ValueError
+            If a target row has a missing or ambiguous reference well.
+        RuntimeError
+            If no traces are loaded or if a pair has incompatible sampling.
         """
+        # Accept numeric strings without truncating fractional column numbers.
+        target_column, reference_column = (
+            int(value) if isinstance(value, str) else value
+            for value in (sensors_column_one, sensors_column_two)
+        )
+        targets = []
+        references = {}
+        for name in self.sensor_names:
+            well = re.fullmatch(r"([A-Za-z]{1,2})([0-9]+)", name)
+            if well is None:
+                continue
+            row, column = well[1], int(well[2])
+            if column == target_column:
+                targets.append((name, row))
+            if column == reference_column:
+                references.setdefault(row, []).append(name)
 
-        # Find all sensor names that contain the column number one 
-        sensors_one = [sensor_name for sensor_name in self.sensor_names if str(sensors_column_one) in sensor_name]
+        pairs = []
+        for name, row in sorted(targets):
+            matches = references.get(row, [])
+            if not matches:
+                raise ValueError(f"Unknown sensor '{row}{reference_column}' for subtraction")
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous reference for {name}: {matches}")
+            pairs.append((name, matches[0]))
 
-        # Sort them in alphabetical order
-        sensors_one.sort()
-
-        pairs = [(name, name.replace(str(sensors_column_one), str(sensors_column_two)))
-                 for name in sensors_one]
         self._subtract_sensor_pairs(pairs, inplace)
         return [f"Subtracted {reference} from {name}" for name, reference in pairs]
 
