@@ -393,18 +393,14 @@ def plot_steady_state(pyKinetics,
 
     pyKinetics_fittings = pyKinetics.fittings.values()
 
-    # Create individual figures and collect traces
-    fig_lst        = []
-    subplot_titles = []
+    # The analyzer keys identify panels even if the fitter has no group labels.
+    fig_lst = []
+    subplot_titles = [str(sample) for sample in pyKinetics.fittings]
     excluded_legend_shown = False
-    for fit in pyKinetics_fittings:
+    for sample, fit in zip(subplot_titles, pyKinetics_fittings, strict=True):
         fig = go.Figure()
         yFit  = fit.signal_ss_fit
-        names = fit.names
-        # Remove the string after the last underscore
-        selected_name = names[0]
-        selected_name = "_".join(selected_name.split("_")[:-1])
-        subplot_titles.append(selected_name)
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
         excluded_concentrations = []
         excluded_signals = []
         for i, x in enumerate(fit.lig_conc_lst_per_id):

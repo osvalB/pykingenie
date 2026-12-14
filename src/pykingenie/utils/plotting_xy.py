@@ -1290,7 +1290,8 @@ def plot_steady_state(
         marks = []
         excluded_concentrations = []
         excluded_signals = []
-        colors = get_palette(len(fit.names))
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
+        colors = get_palette(len(names))
         fitted_signals = fit.signal_ss_fit
         for i, concentrations in enumerate(fit.lig_conc_lst_per_id):
             x = np.asarray(concentrations)
@@ -1306,7 +1307,7 @@ def plot_steady_state(
                         observed[~excluded],
                         # One Smax ID needs no legend: the title names it.
                         name=(
-                            _smax_label(fit.names[i]) if len(fit.names) > 1 else None
+                            _smax_label(names[i]) if len(names) > 1 else None
                         ),
                         color=colors[i],
                         size=trace.marker_size,
@@ -1523,7 +1524,8 @@ def plot_steady_state_residuals(
             continue
         fitted.append(fit)
         marks = []
-        colors = get_palette(len(fit.names))
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
+        colors = get_palette(len(names))
         for i, concentrations in enumerate(fit.lig_conc_lst_per_id):
             residuals = np.asarray(fit.signal_ss[i], dtype=float) - np.asarray(
                 fit.signal_ss_fit[i], dtype=float
@@ -1532,7 +1534,7 @@ def plot_steady_state_residuals(
                 xy.scatter(
                     np.asarray(concentrations),
                     residuals,
-                    name=_smax_label(fit.names[i]) if len(fit.names) > 1 else None,
+                    name=_smax_label(names[i]) if len(names) > 1 else None,
                     color=colors[i],
                     size=trace.marker_size,
                     opacity=trace.opacity,
