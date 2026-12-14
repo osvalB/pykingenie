@@ -230,15 +230,20 @@ class KineticsAnalyzer:
 
     def merge_ligand_conc_df(self):
         """
-        Merge ligand concentration DataFrames from all experiments.
+        Merge surface concentration tables using the registered experiment names.
+
+        The combined table keeps an Experiment column when multiple runs
+        are registered, even if only one contributes rows. The source
+        tables retain their original names.
 
         Returns
         -------
         None
         """
-        # Combine ligand concentration data frames from experiments
-        dfs = [exp.ligand_conc_df for exp in self.experiments.values()]
-        df  = pd.concat(dfs, ignore_index=True)
+        # Imported names can repeat. Use the same keys as generate_fittings.
+        dfs = [exp.ligand_conc_df.assign(Experiment=name)
+               for name, exp in self.experiments.items()]
+        df = pd.concat(dfs, ignore_index=True)
 
         # Select every curve, unless an import already marked some (for
         # example from an info sheet's included concentrations).
@@ -267,6 +272,8 @@ class KineticsAnalyzer:
 
         # Delete columns if they have only one unique value
         for col in ['Experiment', 'Replicate', 'Analyte_location', 'Loading_location']:
+            if col == 'Experiment' and len(self.experiments) > 1:
+                continue
             if col in df.columns and df[col].nunique() == 1:
                 df = df.drop(columns=[col])
 
@@ -360,6 +367,10 @@ class KineticsAnalyzer:
         have_loading_loc = 'Loading_location' in df_colnames
 
         if not have_exp_column:
+            if len(self.experiments) > 1:
+                raise ValueError(
+                    "The Experiment column is required for multiple surface experiments. "
+                    "Rebuild the table with merge_ligand_conc_df().")
             exp = self.experiment_names[0]
         if not have_rep_column:
             replicate = 1
