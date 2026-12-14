@@ -86,7 +86,9 @@ class KinGenieCsv(SurfaceBasedExperiment):
         - self.ligand_conc_df: DataFrame with concentration information
         - self.df_steps: DataFrame with step information
         
-        The method handles both multi-cycle and single-cycle kinetics data.
+        Multi-cycle exports can contain a single curve. Single-cycle
+        exports retain one row per injection in cycle order, including
+        repeated concentrations.
         Comma, semicolon and tab separators are detected automatically, with
         standard CSV quoting and decimal-point numeric values.
         """
@@ -95,20 +97,16 @@ class KinGenieCsv(SurfaceBasedExperiment):
 
         # Read only the first Smax value
         smax_unq = df['Smax'].unique()
-        df       = df[df['Smax'] == smax_unq[0]]
+        df = df[df['Smax'] == smax_unq[0]].reset_index(drop=True)
 
         # Detect if we have the column cycle
         is_single_cycle = 'Cycle' in df.columns and len(df['Cycle'].unique()) > 1
 
-        # Generate one 'fake' sensor per ligand concentration, if it's not a single cycle
-        ligand_conc = df['Analyte_concentration_micromolar_constant'].unique()
-
-        # Remove zero concentration
-        ligand_conc = ligand_conc[ligand_conc != 0]
-
+        concentration = 'Analyte_concentration_micromolar_constant'
         if is_single_cycle:
             self.no_sensors = 1
         else:
+            ligand_conc = df.loc[df[concentration] > 0, concentration].unique()
             self.no_sensors = len(ligand_conc)
 
         # Use fake names
@@ -126,27 +124,25 @@ class KinGenieCsv(SurfaceBasedExperiment):
             for i in range(self.no_sensors):
 
                 # Find the start index of the association phase
-                start_idx = df[df['Analyte_concentration_micromolar_constant'] == ligand_conc[i]].index[0]
+                start_idx = df[df[concentration] == ligand_conc[i]].index[0]
 
                 if i == self.no_sensors - 1:
                     end_idx = df.shape[0]
                 else:
-                    end_idx   = df[df['Analyte_concentration_micromolar_constant'] == ligand_conc[i+1]].index[0]
+                    end_idx   = df[df[concentration] == ligand_conc[i+1]].index[0]
 
                 df_temp = df.iloc[start_idx:end_idx]
 
                 # Extract the association phase and dissociation phase
-                df_temp_asso  = df_temp[df_temp['Analyte_concentration_micromolar_constant'] > 0]
-                df_temp_disso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] == 0]
+                df_temp_asso  = df_temp[df_temp[concentration] > 0]
+                df_temp_disso = df_temp[df_temp[concentration] == 0]
 
                 # Extract the time values of the association/dissociation phase
                 time_asso = df_temp_asso['Time'].to_numpy()
                 time_diss = df_temp_disso['Time'].to_numpy()
 
-                if i == 1:
-
-                    steps_start.append(0)
-                    steps_start.append(time_asso[-1])
+                if i == 0:
+                    steps_start = [time_asso[0], time_asso[-1]]
 
                 # Populate self.xs
                 self.xs[i].append(time_asso)
@@ -186,25 +182,25 @@ class KinGenieCsv(SurfaceBasedExperiment):
 
         else:
 
-            cycles = df['Cycle'].unique()
-            cycles.sort()
-
+            cycles = df.groupby('Cycle', sort=True)
             n_cycles = len(cycles)
-
+            ligand_conc = []
             analyte_location = []
-            steps_loc        = []
+            steps_loc = []
 
-            for cycle in cycles:
+            for cycle, df_temp in cycles:
 
                 analyte_location.append(str(cycle+1))
                 steps_loc.append(str(cycle+1))
                 steps_loc.append(str(999))
 
-                df_temp = df[df['Cycle'] == cycle]
-
                 # Extract the association phase and dissociation phase
-                df_temp_asso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] > 0]
-                df_temp_disso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] == 0]
+                df_temp_asso = df_temp[df_temp[concentration] > 0]
+                df_temp_disso = df_temp[df_temp[concentration] == 0]
+                doses = df_temp_asso[concentration].unique()
+                if len(doses) != 1:
+                    raise ValueError(f"Cycle {cycle} must contain one positive analyte concentration.")
+                ligand_conc.append(doses[0])
 
                 # Extract the time values of the association/dissociation phase
                 time_asso = df_temp_asso['Time'].to_numpy()
@@ -248,6 +244,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
                                           'Column_location': steps_loc,
                                           'Loading_location': steps_load})
 
+        self.no_steps = len(self.df_steps)
         self.create_unique_sensor_names()
 
         self.traces_loaded = True
