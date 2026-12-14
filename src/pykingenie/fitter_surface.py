@@ -571,6 +571,14 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return None
 
+    def _steady_state_names(self, n_groups):
+        """Return one result label per Smax group, falling back to the panel name."""
+        if self.names is None or len(self.names) == 0:
+            return [f"group_{i}" for i in range(n_groups)]
+        if len(self.names) == n_groups:
+            return self.names
+        return [self.names[0]] * n_groups
+
     @staticmethod
     def _group_labels(names, n_groups):
         """
@@ -768,7 +776,7 @@ class KineticsFitter(KineticsFitterGeneral):
                                'Kd_min95': minKd,
                                'Kd_max95': maxKd,
                                'Smax': Smax,
-                               'Name': self.names})
+                               'Name': self._steady_state_names(len(Smax))})
 
         self.fit_params_ss = df_fit
 
@@ -895,12 +903,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_ss_fit = fit_vals
 
         n_groups = len(Rmax)
-        if self.names is None:
-            names = [f"group_{i}" for i in range(n_groups)]
-        elif len(self.names) == n_groups:
-            names = self.names
-        else:
-            names = [self.names[0] for _ in range(n_groups)]
+        names = self._steady_state_names(n_groups)
 
         intervals = _steady_state_asymmetric_ci95(
             fit_model, self.signal_ss, self.lig_conc_lst_per_id,
@@ -1036,12 +1039,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_ss_fit = fit_vals
 
         n_groups = len(rmax_pl)
-        if self.names is None:
-            names = [f"group_{i}" for i in range(n_groups)]
-        elif len(self.names) == n_groups:
-            names = self.names
-        else:
-            names = [self.names[0] for _ in range(n_groups)]
+        names = self._steady_state_names(n_groups)
 
         df_fit = pd.DataFrame(
             {
