@@ -556,6 +556,53 @@ tuple means no attempt started. Status and reason describe the reported
 endpoints after retries. The diagnostics are saved with the fit and do
 not change its QC verdict.
 
+Checking RSS precision
+~~~~~~~~~~~~~~~~~~~~~~
+
+Call ``analysis.check_rss_precision()`` after fitting steady-state data or
+after calculating kinetic intervals. This reads the existing profiles of
+each active surface fit. It performs no refits and leaves both the fit
+and its post-fit verdict unchanged.
+
+.. code-block:: python
+
+   results = analysis.check_rss_precision()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+For two resolved, positive limits, the width is the upper 95% limit
+divided by the lower 95% limit. For example, 2 to 10 nM gives a 5-fold
+width and a warning. The default thresholds are inclusive.
+
+* ``pass`` below 5-fold
+* ``warn`` from 5-fold up to, but excluding, 25-fold
+* ``fail`` at 25-fold or above
+
+**A single ``target_not_reached`` endpoint fails the parameter.** This
+applies even when the other limit is resolved, discarded or unevaluated.
+A ``nuisance_bound`` gives a warning unless an endpoint missed the target.
+Otherwise, a skipped profile, failed optimization, invalid reference or
+unusable limit gives ``not_evaluated``. Width is missing when the two
+limits cannot be used together.
+
+The primary and secondary roles follow the LOO check. Each steady-state
+Kd is primary and fitted sigma is secondary. The bivalent second-arm
+Kd2 is secondary because it has its own profile. Each Ktr group receives
+a separate verdict. Site fraction and signal ratio are excluded.
+
+A primary failure fails the overall check. Secondary failures contribute
+at most a warning. With no evaluable primary parameter, the result is
+``not_evaluated``. The parameter table includes the fitted value, role,
+limits, endpoint statuses, fold width, flag and reason.
+
+Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,
+with ``analysis.set_posterror_qc()``, or as one-call overrides to
+``check_rss_precision()``. Use fold ratios satisfying
+``1 <= rss_width_warn < rss_width_fail``. Changing these thresholds does
+not affect the missing-endpoint rules. When ``posterror_qc=False``, the
+check returns an empty dictionary.
+
 .. _surface-postfit-qc:
 
 Post-fit QC for kinetics

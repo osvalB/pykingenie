@@ -3481,10 +3481,16 @@ class KineticsFitter(KineticsFitterGeneral):
 
         refits.store()
 
-    def _loo_cv_inputs(self):
-        """Yield the fitted rates and affinities in parameter-vector order."""
+    def _posterror_parameters(self, *, rss=False):
+        """Yield the eligible parameter labels, roles and full-fit estimates."""
         model = self.model
-        if model == 'one_site_dissociation':
+        params = self.params
+        if model == 'steady_state_two_site_heterogeneous_ligand':
+            primary, secondary = ('Kd1', 'Kd2'), ()
+        elif model.startswith('steady_state'):
+            primary = ('Kd',)
+            secondary = ('sigma',) if model == 'steady_state_two_site_cooperative' else ()
+        elif model == 'one_site_dissociation':
             primary, secondary = ('k_off',), ()
         elif model == 'one_site_if_assoc_and_disso':
             primary, secondary = ('k_on', 'k_off'), ('k_c', 'k_rev')
@@ -3492,24 +3498,35 @@ class KineticsFitter(KineticsFitterGeneral):
             primary, secondary = ('Kd1', 'k_off1'), ('k_a2', 'k_d2')
         elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
             primary, secondary = ('Kd1', 'k_off1', 'Kd2', 'k_off2'), ()
+            if rss and params[0] > params[2]:
+                # Legacy fits can have reversed sites. RSS profiles order them by Kd.
+                params = [params[2], params[3], params[0], params[1]]
         else:
             primary = ('Kd', 'k_off')
             secondary = ('sigma',) if model == 'two_site_association_and_dissociation' and self.fit_sigma else ()
 
-        details = self.df_fit_loo_details
-        # A non-finite result in a different parameter does not invalidate this one.
-        informative = details['Status'].isin(['success', 'non_finite'])
         for index, name in enumerate(primary + secondary):
-            label = _LOO_COLUMNS[name]
             role = 'primary' if name in primary else 'secondary'
-            yield label, role, self.params[index], _loo_statistics(details[label], informative)
+            yield _LOO_COLUMNS[name], role, params[index]
 
         if model == 'one_site_association_and_dissociation' and self.fit_ktr:
             groups = len(set(self.smax_id))
             start = 2 if self.fixed_t0 else 2 + groups
             for group in range(groups):
-                label = _ktr_column(group)
-                yield label, 'secondary', self.params[start + group], _loo_statistics(details[label], informative)
+                label = f'Ktr {group + 1} [signal/(µM·s)]' if rss else _ktr_column(group)
+                yield label, 'secondary', params[start + group]
+        if rss and model == 'bivalent_analyte_association_and_dissociation':
+            # This ratio has its own constrained profile, unlike derived k_on.
+            ratio = params[3] / params[2] if params[2] else np.nan
+            yield '(Derived) Kd2 [signal]', 'secondary', ratio
+
+    def _loo_cv_inputs(self):
+        """Yield the estimates and refit statistics for each LOO parameter."""
+        details = self.df_fit_loo_details
+        # A non-finite result in a different parameter does not invalidate this one.
+        informative = details['Status'].isin(['success', 'non_finite'])
+        for label, role, value in self._posterror_parameters():
+            yield label, role, value, _loo_statistics(details[label], informative)
 
     def calc_leave_one_out_errors(self):
         """Calculate leave-one-out estimates for the currently fitted model.
