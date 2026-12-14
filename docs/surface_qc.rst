@@ -417,6 +417,12 @@ phase. For joint fits, either phase counts. For association-only fits,
 dissociation samples alone do not count. Fully trimmed SCK injections
 remain in the timeline to carry binding state into later observations.
 
+In ordinary 1:1 association-only and joint fits, an independent injection
+with no retained measurements contributes no amplitude or timing bound.
+Its unavailable predictions and local parameters appear as missing values.
+Parameter counts, RSS profiles and LOO refits use the retained design.
+Raw observations and original trace numbers are preserved.
+
 **Single-curve fits.** Leaving out the only curve would leave nothing to
 fit. All three standalone LOO checks return ``not_evaluated``, whether or
 not LOO was requested. This also applies when trimming leaves only one

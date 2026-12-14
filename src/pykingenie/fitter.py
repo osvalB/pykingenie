@@ -51,8 +51,9 @@ def store_fit_result(model, **variants):
             self._fit_in_progress = True
             try:
                 self._clear_active_fit_state()
-                value = method(self, *args, **kwargs)
+                # Let nested initializers distinguish their seed from the requested fit.
                 self.fit_model = key
+                value = method(self, *args, **kwargs)
                 self.fit_settings = copy.deepcopy(settings)
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
@@ -104,7 +105,7 @@ class KineticsFitterGeneral:
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
-        'fit_data_fingerprint', 'fit_parameter_count',
+        'fit_data_fingerprint', 'fit_parameter_count', '_one_site_traces',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
