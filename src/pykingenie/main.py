@@ -9,14 +9,17 @@ import numpy as np
 
 from .fitter_surface  import KineticsFitter
 from .fitter_solution import KineticsFitterSolution
-from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC
+from .qc import (
+    PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig,
+    _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC, _DEFAULT_POSTERROR_QC,
+)
 
 from .utils.processing import get_plotting_df
 from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
-    inter_step_jumps, kinetics_fit_errors, plateau_saturation,
+    inter_step_jumps, kinetics_fit_errors, loo_robustness, plateau_saturation,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -28,19 +31,19 @@ def _updated_qc_config(current, config, default, changes):
 
     Parameters
     ----------
-    current : PreFitQCConfig, PostFitQCConfig, or False
+    current : PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, or False
         Active configuration or the disabled flag.
-    config : PreFitQCConfig, PostFitQCConfig, bool, or None
+    config : PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, bool, or None
         Replacement configuration, True for defaults, False to disable QC, or
         None to retain the active configuration.
-    default : PreFitQCConfig or PostFitQCConfig
+    default : PreFitQCConfig, PostFitQCConfig or PostErrorQCConfig
         Default settings and expected configuration type.
     changes : dict
         Configuration field names and replacement values.
 
     Returns
     -------
-    PreFitQCConfig, PostFitQCConfig, or False
+    PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, or False
         Resolved configuration with the overrides applied, or False if disabled.
     """
     if config is False and changes:
@@ -62,9 +65,11 @@ class KineticsAnalyzer:
     # Class defaults also cover analyzers saved before QC settings were introduced.
     _prefit_qc = _DEFAULT_PREFIT_QC
     _postfit_qc = _DEFAULT_POSTFIT_QC
+    _posterror_qc = _DEFAULT_POSTERROR_QC
 
     def __init__(self, *, prefit_qc: PreFitQCConfig | bool | None = True,
-                 postfit_qc: PostFitQCConfig | bool | None = True):
+                 postfit_qc: PostFitQCConfig | bool | None = True,
+                 posterror_qc: PostErrorQCConfig | bool | None = True):
         """Initialize the KineticsAnalyzer instance.
 
         Parameters
@@ -75,6 +80,9 @@ class KineticsAnalyzer:
         postfit_qc : PostFitQCConfig, bool, or None, optional
             Surface post-fit settings. Omit or pass True or None to run post-fit QC
             with the default settings. Pass False to disable post-fit QC.
+        posterror_qc : PostErrorQCConfig, bool, or None, optional
+            Settings for checks of calculated uncertainty. False disables these
+            checks. The analyzer never starts LOO refits to run a check.
 
         Attributes
         ----------
@@ -98,6 +106,7 @@ class KineticsAnalyzer:
         self._postfit_qc_results = {}
         self.set_prefit_qc(prefit_qc)
         self.set_postfit_qc(postfit_qc)
+        self.set_posterror_qc(posterror_qc)
 
     @property
     def prefit_qc(self) -> PreFitQCConfig | Literal[False]:
@@ -186,6 +195,21 @@ class KineticsAnalyzer:
             self._postfit_qc_results = {}
         self._postfit_qc = updated
         return self._postfit_qc
+
+    @property
+    def posterror_qc(self) -> PostErrorQCConfig | Literal[False]:
+        """Settings for uncertainty checks, or False when disabled."""
+        return self._posterror_qc
+
+    def set_posterror_qc(self, config: PostErrorQCConfig | bool | None = None,
+                         **changes) -> PostErrorQCConfig | Literal[False]:
+        """Update uncertainty checks without changing any fit or post-fit verdict.
+
+        Pass a PostErrorQCConfig, True for defaults, or False to disable checks.
+        Keyword overrides such as ``loo_cv_warn=35`` use percentage units.
+        """
+        self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
+        return self._posterror_qc
 
     def delete_experiment(self, experiment_names):
         """
@@ -1394,6 +1418,41 @@ class KineticsAnalyzer:
                 failed_fits.append(kf)
 
         return successful_fits, failed_fits
+
+    def check_loo_robustness(self, *, loo_cv_warn=None, loo_cv_fail=None):
+        """Evaluate existing surface kinetic LOO estimates without refitting.
+
+        Parameters
+        ----------
+        loo_cv_warn, loo_cv_fail : float, optional
+            Per-call overrides for the inclusive warning and failure thresholds
+            in percent. Defaults are 30 and 60. The failure threshold must be
+            greater than the positive warning threshold.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons and a
+            ``parameters`` table. The table shows each parameter's role, full-fit
+            value, informative count, LOO mean, population SD, CV and flag.
+            A secondary failure contributes only a warning to the fit. Without
+            an evaluable primary parameter the flag is ``not_evaluated``.
+            Disabled post-error QC returns an empty dictionary.
+        """
+        if self.posterror_qc is False:
+            return {}
+        config = replace(
+            self.posterror_qc,
+            loo_cv_warn=self.posterror_qc.loo_cv_warn if loo_cv_warn is None else loo_cv_warn,
+            loo_cv_fail=self.posterror_qc.loo_cv_fail if loo_cv_fail is None else loo_cv_fail,
+        )
+        results = {}
+        for name, fit in self.fittings.items():
+            if not isinstance(fit, KineticsFitter) or fit.fit_params_kinetics is None:
+                continue
+            self._validate_surface_result(name)
+            results[name] = loo_robustness(fit, config)
+        return results
 
     def calculate_asymmetric_error(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
         """
