@@ -167,7 +167,9 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
 
         except:
 
-            s0s.append(y[0])
+            # A fully masked SCK step has no initial observation. Its
+            # successor restarts before any measured points are evaluated.
+            s0s.append(y[0] if len(y) else np.nan)
 
     return s0s
 
