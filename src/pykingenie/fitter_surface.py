@@ -1363,6 +1363,18 @@ class KineticsFitter(KineticsFitterGeneral):
                 observed.update(i for i, t in enumerate(times) if len(t))
             else:
                 observed.update(i for i, mask in enumerate(masks) if mask.any())
+        # An independent blank starting empty predicts zero at every rate.
+        # Keep the original timeline intact, including washes carrying bound
+        # material and any explicitly estimated starting states.
+        for i in tuple(observed):
+            if self.lig_conc_lst[i] != 0 or i in self.initial_state_traces:
+                continue
+            if self.cycle_id is not None:
+                starts_empty = self.cycle_id[i] is None or i == 0 or self.cycle_id[i] != self.cycle_id[i - 1]
+            else:
+                starts_empty = not self.is_single_cycle or i == 0 or self.time_assoc_lst[i][0] < 2
+            if starts_empty:
+                observed.remove(i)
         return sorted(observed) if len(observed) > 1 else []
 
     def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
