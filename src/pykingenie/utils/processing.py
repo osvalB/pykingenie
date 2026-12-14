@@ -369,6 +369,13 @@ def _has_kinetic_phase(times, signals, index):
     )
 
 
+def _kinetic_phase_arrays(times, signals, index):
+    """Return paired samples for QC, keeping a missing phase at its original index."""
+    if not _has_kinetic_phase(times, signals, index):
+        return np.empty(0), np.empty(0)
+    return np.asarray(times[index], dtype=float), np.asarray(signals[index], dtype=float)
+
+
 def _kinetic_trace_groups(fit):
     """Pair original trace indices with their doses in each Smax group.
 

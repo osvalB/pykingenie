@@ -325,7 +325,10 @@ One-curve and missing-phase cases
   rule do not block. The fast-association exception requires a resolved
   dissociation loss, so it is unavailable. The association gates can still
   block. ``kinetics_possible`` can describe an association-only dataset.
-  Choose a fit region supported by the available phases.
+  Choose a fit region supported by the available phases. Empty dissociation
+  lists and missing time or response entries count as absent phases. QC
+  keeps the original curve numbers, and raw export includes each available
+  phase with its original trace number.
 * **Dissociation that cannot be evaluated.** A short or small-loss
   dissociation can leave fast decay ``not_evaluated``. No rule blocks
   kinetics solely because all dissociations are unevaluable for fast decay.

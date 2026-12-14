@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
 
+from .processing import _kinetic_phase_arrays
 from ..qc import _DEFAULT_PREFIT_QC
 
 
@@ -262,13 +263,10 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
           'not_evaluated' if an endpoint is missing or not finite, or if the jump is
           above the relative cutoff and the noise could not be estimated.
     """
-    n = len(fit.assoc_lst)
-    time_disso_lst = [[]] * n if fit.disso_lst is None else fit.time_disso_lst
-    disso_lst = [[]] * n if fit.disso_lst is None else fit.disso_lst
-
     rows = []
-    for i, steps in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst, time_disso_lst, disso_lst)):
-        time_assoc, assoc, time_disso, disso = [np.asarray(x, dtype=float) for x in steps]
+    for i in range(len(fit.assoc_lst)):
+        time_assoc, assoc = _kinetic_phase_arrays(fit.time_assoc_lst, fit.assoc_lst, i)
+        time_disso, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         end = assoc[-1] if len(assoc) else np.nan
         start = disso[0] if len(disso) else np.nan
         jump = abs(start - end)
@@ -607,9 +605,11 @@ def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PR
     slow_loss = config.fast_dissociation_slow_phase_loss_fraction
     slow_loss_divisor = 1 / slow_loss if slow_loss else np.inf
     rows = []
-    if fit.disso_lst is not None:
-        for i, (conc, assoc, disso) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst, fit.disso_lst)):
-            assoc, disso = np.asarray(assoc, dtype=float), np.asarray(disso, dtype=float)
+    if fit.disso_lst is not None and len(fit.disso_lst):
+        # Include missing curves so a lower dose cannot stand in for the highest dose.
+        for i, (conc, assoc) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst)):
+            assoc = np.asarray(assoc, dtype=float)
+            _, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
             start, end = np.median(assoc[-5:]), np.nan
             points, flag, noise = np.nan, 'not_evaluated', successive_noise(disso)
             if len(disso) >= 10:
@@ -674,8 +674,7 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
 
     evaluable = selected & (association_checks['Equilibrium flag'] != 'not_evaluated')
     for i in np.flatnonzero(evaluable):
-        time = np.asarray(fit.time_disso_lst[i], dtype=float)
-        signal = np.asarray(fit.disso_lst[i], dtype=float)
+        time, signal = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
             continue
         if not (np.isfinite(time).all() and np.isfinite(signal).all() and (np.diff(time) > 0).all()):
