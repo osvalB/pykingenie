@@ -1015,6 +1015,9 @@ class KineticsFitter(KineticsFitterGeneral):
             ``signal_ss_fit``. The ``fit_params_ss`` table includes ``Kd_min95``
             and ``Kd_max95``. With ``fit_sigma=True``, it also includes
             ``sigma_min95`` and ``sigma_max95``. Unresolved endpoints are NaN.
+            For independent sites, if several distinct Kd regions meet the RSS
+            threshold, the two reported limits span all detected regions. Values
+            between regions may exceed the threshold.
 
             The fitted Kd and sigma values are available in ``Kd_ss`` and
             ``sigma_ss``, respectively. ``Smax_upper_bound_factor`` records the

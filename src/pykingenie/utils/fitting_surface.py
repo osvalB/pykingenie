@@ -33,7 +33,7 @@ from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_
 from .math import single_exponential
 
 from scipy.optimize import curve_fit
-from scipy.optimize import minimize_scalar, brentq
+from scipy.optimize import minimize_scalar, brentq, lsq_linear
 
 __all__ = [
     'guess_initial_signal',
@@ -542,6 +542,58 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
     return global_fit_params, cov, fitted_values
 
 
+def _two_site_profile_seed(signal_lst, ligand_lst, initial, lower, upper, minima):
+    """Compare the minima of the noncooperative two-site RSS before the joint fit.
+
+    At a given Kd each group's two response coefficients enter linearly.
+    Solving these bounded subproblems isolates the one nonlinear coordinate.
+    The subsequent simultaneous fit refines the result and supplies covariance
+    in the original parameter order.
+    """
+    doses = [np.asarray(c, dtype=float) for c in ligand_lst]
+    bounds = np.asarray([lower, upper], dtype=float)
+    positive = np.concatenate(doses)
+    positive = positive[np.isfinite(positive) & (positive > 0)]
+    if not positive.size:
+        return initial
+    # A zero lower bound is common when a blank is present. Only the
+    # exploratory log grid needs finite, strictly positive endpoints.
+    lo = lower[0] if lower[0] > 0 else positive.min() * 1e-8
+    hi = upper[0] if np.isfinite(upper[0]) else positive.max() * 1e8
+    if lo >= hi:
+        return initial
+
+    def project(log_kd):
+        """Return RSS and the optimal bounded response terms at one Kd."""
+        kd = np.clip(np.exp(log_kd), lower[0], upper[0])
+        params = [kd]
+        rss = 0.
+        for i, (c, signal) in enumerate(zip(doses, signal_lst)):
+            theta = c / (c + kd)
+            design = np.column_stack((2 * theta * (1 - theta), theta**2))
+            start = 1 + 2 * i
+            result = lsq_linear(design, signal, bounds=bounds[:, start:start + 2], method="bvls")
+            params.extend(result.x)
+            rss += 2 * result.cost
+        return rss, params
+
+    # The best basin can lie on either side of the initial Kd. Search the
+    # full dose scale, including both bounds and the caller's starting value.
+    steps = int(np.ceil(64 * (np.log10(hi) - np.log10(lo))))
+    grid = np.linspace(np.log(lo), np.log(hi), steps + 1)
+    grid = np.unique(np.append(grid, np.log(np.clip(initial[0], lo, hi))))
+    samples = [project(value) for value in grid]
+    candidates = [samples[0], samples[-1], min(samples, key=lambda pair: pair[0])]
+    for i in range(1, len(grid) - 1):
+        if samples[i - 1][0] > samples[i][0] <= samples[i + 1][0]:
+            result = minimize_scalar(lambda x: project(x)[0], method="bounded",
+                                     bounds=(grid[i - 1], grid[i + 1]), options={"xatol": 1e-12})
+            candidates.append(project(result.x))
+    if minima is not None:
+        minima.extend((rss, params[0]) for rss, params in candidates)
+    return min(candidates, key=lambda pair: pair[0])[1]
+
+
 def fit_steady_state_two_site(
     signal_lst,
     ligand_lst,
@@ -554,6 +606,7 @@ def fit_steady_state_two_site(
     *,
     fixed_sigma=False,
     sigma_value=None,
+    _profile_minima=None,
 ):
     """Fit a two-site steady-state binding model with optional cooperativity.
 
@@ -561,6 +614,8 @@ def fit_steady_state_two_site(
     Rmax_PL (singly-bound state) and Rmax_LPL (doubly-bound state).
     Optionally, a shared cooperativity factor sigma can also be fitted.
     If fit_sigma=False, the non-cooperative model is used (sigma=1).
+    In this case a free Kd is initialized by comparing local minima of the
+    bounded linear least-squares residuals over a log-spaced Kd grid.
 
     Parameter order when fitting:
     - fixed_Kd=False, fit_sigma=False: [Kd, Rmax_PL_1, Rmax_LPL_1, ...]
@@ -591,6 +646,9 @@ def fit_steady_state_two_site(
         Keep sigma fixed in the cooperative model.
     sigma_value : float, optional
         Value of sigma when fixed.
+    _profile_minima : list, optional
+        Internal output for candidate RSS and Kd values used to cover
+        disconnected noncooperative confidence regions.
 
     Returns
     -------
@@ -654,6 +712,10 @@ def fit_steady_state_two_site(
                 )
 
         return out
+
+    if not fixed_Kd and not fit_sigma:
+        initial_parameters = _two_site_profile_seed(
+            signal_lst, ligand_lst, initial_parameters, low_bounds, high_bounds, _profile_minima)
 
     global_fit_params, cov = curve_fit(
         fit_fx,
@@ -877,8 +939,8 @@ class _ProfileDiagnostic:
             self.side(0, 'discarded', 'The upper search invalidated this crossing.')
 
 
-def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, diagnostic=None):
-    """Find the first usable RSS threshold crossing on each side.
+def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, diagnostic=None, minima=()):
+    """Find the outer limits spanning all detected regions below the RSS threshold.
 
     Parameters
     ----------
@@ -891,6 +953,8 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
         Lower and upper search bounds in the parameter's original units.
     rss_desired : float
         Target residual sum of squares for the confidence endpoints.
+    minima : sequence of pairs, optional
+        Candidate (RSS, Kd) values from the reference fit, including bounds.
 
     Returns
     -------
@@ -935,13 +999,17 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
         diagnostic.both('nuisance_bound', 'A reference amplitude reached a bound.')
         return limits, True
 
+    # A competing minimum can also be within the threshold. A single pair
+    # of endpoints should enclose both supported regions in that case.
+    inside = [estimate] + [value for rss, value in minima if rss < rss_desired]
+    starts = np.log([min(inside), max(inside)])
     amplitude_blocked = False
     for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
         diagnostic.side(side, 'target_not_reached', 'No RSS crossing within the profile bounds.')
-        inner = log_estimate
+        inner = starts[side]
         # Step outward by at most a factor of two before refining the crossing.
-        n_steps = int(np.ceil(abs(bound - log_estimate) / np.log(2)))
-        for outer in np.linspace(log_estimate, bound, n_steps + 1)[1:]:
+        n_steps = int(np.ceil(abs(bound - inner) / np.log(2)))
+        for outer in np.linspace(inner, bound, n_steps + 1)[1:]:
             try:
                 excess, amplitude_at_bound = trial(outer)
                 if excess >= 0:
@@ -1144,9 +1212,13 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                 )
                 lower[index], upper[index] = bounds
 
+                minima = []
+                reference_options = dict(kwargs)
+                if fit_model is fit_steady_state_two_site and not fit_options.get("fit_sigma"):
+                    reference_options["_profile_minima"] = minima
                 try:
                     best, _, fitted = fit_model(initial_parameters=np.clip(start, lower, upper),
-                                                low_bounds=lower, high_bounds=upper, **kwargs)
+                                                low_bounds=lower, high_bounds=upper, **reference_options)
                 except (RuntimeError, ValueError) as error:
                     # An earlier attempt may still supply one usable endpoint.
                     for side in np.flatnonzero(~np.isfinite(limits)):
@@ -1190,7 +1262,7 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                     return rss, bool(np.any(at_lower | at_upper))
 
                 limits, amplitude_blocked = _steady_state_profile_limits(
-                    profile_at, best[index], bounds, target, diagnostic=diagnostic,
+                    profile_at, best[index], bounds, target, diagnostic=diagnostic, minima=minima,
                 )
                 if not amplitude_blocked:
                     break
