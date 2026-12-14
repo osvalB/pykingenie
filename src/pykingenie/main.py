@@ -332,8 +332,14 @@ class KineticsAnalyzer:
         self.fittings       = {}
         self.fittings_names = []
         self._postfit_qc_results = {}
+        self._refresh_kinetic_table()
 
         return None
+
+    def _refresh_kinetic_table(self):
+        """Keep an already requested table aligned with active results."""
+        if hasattr(self, 'fit_params_kinetics_all'):
+            self.get_fitting_results()
 
     def add_fitting(self, fitting, fitting_name):
         """Add a fitting object to the analyzer.
@@ -357,6 +363,7 @@ class KineticsAnalyzer:
             self.postfit_qc_results.pop(fitting_name, None)
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
+        self._refresh_kinetic_table()
         return None
 
     def get_experiment_properties(self, variable, fittings=False):
@@ -1158,6 +1165,7 @@ class KineticsAnalyzer:
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
             else:
                 kf.Smax_upper_bound_factor = 1e2 # Normal values for lower than micromolar affinity
+        self._refresh_kinetic_table()
         return None
 
     def submit_fitting_solution(self, fitting_model='single', **kwargs):
@@ -1390,9 +1398,7 @@ class KineticsAnalyzer:
             ):
                 kf.clear_fittings()
 
-        # Refresh an existing combined table without building one until requested.
-        if hasattr(self, 'fit_params_kinetics_all'):
-            self.get_fitting_results()
+        self._refresh_kinetic_table()
 
         return successful_fits, failed_fits
 
