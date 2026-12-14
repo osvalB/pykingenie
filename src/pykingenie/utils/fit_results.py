@@ -72,6 +72,8 @@ def saved_fit_residuals(fitter, state):
             continue
         if phase == 'steady_state':
             signals, times = state.get(signals_name), state.get(times_name)
+        elif phase == 'dissociation' and state.get('fit_model') == 'one_site_dissociation':
+            signals, times = fitter._dissociation_observations()
         else:
             signals = getattr(fitter, signals_name, None)
             times = getattr(fitter, times_name, None)

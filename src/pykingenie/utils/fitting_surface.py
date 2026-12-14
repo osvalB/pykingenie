@@ -299,7 +299,7 @@ def trim_masks(time_lst, trim_time):
         return None
     masks = []
     for t in time_lst:
-        t = np.asarray(t, dtype=float)
+        t = np.asarray(() if t is None else t, dtype=float)
         masks.append(t - t[:1] >= trim_time)
     return masks
 
