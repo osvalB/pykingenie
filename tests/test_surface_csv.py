@@ -1,4 +1,6 @@
 # Note: this file contains AI-generated code, written with AI coding assistants (PR #24).
+from copy import deepcopy
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -260,6 +262,77 @@ def load_mck():
     exp = SurfaceCsvExperiment('mck_test')
     exp.read_files(mck_steps_file, mck_traces_file, concentrations=mck_concs)
     return exp
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("single_cycle", [True, False], ids=["sck", "mck"])
+def test_subtract_interactions_once_in_acquisition_order(single_cycle, inplace):
+    exp = load(concentrations=concs) if single_cycle else load_mck()
+    reference = deepcopy(exp)
+    reference.xs[0][0] = reference.xs[0][0] + 10
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+
+    exp.subtract_experiment(reference, inplace=inplace, only_interaction=True)
+
+    count = len(reference.sensor_names)
+    assert len(exp.sensor_names) == (count if inplace else 2 * count)
+    for sensor in range(count):
+        result = sensor if inplace else count + sensor
+        assert len(exp.xs[result]) == len(exp.ys[result]) == len(exp.df_steps)
+        for i, phase in enumerate(exp.df_steps["Type"]):
+            original = reference.ys[sensor][i]
+            expected = np.zeros_like(original) if phase in ("ASSOC", "DISASSOC") else original
+            np.testing.assert_array_equal(exp.ys[result][i], expected)
+            assert exp.xs[result][i].shape == expected.shape
+            if not inplace:
+                np.testing.assert_array_equal(exp.ys[sensor][i], original)
+                assert not np.shares_memory(exp.ys[result][i], exp.ys[sensor][i])
+
+
+def test_subtract_interactions_from_fully_compatible_experiment():
+    exp = load(concentrations=concs)
+    reference = deepcopy(exp)
+    exp.subtract_experiment(reference, only_interaction=True)
+    np.testing.assert_array_equal(exp.ys[0][2], reference.ys[0][2])
+    np.testing.assert_array_equal(exp.ys[0][3], 0)
+    np.testing.assert_array_equal(exp.ys[0][4], 0)
+
+
+def test_subtract_interactions_with_different_preparation_steps():
+    exp = load(concentrations=concs)
+    reference = deepcopy(exp)
+    reference.df_steps = reference.df_steps.iloc[3:].reset_index(drop=True)
+    for times, signals in zip(reference.xs, reference.ys):
+        del times[:3]
+        del signals[:3]
+
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+    exp.subtract_experiment(reference, only_interaction=True)
+    for signal in exp.ys[0][3:]:
+        np.testing.assert_array_equal(signal, 0)
+
+
+@pytest.mark.parametrize("mismatch", ["clock", "signal", "phase"])
+def test_incompatible_late_interaction_leaves_experiment_intact(mismatch):
+    exp = load(concentrations=concs)
+    original = deepcopy(exp)
+    reference = deepcopy(exp)
+    if mismatch == "clock":
+        reference.xs[1][-1] = reference.xs[1][-1] * 2
+    elif mismatch == "signal":
+        reference.ys[1][-1] = reference.ys[1][-1][:-1]
+    else:
+        reference.df_steps.loc[len(reference.df_steps) - 1, "Type"] = "ASSOC"
+
+    if mismatch != "signal":
+        assert exp.find_experiments_compatibility(reference) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible"):
+        exp.subtract_experiment(reference, only_interaction=True)
+    assert exp.sensor_names == original.sensor_names
+    pd.testing.assert_frame_equal(exp.ligand_conc_df, original.ligand_conc_df)
+    for actual, expected in zip(exp.ys, original.ys):
+        for signal, before in zip(actual, expected):
+            np.testing.assert_array_equal(signal, before)
 
 
 def test_read_mck_files():

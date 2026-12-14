@@ -427,11 +427,53 @@ class SurfaceBasedExperiment:
 
         return None
 
-    def find_experiments_compatibility(self, other_experiment):
+    def _interaction_indices(self):
+        """Return each association and dissociation once, in acquisition order."""
+        return [i for i, phase in enumerate(self.df_steps["Type"])
+                if phase in ("ASSOC", "DISASSOC")]
 
-        """
-        Find if the other experiment can be subtracted from the current one
-        
+    def _experiment_subtraction_plan(self, other):
+        """Match sensors and interaction steps, checking all clocks before subtraction."""
+        targets = sorted(range(len(self.sensor_names)), key=self.sensor_names.__getitem__)
+        references = sorted(range(len(other.sensor_names)), key=other.sensor_names.__getitem__)
+        if len(references) == 1:
+            references *= len(targets)
+        if not targets or len(targets) != len(references):
+            return "none", [], []
+        sensors = list(zip(targets, references))
+
+        steps = self._interaction_indices()
+        ref_steps = other._interaction_indices()
+        types = self.df_steps["Type"].tolist()
+        ref_types = other.df_steps["Type"].tolist()
+        if [types[i] for i in steps] != [ref_types[i] for i in ref_steps]:
+            return "none", [], []
+        interactions = list(zip(steps, ref_steps))
+
+        # A different preparation protocol may shift the whole interaction in time.
+        full_match = types == ref_types
+        for target, reference in sensors:
+            xs, ref_xs = self.xs[target], other.xs[reference]
+            if len(xs) != len(types) or len(ref_xs) != len(ref_types):
+                return "none", [], []
+            for i, j in interactions:
+                x, ref_x = xs[i], ref_xs[j]
+                if len(x) != len(ref_x) or not len(x):
+                    return "none", [], []
+                if not np.allclose(x - np.min(x), ref_x - np.min(ref_x), rtol=0.01):
+                    return "none", [], []
+
+            if full_match:
+                full_match = all(
+                    len(x) == len(ref_x) and np.allclose(x, ref_x, rtol=0.01)
+                    for x, ref_x in zip(xs, ref_xs)
+                )
+
+        return ("all" if full_match else "interaction"), sensors, interactions
+
+    def find_experiments_compatibility(self, other_experiment):
+        """Check whether the other experiment can be subtracted from this one.
+
         Parameters
         ----------
         other_experiment : SurfaceBasedExperiment
@@ -440,72 +482,18 @@ class SurfaceBasedExperiment:
         Returns
         -------
         bool_status : bool
-            Boolean indicating if the experiments are compatible.
+            Whether the experiments are compatible.
         compatibility_type : str
-            Description of the compatibility type. Can be one of the following:
-           'all' if the x-data is exactly the same
-           'interaction' if the x-data is the same (start time is ignored) during the association and dissociation phases only
-           'none' if the x-data is different even during the interaction phases
+            'all' for matching step types and clocks, 'interaction' for matching
+            association and dissociation phases on relative clocks only, or
+            'none' for incompatible experiments.
         """
-
-        # Verify that both experiments have the same number of sensors
-        # Or that the reference (other_experiment) has only one sensor
-        c1 = len(self.sensor_names) != len(other_experiment.sensor_names)
-        c2 = len(other_experiment.sensor_names) > 1
-
-        if c1 and c2:
-            return False, 'none'
-
-        # Find the association indexes
-        assoc_ids_1  = [i for i, step in enumerate(self.df_steps['Type']) if step == 'ASSOC']
-        dissoc_ids_1 = [i for i, step in enumerate(self.df_steps['Type']) if step == 'DISASSOC']
-
-        useful_ids_1 = assoc_ids_1 + dissoc_ids_1
-
-        assoc_ids_2  = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'ASSOC']
-        dissoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'DISASSOC']
-
-        useful_ids_2 = assoc_ids_2 + dissoc_ids_2
-
-        # Verify that the number of useful ids is the same for both experiments
-        if len(useful_ids_1) != len(useful_ids_2):
-            return False, 'none'
-
-        for id1, id2 in zip(useful_ids_1, useful_ids_2):
-
-            min_val_1 = np.min(self.xs[0][id1])
-            min_val_2 = np.min(other_experiment.xs[0][id2])
-
-            # Return False if the length of the x-data arrays for the current step is different
-            if len(self.xs[0][id1]) != len(other_experiment.xs[0][id2]):
-                return False, 'none'
-
-            if not np.allclose(self.xs[0][id1]             - min_val_1, 
-                               other_experiment.xs[0][id2] - min_val_2,
-                               rtol=0.01):
-
-                return False, 'none'
-
-        all_ids = [x for x in range(len(self.xs[0])) if x not in useful_ids_1]
-        for id in all_ids:
-
-            # Return only interaction if the length is different
-            if len(self.xs[0][id]) != len(other_experiment.xs[0][id]):
-                return True, 'interaction'
-
-            if not np.allclose(self.xs[0][id], 
-                               other_experiment.xs[0][id],
-                               rtol=0.01):
-                
-                # If we reach this point, the current association/dissociation step is compatible
-                return True, 'interaction'      
-
-        return True, 'all'
+        status, _, _ = self._experiment_subtraction_plan(other_experiment)
+        return status != "none", status
 
     def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False):
-        
         """Subtract another SurfaceBasedExperiment from this one on a sensor-by-sensor basis.
-        
+
         Parameters
         ----------
         other_experiment : SurfaceBasedExperiment
@@ -514,101 +502,53 @@ class SurfaceBasedExperiment:
             If True, the subtraction is done in place, otherwise new sensors
             are created, by default True.
         only_interaction : bool, optional
-            If True, only the interaction part of the signal is subtracted,
-            that is, the association and dissociation phases.
-            by default False.
+            If True, subtract only association and dissociation phases in
+            acquisition order. All other steps retain their original signals.
+            Defaults to False.
         """
-
-        # Verify that both experiments have the same number of sensors
-        c1 = len(self.sensor_names) != len(other_experiment.sensor_names)
-        c2 = len(other_experiment.sensor_names) > 1
-        
-        if c1 and c2:
+        if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
             raise RuntimeError("Experiments have different number of sensors")
 
-        if only_interaction:
+        status, sensors, steps = self._experiment_subtraction_plan(other_experiment)
+        if status == "none" or (not only_interaction and status != "all"):
+            raise ValueError("Experiments are incompatible for the requested subtraction")
+        if not only_interaction:
+            steps = [(i, i) for i in range(len(self.df_steps))]
 
-            # Verify compatibility check
-            are_compatible, status = self.find_experiments_compatibility(other_experiment)
+        # Validate signal lengths up front, including later sensors and washes.
+        for sensor, reference in sensors:
+            signals, ref_signals = self.ys[sensor], other_experiment.ys[reference]
+            if len(signals) != len(self.df_steps) or len(ref_signals) != len(other_experiment.df_steps):
+                raise ValueError("Signal and step counts are incompatible for subtraction")
+            for i, j in steps:
+                if not (len(signals[i]) == len(self.xs[sensor][i]) == len(ref_signals[j])):
+                    raise ValueError("Signal and time lengths are incompatible for subtraction")
 
-            assert are_compatible
-            assert status == "interaction"
+        for sensor, reference in sensors:
+            name = self.sensor_names[sensor]
+            ref_name = other_experiment.sensor_names[reference]
+            new_name = self.check_sensor_name(name + " - " + ref_name)
 
-            # Find the association and dissociation step indexes
-            assoc_ids_1  = [i for i, step in enumerate(self.df_steps['Type']) if step == 'ASSOC']
-            dissoc_ids_1 = [i for i, step in enumerate(self.df_steps['Type']) if step == 'DISASSOC']
+            ys = self.ys[sensor]
+            if not inplace:
+                ys = [signal.copy() for signal in ys]
+            for i, j in steps:
+                ys[i] = ys[i] - other_experiment.ys[reference][j]
 
-            baseline_ids_1 = [i - 1 for i in assoc_ids_1]
-
-            useful_ids_1 = baseline_ids_1 + assoc_ids_1 + dissoc_ids_1
-
-            assoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'ASSOC']
-            dissoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'DISASSOC']
-
-            baseline_ids_2 = [i - 1 for i in assoc_ids_2]
-
-            useful_ids_2 = baseline_ids_2 + assoc_ids_2 + dissoc_ids_2
-
-        else:
-
-            # Verify compatibility check
-            are_compatible, status = self.find_experiments_compatibility(other_experiment)
-
-            assert are_compatible
-            assert status == "all"
-
-            # Exact time matching for the whole experiment
-            useful_ids_1 = [i for i in range(len(self.xs[0]))]
-            useful_ids_2 = [i for i in range(len(self.xs[0]))]
-
-        # Sort sensor names alphanumerically
-        self_sensor_names_sorted = sorted(self.sensor_names)
-        other_sensor_names_sorted = sorted(other_experiment.sensor_names)
-
-        for j,sensor_name1 in enumerate(self_sensor_names_sorted):
-
-            # we will use the first sensor of the other experiment if it has only one sensor
-            idx2 = j if c2 else 0
-            sensor_name2 = other_sensor_names_sorted[idx2]
-
-            new_sensor_name = sensor_name1 + ' - ' + sensor_name2
-
-            new_sensor_name = self.check_sensor_name(new_sensor_name)
-
-            sensor1 = self.sensor_names.index(sensor_name1)
-            sensor2 = other_experiment.sensor_names.index(sensor_name2)
-
-            # Subtract
             if inplace:
-
-                for i,ii in zip(useful_ids_1,useful_ids_2):
-                    self.ys[sensor1][i] -= other_experiment.ys[sensor2][ii]
-
-                self.sensor_names[sensor1] = new_sensor_name
-
-                self.ligand_conc_df['Sensor'] = self.ligand_conc_df['Sensor'].replace(sensor_name1,new_sensor_name)
-
+                self.sensor_names[sensor] = new_name
+                self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
             else:
-                ys = []
-                for i,ii in zip(useful_ids_1,useful_ids_2):
-                    ys.append(self.ys[sensor1][i] - other_experiment.ys[sensor2][ii])
-
-                # Fill instance
-                self.xs.append(self.xs[sensor1])
+                self.xs.append(copy.deepcopy(self.xs[sensor]))
                 self.ys.append(ys)
-                self.sensor_names.append(new_sensor_name)
+                self.sensor_names.append(new_name)
 
-                # Add new sensor name to the ligand conc df
-                previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == sensor_name1]
-                new_row             = previous_row.copy()
-                new_row['Sensor']   = new_sensor_name
-                new_row['SampleID'] = new_row['SampleID'] + ' bl subtracted'
+                new_rows = self.ligand_conc_df[self.ligand_conc_df["Sensor"] == name].copy()
+                new_rows["Sensor"] = new_name
+                new_rows["SampleID"] = new_rows["SampleID"] + " bl subtracted"
+                self.ligand_conc_df = pd.concat([self.ligand_conc_df, new_rows])
 
-                self.ligand_conc_df = pd.concat([self.ligand_conc_df,new_row])
-
-            self.create_unique_sensor_names()
-
-        return None
+        self.create_unique_sensor_names()
 
     def subtraction_by_column(self,sensors_column_one,sensors_column_two,inplace=True):
         
