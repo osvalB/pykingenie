@@ -1246,8 +1246,9 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         consecutive block. Use None for independent traces. When omitted,
         the fitter uses its historical timing rules.
     disso_time_lst : sequence of array_like, optional
-        Dissociation times on the same clock as association. Supply these with
-        cycle IDs to propagate binding state while fitting only association.
+        Dissociation times on the same clock as association. Without cycle
+        IDs, these times identify consecutive injections using the same
+        timing rules as the joint fit. Only association responses are scored.
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
@@ -1282,9 +1283,9 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     chained = [False] * len(time_lst)
     s0_guesses = [0.0] * len(time_lst)
     guess_s0_at = frozenset(_trace_indices(guess_s0_at))
-    if cycle_id is not None:
-        if disso_time_lst is None:
-            raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
+    if cycle_id is not None and disso_time_lst is None:
+        raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
+    if disso_time_lst is not None:
         starts_empty, chained = association_state_flags(
             time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
         s0_guesses = initial_signal_guesses_where_needed(
@@ -1300,8 +1301,8 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     time_lst = [np.array(t) - np.min(t) + head for t, head in zip(time_lst, heads)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
-    if cycle_id is not None:
-        durations = np.array([t[-1] - t[0] for t in disso_time_lst]) + disso_heads + tails
+    if disso_time_lst is not None:
+        durations = np.array([t[-1] - t[0] if len(t) else 0.0 for t in disso_time_lst]) + disso_heads + tails
     mask = _concat_masks([mask_lst], [signal_lst])
     if not fixed_Kd and not fixed_koff:
         smax_groups = smax_idx if shared_smax else range(len(time_lst))

@@ -88,6 +88,14 @@ but the switch time is unavailable, the first measured association time is
 used as the switch. Without recorded injection order, the fitter uses its
 existing timing heuristic.
 
+In a 1:1 association-only SCK fit without cycle IDs, the fitter uses the
+same timing rules as the joint fit when dissociation times are available.
+The washes determine how much response carries over to each following
+injection. Only association responses enter the fit, its RSS profiles and
+leave-one-out refits. If one wash has no timestamps, the next starting
+signal is estimated from its association. Without any dissociation
+timeline each association starts from zero.
+
 .. _surface-prefit-qc:
 
 Pre-fit QC

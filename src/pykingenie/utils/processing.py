@@ -227,6 +227,10 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
 
             continuos.append(element[0] < tolerance)
 
+        elif len(disso_time_lst[i-1]) == 0:
+            # A missing wash has no measured endpoint to establish continuity.
+            continuos.append(False)
+
         else:
 
             prev_time = disso_time_lst[i-1][-1]
