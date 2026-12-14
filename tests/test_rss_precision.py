@@ -54,9 +54,11 @@ def test_inclusive_thresholds(width, expected):
     ('target_not_reached', 'nuisance_bound', 'fail'),
     ('nuisance_bound', 'not_evaluated', 'warn'),
     ('discarded', 'nuisance_bound', 'warn'),
-    ('resolved', 'optimization_failed', 'not_evaluated'),
-    ('invalid_reference', 'invalid_reference', 'not_evaluated'),
-    ('fit_at_bound', 'fit_at_bound', 'not_evaluated'),
+    ('resolved', 'optimization_failed', 'warn'),
+    ('optimization_failed', 'resolved', 'warn'),
+    ('not_evaluated', 'not_evaluated', 'warn'),
+    ('invalid_reference', 'invalid_reference', 'warn'),
+    ('fit_at_bound', 'fit_at_bound', 'warn'),
 ])
 def test_missing_limits_use_the_endpoint_status(left, right, expected):
     lower = 1. if left == 'resolved' else np.nan
@@ -75,7 +77,7 @@ def test_missing_limits_use_the_endpoint_status(left, right, expected):
 @pytest.mark.parametrize('lower, upper', [(0, 2), (-1, 2), (2, 1), (np.nan, 2), (1, np.inf)])
 def test_invalid_resolved_limits_do_not_produce_a_width(lower, upper):
     result = controlled_fit([profile(KOFF, lower, upper)]).check_rss_precision()['sample']
-    assert result['flag'] == 'not_evaluated'
+    assert result['flag'] == 'warn'
     assert np.isnan(result['parameters'].at[0, 'Width (fold)'])
 
 
@@ -163,7 +165,10 @@ def test_active_kinetic_fit_without_profiles_and_restored_fit(monkeypatch):
     analyzer.add_fitting(object(), 'other')
     assert analyzer.check_rss_precision() == {}
     fit.fit_one_site_association()
-    assert analyzer.check_rss_precision()['sample']['flag'] == 'not_evaluated'
+    missing = analyzer.check_rss_precision()['sample']
+    assert missing['flag'] == 'warn'
+    assert missing['parameters'].empty
+    assert missing['reasons'] == ['No RSS profile details available.']
     fit.calculate_ci95()
     original = fit.df_fit_ci95_details.copy()
     saved = fit.active_fit_result
@@ -175,7 +180,7 @@ def test_active_kinetic_fit_without_profiles_and_restored_fit(monkeypatch):
     pd.testing.assert_frame_equal(fit.df_fit_ci95_details, original)
     assert analyzer.postfit_qc_results['sample'] is verdict
     fit.fit_one_site_dissociation()
-    assert analyzer.check_rss_precision()['sample']['flag'] == 'not_evaluated'
+    assert analyzer.check_rss_precision()['sample']['flag'] == 'warn'
     fit.restore_fit_result(saved)
     pd.testing.assert_frame_equal(table, analyzer.check_rss_precision()['sample']['parameters'])
     fit.lig_conc_lst[0] = 0.3
@@ -183,13 +188,22 @@ def test_active_kinetic_fit_without_profiles_and_restored_fit(monkeypatch):
         analyzer.check_rss_precision()
 
 
-def test_missing_parameter_detail_is_not_a_pass():
+def test_missing_secondary_profile_warns_with_passing_primary_parameters():
+    analyzer = controlled_fit([profile(KD), profile(KOFF)], model='two_site_association_and_dissociation',
+                              params=[1.5, 1.5, 1.2])
+    analyzer.fittings['sample'].fit_sigma = True
+    result = analyzer.check_rss_precision()['sample']
+    assert result['flag'] == 'warn'
+    assert result['parameters']['Flag'].tolist() == ['pass', 'pass', 'warn']
+
+
+def test_missing_primary_profiles_warn():
     analyzer = controlled_fit([profile('sigma')], model='two_site_association_and_dissociation',
                               params=[0.5, 0.03, 1.2])
     analyzer.fittings['sample'].fit_sigma = True
     result = analyzer.check_rss_precision()['sample']
-    assert result['flag'] == 'not_evaluated'
-    assert result['parameters']['Flag'].tolist() == ['not_evaluated', 'not_evaluated', 'pass']
+    assert result['flag'] == 'warn'
+    assert result['parameters']['Flag'].tolist() == ['warn', 'warn', 'pass']
 
 
 def test_independent_configuration_and_one_call_overrides():

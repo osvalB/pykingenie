@@ -582,9 +582,10 @@ width and a warning. The default thresholds are inclusive.
 **A single ``target_not_reached`` endpoint fails the parameter.** This
 applies even when the other limit is resolved, discarded or unevaluated.
 A ``nuisance_bound`` gives a warning unless an endpoint missed the target.
-Otherwise, a skipped profile, failed optimization, invalid reference or
-unusable limit gives ``not_evaluated``. Width is missing when the two
-limits cannot be used together.
+Numerical failures, invalid references, skipped profiles and unusable
+limits also give ``warn``. If the fit has no recorded profiles, the check
+returns ``warn`` with an empty parameter table. Width is missing when the
+two limits cannot be used together.
 
 The primary and secondary roles follow the LOO check. Each steady-state
 Kd is primary and fitted sigma is secondary. The bivalent second-arm
@@ -592,8 +593,7 @@ Kd2 is secondary because it has its own profile. Each Ktr group receives
 a separate verdict. Site fraction and signal ratio are excluded.
 
 A primary failure fails the overall check. Secondary failures contribute
-at most a warning. With no evaluable primary parameter, the result is
-``not_evaluated``. The parameter table includes the fitted value, role,
+at most a warning. The parameter table includes the fitted value, role,
 limits, endpoint statuses, fold width, flag and reason.
 
 Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,

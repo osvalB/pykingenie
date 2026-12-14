@@ -71,9 +71,9 @@ def _rss_interval(lower, upper, lower_status, upper_status, config):
 
     unresolved = [f'{side} {status}' for side, status in statuses.items() if status != 'resolved']
     if unresolved:
-        return np.nan, 'not_evaluated', 'Unresolved RSS profile: ' + ', '.join(unresolved) + '.'
+        return np.nan, 'warn', 'Unresolved RSS profile: ' + ', '.join(unresolved) + '.'
     if not 0 < lower <= upper < np.inf:
-        return np.nan, 'not_evaluated', 'Width requires positive, finite, ordered limits.'
+        return np.nan, 'warn', 'Width requires positive, finite, ordered limits.'
 
     width = upper / lower
     flag = _variability_flag(width, config.rss_width_warn, config.rss_width_fail)
@@ -87,7 +87,7 @@ def rss_precision(fit, config):
     columns = ['Parameter', 'Role', 'Full fit', *endpoints, 'Width (fold)', 'Flag', 'Reason']
     details = getattr(fit, 'df_fit_ci95_details', None)
     if details is None or details.empty:
-        return {'flag': 'not_evaluated', 'reasons': ['No RSS profile details available.'],
+        return {'flag': 'warn', 'reasons': ['No RSS profile details available.'],
                 'parameters': pd.DataFrame(columns=columns)}
 
     # Match by label because group order and excluded parameters vary by model.
