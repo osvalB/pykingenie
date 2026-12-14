@@ -312,7 +312,7 @@ def test_subtract_interactions_with_different_preparation_steps():
         np.testing.assert_array_equal(signal, 0)
 
 
-@pytest.mark.parametrize("mismatch", ["clock", "signal", "phase"])
+@pytest.mark.parametrize("mismatch", ["clock", "signal", "phase", "missing_clock", "missing_signal"])
 def test_incompatible_late_interaction_leaves_experiment_intact(mismatch):
     exp = load(concentrations=concs)
     original = deepcopy(exp)
@@ -321,10 +321,17 @@ def test_incompatible_late_interaction_leaves_experiment_intact(mismatch):
         reference.xs[1][-1] = reference.xs[1][-1] * 2
     elif mismatch == "signal":
         reference.ys[1][-1] = reference.ys[1][-1][:-1]
+    elif mismatch == "missing_clock":
+        reference.xs[1].pop()
+    elif mismatch == "missing_signal":
+        reference.ys[1].pop()
     else:
         reference.df_steps.loc[len(reference.df_steps) - 1, "Type"] = "ASSOC"
 
-    if mismatch != "signal":
+    if mismatch in ("signal", "missing_signal"):
+        # Compatibility checks the clocks. Subtraction also validates the signals.
+        assert exp.find_experiments_compatibility(reference) == (True, "all")
+    else:
         assert exp.find_experiments_compatibility(reference) == (False, "none")
     with pytest.raises(ValueError, match="incompatible"):
         exp.subtract_experiment(reference, only_interaction=True)
