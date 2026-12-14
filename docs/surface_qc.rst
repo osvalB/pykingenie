@@ -108,8 +108,18 @@ the first dissociation sample.
 
 Kinetic fitting sets the initial Smax for each group to 1.5 times the
 largest association median in that group. Each median uses the last ten
-retained samples, or all retained samples if fewer remain. If
-trimming overlaps the window used for steady-state fitting, the kinetic
+retained samples, or all retained samples if fewer remain.
+
+When a group has only dissociation data left, the fitter estimates the
+response at the switch from the fitted off-rate and the fitted amplitude
+at the first retained wash sample. It uses the elapsed time from the switch,
+including any recorded delay before the first measurement. If the decay
+fit is unavailable, a parameter hits a bound or extrapolation would amplify
+the signal more than 100-fold, the fitter uses the largest retained wash
+response for that trace. The group starts at 1.5 times the largest of
+these responses. This estimate only sets starting values and bounds.
+
+If trimming overlaps the window used for steady-state fitting, the kinetic
 fit uses the median positive concentration for its initial Kd and the
 default Smax upper-bound factor. Explicit overrides still apply.
 Steady-state fitting keeps its original measurements, and kinetic models

@@ -176,14 +176,68 @@ def test_partial_trim_keeps_loo_and_rss_profiles_independent_of_spikes():
     np.testing.assert_allclose(expected, spike.fit_params_kinetics_ci95[limits])
 
 
-def test_trimmed_group_uses_retained_wash_when_no_association_remains():
+@pytest.mark.parametrize("spike", [False, True])
+def test_repeated_sck_doses_recover_rates_from_retained_washes(spike):
+    fit = series([0.3] * 3, gap=90, trim_time=61, linked=True)
+    expected = 1.5 * max(y[0] for y in fit.disso_lst)
+    if spike:
+        for assoc, time, wash in zip(fit.assoc_lst, fit.time_disso_lst, fit.disso_lst):
+            assoc[:] = 1e4
+            wash[time - time[0] < fit.trim_time] = 1e4
+
+    fit.fit_one_site_assoc_and_disso(shared_smax=True)
+
+    assert fit.p0[2] == pytest.approx(expected)
+    np.testing.assert_allclose(fit.params, [KD, KOFF, SMAX], rtol=1e-4)
+
+
+def test_trimmed_group_uses_its_own_wash_and_recorded_switch():
     fit = _short_association(spike=True, smax_id=[0, 0, 0, 0, 1])
     fit.trim_time = 3.
+    fit.phase_switches = (None,) * 4 + ((2.5, 0.8),)
+    expected = 1.5 * fit.disso_lst[-1][0]
+    # The first observed wash point is 0.8 s after the switch. The first
+    # retained point is another 3.2 s later, not exactly the requested trim.
+    fit.time_disso_lst[-1] = fit.time_disso_lst[-1][2:]
+    fit.disso_lst[-1] = fit.disso_lst[-1][2:]
     fit.disso_lst[-1][0] = 1e4
+    fit.disso_lst[0][:] = 0.  # An unusable earlier wash must not shift indices.
     fit.get_steady_state()
-    time = fit.time_disso_lst[-1]
-    retained = fit.disso_lst[-1][time - time[0] >= fit.trim_time]
-    assert fit._kinetic_smax_guesses(True)[1] == pytest.approx(1.5 * retained.max())
+    _, starts = fit._dissociation_seed()
+    for shared in (True, False):
+        guesses = fit._kinetic_smax_guesses(shared, starts)
+        assert guesses[-1] == pytest.approx(expected)
+        assert guesses[0] == pytest.approx(fit.smax_guesses_unq[0])
+
+
+def test_no_amplitude_is_invented_when_both_phases_are_trimmed():
+    fit = series([0.3] * 3, gap=90, trim_time=91, linked=True)
+    with pytest.raises(ValueError, match="No data points remain after trimming"):
+        fit.fit_one_site_assoc_and_disso(shared_smax=True)
+
+
+def test_flat_wash_keeps_observed_scale_without_extrapolating_a_default_rate():
+    fit = series([0.3], gap=90, trim_time=61)
+    fit.disso_lst[0][:] = 2.
+    fit.get_steady_state()
+    rate, starts = fit._dissociation_seed()
+    assert rate is None
+    assert fit._kinetic_smax_guesses(True, starts) == [3.]
+
+
+@pytest.mark.parametrize("rate, scale", [(0.04, 5.), (0.04, np.nan), (0.1, 1.)])
+def test_unreliable_wash_projection_keeps_retained_scale(monkeypatch, rate, scale):
+    fit = series([0.3], gap=90, trim_time=61)
+    fit.get_steady_state()
+    retained_max = fit.disso_lst[0][-10:].max()
+
+    def estimate(*args):
+        return [rate, scale * retained_max], None, []
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+    _, starts = fit._dissociation_seed()
+    assert starts == {}
+    assert fit._kinetic_smax_guesses(True, starts) == pytest.approx([1.5 * retained_max])
 
 
 def test_partial_trim_keeps_mass_transport_grid_independent_of_spikes():

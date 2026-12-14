@@ -1135,6 +1135,10 @@ class KineticsFitter(KineticsFitterGeneral):
             If a concentration-based Kd guess is needed and no finite,
             positive concentration is available.
         """
+        return self._kinetic_initial_values()[:3]
+
+    def _kinetic_initial_values(self):
+        """Return rate guesses, bounds and switch responses from one decay fit."""
         if not self._fit_in_progress:
             self._refresh_seed_inputs()
         if self.is_single_cycle:
@@ -1154,12 +1158,13 @@ class KineticsFitter(KineticsFitterGeneral):
             self.get_steady_state()
 
         kd_lower, kd_upper = kd_guess / 7e2, kd_guess * 7e2
-        koff_guess = self._estimate_koff_from_dissociation()
+        koff_guess, starts = self._dissociation_seed()
         if koff_guess is None:
             koff_lower, koff_upper = _DISSOCIATION_RATE_BOUNDS
-            return [kd_guess, 0.01], [kd_lower, koff_lower], [kd_upper, koff_upper]
-
-        return [kd_guess, koff_guess], [kd_lower, koff_guess / 7e2], [kd_upper, koff_guess * 7e2]
+            koff_guess = 0.01
+        else:
+            koff_lower, koff_upper = koff_guess / 7e2, koff_guess * 7e2
+        return [kd_guess, koff_guess], [kd_lower, koff_lower], [kd_upper, koff_upper], starts
 
     def _trimmed_seed_masks(self):
         """Return kinetic masks only when trimming affects a last-ten-point median."""
@@ -1179,8 +1184,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 factor = 1e2
         return kd, factor
 
-    def _kinetic_smax_guesses(self, shared_smax):
-        """Estimate each group's amplitude from its last retained association samples."""
+    def _kinetic_smax_guesses(self, shared_smax, wash_starts=None):
+        """Use retained association tails or, for wash-only groups, switch responses."""
         guesses = self.smax_guesses_unq if shared_smax else self.smax_guesses_shared
         masks = self._trimmed_seed_masks()
         if masks is None or getattr(self, 'signal_ss', None) is None:
@@ -1194,8 +1199,12 @@ class KineticsFitter(KineticsFitterGeneral):
         # Joint fits can retain dissociation data alone for an entire group.
         missing = {i for i, samples in enumerate(retained) if not samples}
         if missing and self.time_disso_lst is not None and self.disso_lst is not None:
-            for group, time, signal in zip(self.smax_id, self.time_disso_lst, self.disso_lst):
+            traces = zip(self.smax_id, self.time_disso_lst, self.disso_lst)
+            for i, (group, time, signal) in enumerate(traces):
                 if group not in missing or time is None or signal is None or len(time) != len(signal):
+                    continue
+                if wash_starts is not None and i in wash_starts:
+                    retained[group].append(wash_starts[i])
                     continue
                 mask, = trim_masks([time], self.trim_time)
                 if mask.any():
@@ -1213,13 +1222,13 @@ class KineticsFitter(KineticsFitterGeneral):
         return [scales[g] if guess == defaults[g] or not np.isfinite(guess) else guess
                 for g, guess in zip(groups, guesses)]
 
-    def _estimate_koff_from_dissociation(self):
-        """Fit a kinetic seed using dissociation traces with an identifiable decay."""
+    def _dissociation_seed(self):
+        """Estimate a shared off-rate and retained washes' responses at the switch."""
         if self.disso_lst is None or self.time_disso_lst is None:
-            return None
+            return None, {}
 
-        times, signals = [], []
-        for time, signal in zip(self.time_disso_lst, self.disso_lst):
+        times, signals, delays = [], [], []
+        for i, (time, signal) in enumerate(zip(self.time_disso_lst, self.disso_lst)):
             try:
                 time, signal = np.asarray(time, dtype=float), np.asarray(signal, dtype=float)
             except (TypeError, ValueError, OverflowError):
@@ -1227,6 +1236,7 @@ class KineticsFitter(KineticsFitterGeneral):
             if time.ndim != 1 or signal.shape != time.shape or time.size < 2:
                 continue
 
+            first = time[0]
             keep = np.isfinite(time) & np.isfinite(signal)
             if self.trim_time:
                 (mask,) = trim_masks([time], self.trim_time)
@@ -1236,20 +1246,35 @@ class KineticsFitter(KineticsFitterGeneral):
                 continue
             times.append(time)
             signals.append(signal)
+            if self.trim_time:
+                switch = self.phase_switches[i] if self.phase_switches is not None else None
+                delay = time[0] - first + (switch[1] if switch is not None else 0.)
+                delays.append((i, delay))
 
         if not signals:
-            return None
+            return None, {}
 
         p0, lower, upper = _dissociation_fit_start(signals)
         try:
             params, _, _ = fit_one_site_dissociation(signals, times, p0, lower, upper)
         except (ArithmeticError, RuntimeError, ValueError):
-            return None
+            return None, {}
 
         koff = params[0]
-        if np.isfinite(koff) and not _kinetic_bound_touched(koff, lower[0], upper[0]):
-            return koff
-        return None
+        if not np.isfinite(koff) or _kinetic_bound_touched(koff, lower[0], upper[0]):
+            return None, {}
+
+        # The decay fit uses a separate amplitude at each first retained point.
+        # Avoid amplifying late-wash noise beyond the default 100-fold Smax range.
+        starts = {}
+        for j, (i, delay) in enumerate(delays, start=1):
+            amplitude = params[j]
+            if not np.isfinite(amplitude) or _kinetic_bound_touched(amplitude, lower[j], upper[j]):
+                continue
+            exponent = koff * delay
+            if 0 < exponent <= np.log(100.):
+                starts[i] = amplitude * np.exp(exponent)
+        return koff, starts
 
     @store_fit_result('one_site_association')
     def fit_one_site_association(self, shared_smax=True, calc_loo=False):
@@ -1294,10 +1319,10 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
         self.shared_smax = shared_smax
 
-        p0, low_bounds, high_bounds = self.get_k_off_initial_guess()
+        p0, low_bounds, high_bounds, wash_starts = self._kinetic_initial_values()
         self.model = "one_site_association"
 
-        smax_guesses = self._kinetic_smax_guesses(shared_smax)
+        smax_guesses = self._kinetic_smax_guesses(shared_smax, wash_starts)
         _, upper_factor = self._kinetic_steady_state_defaults()
 
         p0 += smax_guesses
@@ -1683,17 +1708,16 @@ class KineticsFitter(KineticsFitterGeneral):
             One starting point per grid point.
         """
         # This function is AI generated and reviewed by a human (PR #18).
-        group_guesses = self._kinetic_smax_guesses(True)
-        n_groups = len(group_guesses)
+        n_groups = len(self.smax_guesses_unq)
         ktr_start = 2 + (0 if fixed_t0 else n_groups)
         candidates = []
         for kd_f, koff_f, tr_f in itertools.product(kd_factors, koff_factors, transport_factors):
             p = list(p0)
             p[0] = p0[0] * kd_f
             p[1] = p0[1] * koff_f
-            kon = p[1] / p[0]
-            for g, smax in enumerate(group_guesses):
-                p[ktr_start + g] = kon * smax * tr_f
+            # The original Ktr already includes the group's kinetic Smax guess.
+            for index in range(ktr_start, ktr_start + n_groups):
+                p[index] = p0[index] * (koff_f / kd_f) * tr_f
             candidates.append(p)
         return candidates
 
@@ -1724,13 +1748,13 @@ class KineticsFitter(KineticsFitterGeneral):
         self.fit_ktr = fit_ktr
         self.fixed_t0 = fixed_t0
 
-        p0, low_bounds, high_bounds = self.get_k_off_initial_guess()
+        p0, low_bounds, high_bounds, wash_starts = self._kinetic_initial_values()
         self.model = "one_site_association_and_dissociation"
 
         # Extend the lower bound using the Kd seed and the doses in this fit.
         low_bounds[0] = np.min([p0[0] / 1e3, *self.lig_conc_lst])
 
-        smax_guesses = self._kinetic_smax_guesses(shared_smax)
+        smax_guesses = self._kinetic_smax_guesses(shared_smax, wash_starts)
         _, upper_factor = self._kinetic_steady_state_defaults()
 
         p0 += smax_guesses
@@ -1747,7 +1771,7 @@ class KineticsFitter(KineticsFitterGeneral):
             # Ktr is in signal per µM per second. Start where transport is as fast as binding
             # (Ktr = kon * Smax), so both Kd and koff shape the first fitted curves.
             kon_guess = p0[1] / p0[0]
-            for smax_guess in reversed(self._kinetic_smax_guesses(True)):
+            for smax_guess in reversed(self._kinetic_smax_guesses(True, wash_starts)):
                 ktr_guess = kon_guess * smax_guess
                 p0.insert(2, ktr_guess)
                 low_bounds.insert(2, ktr_guess * 1e-4)
