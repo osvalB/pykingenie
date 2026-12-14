@@ -1469,6 +1469,36 @@ def fit_one_site_dissociation(signal_lst, time_lst,
 
 
 
+def _check_joint_affinity(concentrations, times, groups, initial_states):
+    """Require a response comparison that cannot be absorbed by one Smax per group.
+
+    Once decay determines k_off, each dissociation series still supplies
+    just one association endpoint. Compare positive doses, exposure times
+    and starting states, allowing a linked injection to inherit binding.
+    """
+    by_group = {}
+    for i, (dose, elapsed, group) in enumerate(zip(concentrations, times, groups)):
+        if not np.isfinite(dose) or dose <= 0:
+            continue
+        positive = elapsed[np.isfinite(elapsed) & (elapsed > 0)]
+        if not positive.size:
+            continue
+        if positive.min() != positive.max():
+            return
+        # Repeated independent injections with the same exposure and
+        # initial response measure the same amplitude, even across washes.
+        point = (dose, positive[0], initial_states[i])
+        if group in by_group and by_group[group] != point:
+            return
+        by_group[group] = point
+
+    raise _UnidentifiableAssociation(
+        "The retained 1:1 observations cannot distinguish Kd from Smax. "
+        "Retain more association samples, share Smax across distinct doses "
+        "when appropriate, or fit dissociation alone for k_off."
+    )
+
+
 def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
                                  disso_signal_lst, disso_time_lst,
                                  initial_parameters, low_bounds, high_bounds,
@@ -1557,8 +1587,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     Raises
     ------
     ValueError
-        If both rates are free and neither post-switch observations nor
-        the retained association samples can distinguish Kd and k_off.
+        If Kd and k_off are both free and the retained observations
+        cannot distinguish them from each other or from Smax.
     """
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
@@ -1734,20 +1764,29 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         # A sample at the switch measures the association endpoint. Only
         # later samples can add a direct dissociation constraint.
         retained_assoc = []
+        has_decay = False
         for i, td in enumerate(time_lst_disso):
             if mask is not None:
                 td = td[mask[_d_offsets[i]:_d_offsets[i + 1]]]
             if np.any(td > 0) and (analyte_conc_lst[i] > 0 or not starts_empty[i] or i in guess_s0_at):
-                break
+                has_decay = True
             ta = t_rel_assoc[i][:_a_lengths[i]]
             if mask is not None:
                 ta = ta[mask[_a_offsets[i]:_a_offsets[i + 1]]]
-            if np.any(td == 0):
+            if td.size:
                 ta = np.append(ta, t_rel_assoc[i][-1])
             retained_assoc.append(ta)
+        links = [linked and i not in guess_s0_at for i, linked in enumerate(chained)]
+        groups = smax_idx if shared_smax else range(_n_traces)
+        if has_decay:
+            # A linked injection inherits a model-dependent starting level.
+            initial_states = [
+                ('carry', i) if links[i] else
+                0.0 if starts_empty[i] and i not in guess_s0_at else s0s[i]
+                for i in range(_n_traces)
+            ]
+            _check_joint_affinity(analyte_conc_lst, retained_assoc, groups, initial_states)
         else:
-            links = [linked and i not in guess_s0_at for i, linked in enumerate(chained)]
-            groups = smax_idx if shared_smax else range(_n_traces)
             _check_association_doses(analyte_conc_lst, retained_assoc, None, links, dissociation_end, groups)
 
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)

@@ -1199,8 +1199,11 @@ class KineticsAnalyzer:
         distinguish the new amplitude from the remaining response.
         The same rules apply to joint ``one_to_one`` fits when no retained
         dissociation observation measures decay after the modeled switch.
-        If the requirement fails, the fitter is returned in the failed list
-        with a warning. It still gets per-trace ``k_obs`` when requested.
+        With decay data, the fit must also distinguish Kd from Smax.
+        A separate Smax per curve can absorb every endpoint when all
+        association samples are trimmed. A failed check returns the fitter
+        in the failed list with a warning. It still gets per-trace
+        ``k_obs`` when requested.
 
         Parameters
         ----------

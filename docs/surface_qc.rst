@@ -361,14 +361,25 @@ add no new dose or time information.
   a complete curve and one point at another dose can qualify when they
   share Smax. Separate Smax groups cannot make that comparison.
 
-A single curve can support a **joint 1:1 fit** if the fit retains a
-dissociation sample strictly after the modeled switch. The elapsed time
+A single curve can support a **joint 1:1 fit** if the fit retains enough
+association data and a dissociation sample strictly after the modeled
+switch. The elapsed time
 includes any recorded delay to the first dissociation sample. A sample at
 the switch itself measures only the association endpoint. A blank starting
 empty contributes no decay information. If no curve supplies a post-switch
 measurement of a potentially bound state, the joint fit and each
 leave-one-out refit must meet the association-only requirements. This
 applies when Kd and k_off are both free.
+
+Even with a measurable decay, each dissociation series supplies only one
+association endpoint. If trimming leaves only these endpoints, a separate
+Smax for every curve can match them at many different Kd values. The fit
+and each leave-one-out refit must retain a response comparison within an
+Smax group. Examples include two distinct positive exposure times, distinct
+positive doses with shared Smax, or a change in starting occupancy across
+linked injections. Repeated independent curves at the same dose and exposure
+time give the same endpoint. Use a dissociation-only fit to estimate k_off
+when the data cannot separate Kd from Smax.
 
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
