@@ -56,6 +56,23 @@ def _updated_qc_config(current, config, default, changes):
     return replace(config, **changes) if changes else config
 
 
+def _bound_failures(fitter, near, *, upper_limit=False):
+    """Identify near-bound parameters that fail QC for the active surface model.
+
+    The primary interaction must be resolved in both bivalent and induced
+    fits, even when dissociation is small. Their secondary rates still
+    appear as binding parameters in the diagnostic table.
+    """
+    model = getattr(fitter, 'fit_model', None)
+    if model == 'bivalent_analyte_association_and_dissociation':
+        return near['Parameter'].str.split().str[0].isin(('Kd1', 'k_off1'))
+    if model in ('one_site_if_assoc_and_disso', 'one_site_if_variable_signal'):
+        return near['Parameter'].str.split().str[0].isin(('k_on', 'k_off'))
+
+    is_limit = upper_limit & near['Parameter'].str.startswith(('Kd', 'k_off')) & (near['Near bound'] == 'lower')
+    return near['Binding'] & ~is_limit
+
+
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -1533,10 +1550,12 @@ class KineticsAnalyzer:
             One entry per fitting, keyed by fitting name. Fittings whose active
             fit is not of that kind are left out. Each entry has:
 
-            - 'flag': 'error' if a binding parameter (Kd, a rate constant or
-              sigma) is near a bound, because its value is then set by the bound
-              and is not an estimate; 'warn' if only other parameters (for
-              example Smax or t0) are; 'pass' otherwise.
+            - 'flag': 'error' for a binding parameter near either bound, with
+              two model-specific rules. Only Kd1 and k_off1 trigger errors
+              for bivalent analyte, and only k_on and k_off for induced fit.
+              Other parameters in these models warn, including k_a2, k_d2,
+              k_c and k_rev. The flag is 'warn' for warnings alone and
+              'pass' when all parameters are clear of their bounds.
             - 'parameters': DataFrame with the columns Parameter, Value,
               Lower bound, Upper bound, Binding (bool, True for binding parameters)
               and Near bound ('lower', 'upper' or None).
@@ -1573,8 +1592,9 @@ class KineticsAnalyzer:
             df['Near bound'] = pd.Series(
                 np.where(at_low, 'lower', np.where(at_high, 'upper', None)), dtype=object)
 
-            near = at_low | at_high
-            flag = 'error' if (near & df['Binding']).any() else 'warn' if near.any() else 'pass'
+            near = df[at_low | at_high]
+            fails = _bound_failures(self.fittings[name], near)
+            flag = 'error' if fails.any() else 'warn' if not near.empty else 'pass'
             results[name] = {'flag': flag, 'parameters': df}
 
         return results
@@ -1789,8 +1809,7 @@ class KineticsAnalyzer:
             upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
 
             near = bounds[name]['parameters'].dropna(subset='Near bound')
-            is_limit = upper_limit & near['Parameter'].str.startswith(('Kd', 'k_off')) & (near['Near bound'] == 'lower')
-            fails = near['Binding'] & ~is_limit
+            fails = _bound_failures(self.fittings[name], near, upper_limit=upper_limit)
             for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
                 if len(parameters):
                     # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
