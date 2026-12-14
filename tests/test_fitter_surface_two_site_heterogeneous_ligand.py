@@ -481,6 +481,47 @@ def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order(mon
     assert restricted.loc[2, ["95% CI lower", "95% CI upper"]].isna().all()
 
 
+@pytest.mark.parametrize('fixed_t0', [False, True])
+def test_legacy_site_order_preserves_loo_estimates_and_combined_qc(fixed_t0):
+    fitter = _noisy_heterogeneous_profile_fitter(fixed_t0=fixed_t0)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'sample')
+    fitter.calc_leave_one_out_errors()
+    fitter.calculate_ci95()
+    original = analyzer.classify_posterror_qc()['sample']
+    assert original['flag'] == 'pass'
+    expected = fitter.df_fit_loo_details.copy()
+    bounds = np.array([fitter.low_bounds, fitter.high_bounds])
+
+    # The same fit can have the opposite site labels in older saved results.
+    swapped = fitter.params.copy()
+    swapped[:4] = swapped[[2, 3, 0, 1]]
+    swapped[4] = 1 - swapped[4]
+    fitter.params = swapped.copy()
+    fitter.calculate_ci95()
+    fitter.calc_leave_one_out_errors()
+    actual = fitter.df_fit_loo_details
+    assert actual['Status'].eq('success').all()
+    assert actual['Trace'].equals(expected['Trace'])
+    labels = ['Kd1 [µM]', 'k_off1 [1/s]', 'Kd2 [µM]', 'k_off2 [1/s]']
+    for label, other in zip(labels, labels[2:] + labels[:2]):
+        np.testing.assert_allclose(actual[label], expected[other], rtol=1e-5)
+    np.testing.assert_allclose(actual['fraction_site1'], 1 - expected['fraction_site1'], rtol=1e-5)
+    np.testing.assert_allclose(fitter.Kd1_loo, expected['Kd2 [µM]'], rtol=1e-5)
+    np.testing.assert_allclose(fitter.k_off2_loo, expected['k_off1 [1/s]'], rtol=1e-5)
+    np.testing.assert_array_equal(fitter.params, swapped)
+    np.testing.assert_array_equal([fitter.low_bounds, fitter.high_bounds], bounds)
+
+    result = analyzer.classify_posterror_qc()['sample']
+    assert result['flag'] == 'pass'
+    for key, check in original['checks'].items():
+        assert result['checks'][key]['flag'] == check['flag']
+    peak = result['checks']['loo_influence']['parameters']['Max fold change']
+    original_peak = original['checks']['loo_influence']['parameters']['Max fold change']
+    np.testing.assert_allclose(peak, original_peak.iloc[[2, 3, 0, 1]], rtol=1e-5)
+    assert fitter.fit_results[fitter.active_fit_result]['df_fit_loo_details'].equals(actual)
+
+
 @pytest.mark.parametrize('scenario', ['interior', 'failed-refit', 'saved-fit-at-bound'])
 def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(scenario, monkeypatch):
     fitter = _noisy_heterogeneous_profile_fitter()

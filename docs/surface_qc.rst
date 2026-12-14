@@ -437,6 +437,10 @@ The summary applies the following rules.
 * For dissociation-only fits, both the omitted curve and at least one retained
   curve must have two distinct retained times to contribute to the rate
   summary. A single time point only constrains a curve's own amplitude.
+* Heterogeneous-ligand refits start with the lower Kd first, as in RSS
+  profiling. For older fits with reversed sites, the LOO estimates use the
+  original site labels. Each off-rate stays with its Kd and the site-1
+  fraction follows the same assignment.
 * Each mass-transport Ktr is evaluated separately. With two curves in
   different Smax groups, each Ktr has only one refit. Both Ktr summaries
   are NaN even if both refits estimate Kd and k_off successfully. The
