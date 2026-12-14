@@ -19,6 +19,10 @@ def _validate_plotted_fits(fittings, *, steady_state=False):
     for name, fit in fittings.items():
         if steady_state:
             uses_fit = fit.signal_ss_fit is not None
+            if not uses_fit and hasattr(fit, 'get_steady_state'):
+                # The raw panel uses grouped doses and endpoint medians. These
+                # can predate in-place edits even when no prediction is drawn.
+                fit.get_steady_state()
         else:
             uses_fit = fit.signal_assoc_fit is not None or fit.signal_disso_fit is not None
         if uses_fit:
