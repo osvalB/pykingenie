@@ -1312,9 +1312,18 @@ class KineticsFitter(KineticsFitterGeneral):
         """Slice each trace so its fitted amplitude refers to its first retained sample."""
         times = self.time_disso_lst_subset
         masks = trim_masks(times, self.trim_time)
-        indices = [i for i, time in enumerate(times) if len(time) and (masks is None or masks[i].any())]
-        keep = [slice(None) if masks is None else masks[i] for i in indices]
-        signals = [np.asarray(self.disso_lst_subset[i])[m] for i, m in zip(indices, keep)]
+        indices, keep, signals = [], [], []
+        for i, time in enumerate(times):
+            if not len(time):
+                continue
+            mask = slice(None) if masks is None else masks[i]
+            signal = np.asarray(self.disso_lst_subset[i])[mask]
+            # Empty and all-zero responses contain no decay information.
+            # Fitting a zero amplitude would also give S0 identical bounds.
+            if np.any(signal):
+                indices.append(i)
+                keep.append(mask)
+                signals.append(signal)
         retained = [np.asarray(times[i])[m] for i, m in zip(indices, keep)]
         delays = np.array([t[0] - times[i][0] for i, t in zip(indices, retained)])
         return indices, signals, retained, keep, delays
@@ -1335,7 +1344,9 @@ class KineticsFitter(KineticsFitterGeneral):
         to estimate the dissociation rate constant (k_off) and the initial signal (S0).
         With trimming, the optimizer fits the response at each trace's first
         retained sample. S0 and its uncertainty refer to the original start
-        of dissociation. Reported S0 bounds use the fitted k_off to convert
+        of dissociation. A trace with no nonzero retained response has
+        no fitted amplitude or omission and keeps its original row with NaN S0.
+        Reported S0 bounds use the fitted k_off to convert
         the retained-response bounds to that same start time.
         
         Parameters
