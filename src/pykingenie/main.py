@@ -482,7 +482,27 @@ class KineticsAnalyzer:
 
         return None
 
-    def generate_fittings(self, df, trim_time=0):
+    def _set_surface_fittings(self, generated, *, append):
+        """Publish a complete selection and retain QC only for unchanged fittings."""
+        retained = {
+            name: fit for name, fit in self.fittings.items()
+            if name not in generated and (append or not isinstance(fit, KineticsFitter))
+        }
+        previous = self.fittings, self.fittings_names
+        self.fittings = {**retained, **generated}
+        self.fittings_names = list(self.fittings)
+        try:
+            self._refresh_kinetic_table()
+        except Exception:
+            # A retained fit may have changed since its last submission.
+            self.fittings, self.fittings_names = previous
+            raise
+        self._postfit_qc_results = {
+            name: verdict for name, verdict in self.postfit_qc_results.items()
+            if name in retained
+        }
+
+    def generate_fittings(self, df, trim_time=0, *, append=False):
         """
         Generate fitting objects for surface-based experiments from a DataFrame.
 
@@ -502,6 +522,11 @@ class KineticsAnalyzer:
             spike. The points are kept and plotted, and the models still start
             at the beginning of each step, so the fitted rates are not shifted.
             Default is 0 (every point is fitted).
+        append : bool, optional
+            By default, replace all stored surface fittings with this selection.
+            An empty selection clears them. Pass True to keep fittings for other
+            samples. Each newly generated name replaces any fitting with that
+            name. Solution fittings with distinct names are retained in both modes.
 
         Returns
         -------
@@ -591,7 +616,8 @@ class KineticsAnalyzer:
         # Find same samples with different experiment IDs
         unique_sample = df['SampleID'].unique()
 
-        # Group by sample
+        # Build the whole selection before changing the active fittings.
+        generated = {}
         for unq in unique_sample:
 
             sample_rows = df[df['SampleID'] == unq]
@@ -680,9 +706,9 @@ class KineticsAnalyzer:
             )
 
             fit.get_steady_state()
+            generated[unq] = fit
 
-            self.add_fitting(fit, unq)
-
+        self._set_surface_fittings(generated, append=append)
         return messages
 
     def generate_fittings_solution(self, df):

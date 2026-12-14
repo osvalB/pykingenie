@@ -32,6 +32,16 @@ injections within each cycle by association start time. Without cycle IDs,
 it sorts all curves by association start time. It creates no fitter for a
 sample with zero qualifying curves.
 
+Each successful call replaces the analyzer's surface fittings. If you deselect
+every row for a sample, its old fit, results and QC verdict disappear. If no
+curves qualify, the surface selection becomes empty. Save any results you
+want to keep before regenerating.
+
+To build a batch incrementally, call ``generate_fittings(df, append=True)``.
+This preserves other samples and replaces each newly generated sample by
+name. It does not combine curves from separate calls for the same sample.
+Solution fittings with distinct names remain available in either mode.
+
 How the fitter selects MCK or SCK rules
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
