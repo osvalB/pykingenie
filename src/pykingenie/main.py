@@ -22,6 +22,15 @@ from .utils.quality_checks import (
 from .solution_exp import SolutionBasedExp
 
 
+# Per-group amplitudes and shared parameters, before optional cooperativity.
+_STEADY_STATE_COUNTS = {
+    'one_to_one': (1, 1),
+    'two_to_one': (2, 1),
+    'two_to_one_heterogeneous_ligand': (1, 3),
+    'heterogeneous_ligand': (1, 3),
+}
+
+
 # Added with AI assistance.
 def _updated_qc_config(current, config, default, changes):
     """Resolve a QC configuration and apply field overrides.
@@ -939,7 +948,7 @@ class KineticsAnalyzer:
         return {name: dissociation_dose_order(fit, config)
                 for name, fit in self.fittings.items() if isinstance(fit, KineticsFitter)}
 
-    def classify_fittings(self):
+    def classify_fittings(self, *, steady_state_model='one_to_one', fit_sigma=False):
         """
         Classify each surface fitting by the fits that its data allow.
 
@@ -949,6 +958,15 @@ class KineticsAnalyzer:
         See :ref:`surface-prefit-qc` for the default MCK and SCK rules,
         their precedence, and single-curve cases. Returns an empty dictionary
         when pre-fit QC is disabled.
+
+        Parameters
+        ----------
+        steady_state_model : str, optional
+            Model to check for sufficient distinct doses after exclusions.
+            Accepts the model names of ``submit_steady_state_fitting()``.
+            Defaults to ``one_to_one``. Does not affect the kinetic decision.
+        fit_sigma : bool, optional
+            Count a free cooperativity parameter for ``two_to_one``.
 
         Returns
         -------
@@ -975,6 +993,11 @@ class KineticsAnalyzer:
         config = self.prefit_qc
         if config is False:
             return {}
+        if steady_state_model not in _STEADY_STATE_COUNTS:
+            raise ValueError("Unknown steady-state fitting model: " + steady_state_model)
+        amplitudes, shared = _STEADY_STATE_COUNTS[steady_state_model]
+        if steady_state_model == 'two_to_one' and fit_sigma:
+            shared += 1
         decays = self.check_fast_decay()
         dose_orders = self.check_dose_order_inversion()
 
@@ -1003,6 +1026,10 @@ class KineticsAnalyzer:
                 elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
                     reasons['steady_state'] = ('all the curves are close to saturation, '
                                                'so the Kd can only be an upper limit')
+                else:
+                    reason = fit._steady_state_dose_error(excluded, amplitudes, shared)
+                    if reason:
+                        reasons['steady_state'] = reason
                 timed = df['Points to half'].dropna()
                 ends = decay['curves'].loc[decay['curves']['Curve'].isin(top['Curve'])]
                 ends = ends.loc[ends['Flag'] == 'pass']
@@ -1083,20 +1110,19 @@ class KineticsAnalyzer:
             cooperativity factor (sigma). Default is False.
         force : bool, optional
             Bypass pre-fit QC and curve exclusions for multi-cycle fittings.
+            The model still requires enough distinct doses to separate its
+            shared parameters from each group's response amplitudes.
             Single-cycle fittings are always skipped. Default is False.
 
         Returns
         -------
         None
         """
-        heterogeneous_ligand_models = [
-            'two_to_one_heterogeneous_ligand',
-            'heterogeneous_ligand',
-        ]
-        if fitting_model not in ['one_to_one', 'two_to_one'] + heterogeneous_ligand_models:
+        if fitting_model not in _STEADY_STATE_COUNTS:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
+        classification = {} if force or self.prefit_qc is False else self.classify_fittings(
+            steady_state_model=fitting_model, fit_sigma=fit_sigma)
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         for name, kf in self.fittings.items():
             if not kf.is_single_cycle:
@@ -1115,7 +1141,7 @@ class KineticsAnalyzer:
                         kf.fit_steady_state_one_site()
                     elif fitting_model == 'two_to_one':
                         kf.fit_steady_state_two_site(fit_sigma=fit_sigma)
-                    elif fitting_model in heterogeneous_ligand_models:
+                    else:
                         kf.fit_steady_state_two_site_heterogeneous_ligand()
 
                     kf.create_fitting_bounds_table()
