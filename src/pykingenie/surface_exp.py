@@ -187,8 +187,8 @@ class SurfaceBasedExperiment:
         weight = (x - ref_x[left]) / ref_dt[left]
         return ref_y[left] + weight * (ref_y[left + 1] - ref_y[left])
 
-    def _sensor_difference(self, target, reference):
-        """Validate each phase and subtract the reference on the target time grid."""
+    def _sensor_on_grid(self, target, reference):
+        """Validate each phase and return the reference signal on the target time grid."""
         name = self.sensor_names[target]
         ref_name = self.sensor_names[reference]
         times, ref_times = self.xs[target], self.xs[reference]
@@ -196,7 +196,7 @@ class SurfaceBasedExperiment:
         if not (len(times) == len(ref_times) == len(signals) == len(ref_signals) == len(self.df_steps)):
             raise RuntimeError(f"Sensors have different number of steps ({name} and {ref_name})")
 
-        differences = []
+        aligned = []
         for step, (x, ref_x, y, ref_y) in enumerate(zip(times, ref_times, signals, ref_signals), 1):
             location = f"{name} and {ref_name} at step {step}"
             x, ref_x = np.asarray(x, dtype=float), np.asarray(ref_x, dtype=float)
@@ -207,8 +207,8 @@ class SurfaceBasedExperiment:
             # Relative tolerance would permit larger shifts late in a long run.
             if x.shape != ref_x.shape or not np.allclose(x, ref_x, rtol=0, atol=1e-8):
                 ref_y = self._interpolate_reference(x, ref_x, np.asarray(ref_y, dtype=float), location)
-            differences.append(np.subtract(y, ref_y))
-        return differences
+            aligned.append(ref_y)
+        return aligned
 
     def _subtraction_sensor_index(self, name):
         """Identify a missing sensor by name on every supported Python version."""
@@ -226,7 +226,8 @@ class SurfaceBasedExperiment:
         for name, ref_name in pairs:
             target = self._subtraction_sensor_index(name)
             reference = self._subtraction_sensor_index(ref_name)
-            signals = self._sensor_difference(target, reference)
+            aligned = self._sensor_on_grid(target, reference)
+            signals = [np.subtract(y, ref_y) for y, ref_y in zip(self.ys[target], aligned, strict=True)]
             pending.append((target, name, ref_name, signals))
 
         for target, name, ref_name, signals in pending:
@@ -281,66 +282,93 @@ class SurfaceBasedExperiment:
         names = if_string_to_list(list_of_sensor_names)
         self._subtract_sensor_pairs([(name, reference_sensor) for name in names], inplace)
 
+    def _average_metadata(self, sensors):
+        """Match each sensor's dose and sample to the recorded association steps."""
+        locations = ["Loading_location", "Analyte_location"]
+        steps = self.df_steps.loc[self.df_steps["Type"] == "ASSOC", ["Loading_location", "Column_location"]]
+        steps = steps.rename(columns={"Column_location": "Analyte_location"})
+        steps["Replicate"] = steps.groupby(locations).cumcount() + 1
+        # Gator stores numeric locations in the sensor table and strings in the step table.
+        location_types = {key: str for key in locations}
+        injections = pd.MultiIndex.from_frame(steps.astype(location_types))
+        df = self.ligand_conc_df
+        first = None
+        for sensor in sensors:
+            name = self.sensor_names[sensor]
+            rows = df.loc[df["Sensor"] == name]
+            rows.index = pd.MultiIndex.from_frame(rows[steps.columns].astype(location_types))
+            if (steps.empty or not rows.index.is_unique or len(rows) != len(steps)
+                    or not injections.isin(rows.index).all()):
+                raise ValueError(f"Expected one metadata row per association for sensor {name!r}")
+            rows = rows.reindex(injections)
+            doses = pd.to_numeric(rows["Concentration_micromolar"], errors="coerce").to_numpy(dtype=float)
+            if not np.isfinite(doses).all() or (doses < 0).any():
+                raise ValueError(f"Invalid or missing concentration for sensor {name!r}")
+            if rows["SampleID"].isna().any():
+                raise ValueError(f"Missing SampleID for sensor {name!r}")
+            if first is None:
+                first = rows
+                first_doses = doses
+                first_name = name
+            else:
+                if not rows["SampleID"].equals(first["SampleID"]):
+                    raise ValueError(f"Different sample IDs for sensors {first_name!r} and {name!r}")
+                # Only allow rounding error, even for very low concentrations.
+                mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0)
+                if mismatch.any():
+                    i = mismatch.argmax()
+                    raise ValueError(
+                        f"Different concentrations at injection {i + 1} for sensors {first_name!r} "
+                        f"and {name!r} ({first_doses[i]} and {doses[i]} µM)"
+                    )
+        return first.reset_index(drop=True)
+
     def average(self, list_of_sensor_names, new_sensor_name='Average'):
-        """Average the signals of the sensors in the list.
-        
+        """Average replicate sensors with matching samples and concentrations.
+
+        Each association must have the same sample ID and concentration across
+        sensors. The first selected sensor in experiment order supplies the time
+        grid, independent of the order of the input names. Small clock offsets
+        are interpolated separately within each step, as for subtraction.
+
         Parameters
         ----------
-        list_of_sensor_names : list
-            List of sensor names to average.
+        list_of_sensor_names : list of str
+            Distinct sensor names to average.
         new_sensor_name : str, optional
             Name of the new sensor, by default 'Average'.
-            
-        Returns
-        -------
-        None
-            The method modifies the instance attributes in-place.
-            
-        Notes
-        -----
-        This method modifies the following attributes:
-        - self.xs
-        - self.ys
-        - self.sensor_names
-        - self.ligand_conc_df
-            
+
         Raises
         ------
+        ValueError
+            If the selection is invalid or injection metadata is incompatible.
         RuntimeError
-            If no traces are loaded.
+            If no traces are loaded or the steps or sampling times are incompatible.
         """
-
-        # Check if sensors are loaded
         if not self.traces_loaded:
             raise RuntimeError("No traces loaded. Cannot perform averaging.")
 
+        names = list_of_sensor_names
+        names = [names] if isinstance(names, str) else list(names)
+        if not names or len(set(names)) != len(names):
+            raise ValueError("Select distinct sensors for averaging")
+        if not isinstance(new_sensor_name, str):
+            raise ValueError("The new sensor name must be a string")
+        sensors = sorted(self.sensor_names.index(name) for name in names)
+        target = sensors[0]
+        metadata = self._average_metadata(sensors)
+        aligned = [self._sensor_on_grid(target, sensor) for sensor in sensors]
+        ys = [np.mean(step, axis=0, dtype=float) for step in zip(*aligned, strict=True)]
+
         new_sensor_name = self.check_sensor_name(new_sensor_name)
+        metadata["Sensor"] = new_sensor_name
+        metadata["SampleID"] = metadata["SampleID"] + " averaged"
+        combined = pd.concat([self.ligand_conc_df, metadata])
 
-        ys = []
-
-        num_sensors = len(list_of_sensor_names)
-        sensor1 = self.sensor_names.index(list_of_sensor_names[0])
-
-        for i in range(len(self.xs[sensor1])):
-
-            sensors = [self.sensor_names.index(sensor_name) for sensor_name in list_of_sensor_names]
-
-            sum_ys = sum(self.ys[sensor][i] for sensor in sensors)
-            ys.append(sum_ys / num_sensors)
-
-        # Fill instance
-        self.xs.append(self.xs[sensor1])
+        self.xs.append(copy.deepcopy(self.xs[target]))
         self.ys.append(ys)
         self.sensor_names.append(new_sensor_name)
-
-        # Add new sensor name to the ligand conc df
-        previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == list_of_sensor_names[0]]
-        new_row             = previous_row.copy()
-        new_row['Sensor']   = new_sensor_name
-        new_row['SampleID'] = new_row['SampleID'] + ' averaged'
-
-        self.ligand_conc_df = pd.concat([self.ligand_conc_df,new_row])
-
+        self.ligand_conc_df = combined
         self.create_unique_sensor_names()
 
         return None

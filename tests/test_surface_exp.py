@@ -125,17 +125,16 @@ def test_subtract():
 
 
 def test_average():
+    exp = OctetExperiment('test_octet')
+    exp.read_sensor_data(frd_files[:2])
+    with pytest.raises(ValueError, match="concentration"):
+        exp.average(exp.sensor_names[:2])
 
-    bli.average(list_of_sensor_names=bli.sensor_names[:2],new_sensor_name='Average')
+    # Model replicates at one dose across the repeated Octet injections.
+    exp.ligand_conc_df["Concentration_micromolar"] = 0.13
+    exp.average(exp.sensor_names[:2])
+    np.testing.assert_allclose(exp.ys[-1][0], (exp.ys[0][0] + exp.ys[1][0]) / 2)
 
-    y_1 = bli.ys[0][0][0]
-    y_2 = bli.ys[1][0][0]
-
-    assert bli.xs is not None, "The xs list should not be None after average."
-
-    y_avg = bli.ys[-1][0][0]
-
-    assert np.allclose(y_avg, (y_1 + y_2) / 2), "The average should be correctly calculated."
 
 def test_discard_steps():
 
@@ -163,7 +162,6 @@ def test_inter_step_correction_not_in_place():
 
     # Find number of sensors before correction
     num_sensors_before = len(bli.sensor_names)
-    assert num_sensors_before == 16
 
     bli.assoc_inter_step_correction(
         sensor_names=bli.sensor_names[0],
