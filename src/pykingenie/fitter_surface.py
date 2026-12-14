@@ -89,6 +89,7 @@ def without_excluded_curves(method):
     """
     @wraps(method)
     def wrapped(self, *args, **kwargs):
+        """Fit the retained curves and restore the complete input lists even if fitting fails."""
         if not self.steady_state_excluded:
             return method(self, *args, **kwargs)
 
@@ -177,6 +178,7 @@ def _ci95_details(diagnostics, intervals, labels=None):
 
 
 def _ktr_column(group, *, rss=False):
+    """Format a zero-based transport group as an LOO label or a one-based RSS label."""
     if rss:
         return f'Ktr {group + 1} [signal/(µM·s)]'
     return f'Ktr [signal/(µM·s)] - Replicate {group}'
@@ -186,6 +188,7 @@ class _LOORefits:
     """Keep each omission tied to its original curve, even when the refit fails."""
 
     def __init__(self, fitter, *names, fit_ktr=False):
+        """Prepare the estimate columns and omission records for one LOO calculation."""
         self.fitter = fitter
         self.columns = {name: _LOO_COLUMNS[name] for name in names}
         self.ktr_columns = [_ktr_column(g) for g in range(len(set(fitter.smax_id)))] if fit_ktr else []
@@ -193,6 +196,7 @@ class _LOORefits:
         self.informative = []
 
     def _row(self, i, status, reason):
+        """Build a status record for the omitted curve using its original trace number."""
         fit = self.fitter
         return {
             'Trace': i + 1,
@@ -204,15 +208,18 @@ class _LOORefits:
         }
 
     def failed(self, i, error):
+        """Record a refit exception, distinguishing insufficient data from solver failures."""
         if isinstance(error, _UnidentifiableAssociation):
             self.insufficient(i, str(error))
         else:
             self.rows.append(self._row(i, 'failed', f'{type(error).__name__}: {error}'))
 
     def insufficient(self, i, reason):
+        """Record why the retained curves cannot identify the fitted parameters."""
         self.rows.append(self._row(i, 'insufficient_information', reason))
 
     def record(self, i, params, *, ktrs=(), informative=True):
+        """Store the shared estimates and available group rates with the omission status."""
         # The shared parameters precede nuisance parameters in every model.
         values = {label: params[j] for j, label in enumerate(self.columns.values())}
         values.update((self.ktr_columns[group], value) for group, value in ktrs)
@@ -226,6 +233,7 @@ class _LOORefits:
         self.informative.append(informative)
 
     def store(self):
+        """Update the fitter with per-parameter summaries and a row for every omission."""
         # Missing keys distinguish failed refits and absent groups from a
         # non-finite estimate actually returned by the solver.
         estimates = {name: [row[label] for row in self.rows if label in row]
@@ -329,10 +337,9 @@ class KineticsFitter(KineticsFitterGeneral):
         DataFrame with the fitted parameters for the association/dissociation kinetics.
     fit_params_ss : pd.DataFrame
         DataFrame with the values of the fitted parameters - steady state.
-    steady_state_excluded : list of int
-        Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
 
+    #: One-based curve numbers excluded from steady-state fits. Empty by default.
     steady_state_excluded = ()
     cycle_id = None
     initial_state_traces = ()
@@ -471,6 +478,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return {parameter: tuple(sorted(traces))} if traces else {}
 
     def _cycle_fit_options(self, omitted):
+        """Return cycle IDs and transitions, breaking carryover after an omitted trace."""
         if self.cycle_id is None:
             return {}
         if omitted is None:
@@ -490,6 +498,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return options
 
     def _phase_switch_options(self, omitted):
+        """Return recorded phase switches for the traces retained in the fit."""
         if self.phase_switches is None:
             return {}
         switches = self.phase_switches
@@ -500,6 +509,7 @@ class KineticsFitter(KineticsFitterGeneral):
     def _grid_search_data(self):
         """Subsample long traces while preserving both endpoints of each phase."""
         def indices(time):
+            """Select grid-search sample indices while retaining the last measured point."""
             selected = subset_data(np.arange(len(time)))
             selected[-1:] = len(time) - 1
             return selected
@@ -1485,14 +1495,15 @@ class KineticsFitter(KineticsFitterGeneral):
         Returns
         -------
         None
-            Updates the following instance attributes:
-            - params: The shared k_off followed by S0 for each fitted trace.
-            - signal_disso_fit: Predictions in the original trace order, with NaN
-              for traces without fitted observations.
-            - k_off: The dissociation rate constant.
-            - fit_params_kinetics: Fitted parameters in trace order, with NaN S0
-              for traces without fitted observations.
-            - fit_params_kinetics_error: Relative errors in trace order.
+            The fit updates these attributes in place.
+
+            - ``params`` contains the shared off-rate followed by one S0 per fitted trace.
+            - ``signal_disso_fit`` contains predictions in the original trace order,
+              with NaN for traces without fitted observations.
+            - ``k_off`` stores the dissociation rate constant.
+            - ``fit_params_kinetics`` lists fitted parameters in trace order, with
+              NaN S0 for traces without fitted observations.
+            - ``fit_params_kinetics_error`` lists relative errors in trace order.
 
         Raises
         ------

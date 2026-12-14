@@ -325,7 +325,7 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     Parameters
     ----------
     f : callable
-        Model function f(xdata, *params), as for scipy.optimize.curve_fit.
+        Model function ``f(xdata, *params)``, as for ``scipy.optimize.curve_fit``.
     xdata : array_like
         Independent variable, passed to f unchanged.
     ydata : array_like
@@ -350,11 +350,13 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     log = low > 0
 
     def to_linear(q):
+        """Convert the log-scaled coordinates back to the model's parameter units."""
         p = np.array(q, dtype=float)
         p[log] = np.exp(p[log])
         return p
 
     def f_log(x, *q):
+        """Evaluate the model after converting optimizer coordinates to physical parameters."""
         return f(x, *to_linear(q))
 
     # Edited with AI assistance: an analytic Jacobian is converted with the chain rule,
@@ -362,6 +364,7 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     jac = kwargs.pop('jac', None)
     if callable(jac):
         def jac_log(x, *q):
+            """Apply the chain rule to the Jacobian columns for log-scaled parameters."""
             p = to_linear(q)
             jac_p = jac(x, *p)
             jac_p *= np.where(log, p, 1.0)

@@ -242,23 +242,14 @@ def fit_induced_fit_solution(
         
     Notes
     -----
-    The initial_parameters are given in the following order:
-        
-    - signal_E     if fit_signal_E                            (signal of the free protein)
-    - signal_S     if fit_signal_S                            (signal of the free ligand)
-    - signal_ES    if fit_signal_ES                           (signal of the trapped complex)
-    - signal_ESint if fit_signal_ES and not ESint_equals_ES   (signal of the intermediate complex)
-      if ESint_equals_ES is True, then the trapped complex signal is used for both ES and ESint
-    - k_on         if not fixed_kon                           (association rate constant)
-    - k_off        if not fixed_koff                          (dissociation rate constant)
-    - k_c          if not fixed_kc                            (induced fit rate constant)
-    - k_rev        if not fixed_krev                          (reverse induced fit rate constant)
-    - t0_1         if not fixed_t0                            (initial time point for the first signal array, default is 0)
-    - t0_2         if not fixed_t0                            (initial time point for the second signal array, default is 0)
-    ...
-    - scale_factor_1 if fit_scale_factor                      (scale factor for the first signal)
-    - scale_factor_2 if fit_scale_factor                      (scale factor for the second signal)
-    ...
+    Supply ``initial_parameters`` in the order below.
+
+    - Include ``signal_E`` and ``signal_S`` when their respective fit flags are set.
+    - If ``fit_signal_ES`` is true, include ``signal_ES`` for the trapped complex.
+      Add ``signal_ESint`` for the intermediate only when ``ESint_equals_ES`` is false.
+    - Include the free rates in the order ``k_on``, ``k_off``, ``k_c``, ``k_rev``.
+    - If ``fixed_t0`` is false, append one time offset per signal in input order.
+    - If ``fit_scale_factor`` is true, append one scale factor per signal in input order.
     """
     # This function contains AI-generated changes (PR #15).
     # Flatten signals once
@@ -464,22 +455,14 @@ def fit_conformational_selection_solution(
 
     Notes
     -----
-    The initial_parameters are given in the following order:
+    Supply ``initial_parameters`` in the order below.
 
-    - signal_E1    if fit_signal_E                           (signal of the free protein state 1)
-    - signal_E2    if fit_signal_E and E1_equals_E2          (signal of the free protein state 2)
-    - signal_S     if fit_signal_S                         (signal of the free ligand)
-    - signal_E2S    if fit_signal_E2S                           (signal of the complex)
-    - k_on         if not fixed_kon                           (association rate constant)
-    - k_off        if not fixed_koff                          (dissociation rate constant)
-    - k_c          if not fixed_kc                            (conformational rate constant)
-    - k_rev        if not fixed_krev                          (reverse conformational rate constant)
-    - t0_1         if not fixed_t0                            (initial time point for the first signal array, default is 0)
-    - t0_2         if not fixed_t0                            (initial time point for the second signal array, default is 0)
-    ...
-    - scale_factor_1 if fit_scale_factor                     (scale factor for the first signal)
-    - scale_factor_2 if fit_scale_factor                     (scale factor for the second signal)
-    ...
+    - If ``fit_signal_E`` is true, include ``signal_E1``. Include ``signal_E2`` next
+      only when ``E1_equals_E2`` is false.
+    - Include ``signal_S`` and ``signal_E2S`` when their respective fit flags are set.
+    - Include the free rates in the order ``k_on``, ``k_off``, ``k_c``, ``k_rev``.
+    - If ``fixed_t0`` is false, append one time offset per signal in input order.
+    - If ``fit_scale_factor`` is true, append one scale factor per signal in input order.
     """
     # Flatten signals once
     all_signal = np.concatenate(signal_lst)

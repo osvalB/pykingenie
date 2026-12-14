@@ -44,6 +44,7 @@ def integrate(rhs, y0, t, conc, params):
 
 
 def _noisy(signal, noise_sd, rng):
+    """Add independent Gaussian noise with the requested standard deviation to each sample."""
     return signal + rng.normal(0.0, noise_sd, signal.shape)
 
 

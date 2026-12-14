@@ -6,6 +6,7 @@ import numpy as np
 
 
 def _hash_array(digest, value):
+    """Hash the array shape and its contiguous little-endian float64 representation."""
     array = np.ascontiguousarray(value, dtype='<f8')
     digest.update(repr(array.shape).encode('ascii'))
     digest.update(array.tobytes())

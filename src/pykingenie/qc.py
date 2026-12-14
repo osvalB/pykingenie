@@ -345,6 +345,7 @@ class PostErrorQCConfig:
     loo_influence_fail: float = 6.0
 
     def __post_init__(self):
+        """Validate the ranges and ordering of the LOO and RSS thresholds."""
         _validate_number('loo_cv_warn', self.loo_cv_warn, include_minimum=False)
         _validate_number('loo_cv_fail', self.loo_cv_fail, minimum=self.loo_cv_warn, include_minimum=False)
         _validate_number('loo_coverage_pass', self.loo_coverage_pass, maximum=100, include_maximum=False)

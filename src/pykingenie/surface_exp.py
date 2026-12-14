@@ -885,6 +885,7 @@ class SurfaceBasedExperiment:
         return None
 
     def _association_step_index(self, location_loading, location_sample, replicate):
+        """Find the step index for a one-based replicate at the selected sample and loading locations."""
         selected = self.df_steps['Type'] == 'ASSOC'
         if location_sample:
             selected &= self.df_steps['Column_location'] == str(location_sample)
@@ -914,6 +915,7 @@ class SurfaceBasedExperiment:
         return None
 
     def _recorded_dissociation_start(self, sensor, step):
+        """Return the start time of the sensor's dissociation step on the experiment clock."""
         return self._phase_start_time(sensor, step)
 
     def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):

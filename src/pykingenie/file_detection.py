@@ -17,6 +17,7 @@ _HEADER_BYTES = 65536
 
 
 def _table_format(fields):
+    """Identify a supported table format from its header, or return None if unrecognized."""
     if len(fields) < 2:
         return None
     # The readers' own header checks, so detection and import cannot disagree.
