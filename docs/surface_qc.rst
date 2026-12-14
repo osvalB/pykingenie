@@ -414,6 +414,13 @@ the fitter's zero-based ``Smax_ID``. The parameter columns match
 refit has a missing value. A single fitted curve gives an empty table.
 Fully trimmed dissociation-only traces have no omission row.
 
+**Single-curve fits.** Leaving out the only curve would leave nothing to
+fit. All three standalone LOO checks return ``not_evaluated``, whether or
+not LOO was requested. This also applies to dissociation-only fits when
+trimming leaves only one fitted trace. Multiple injections in one cycle
+still count as separate curves. With two or more fitted curves the usual
+checks apply, even if all refits fail.
+
 ``Status`` describes the omission and ``Reason`` explains any exception
 or limitation.
 
@@ -466,7 +473,8 @@ Coverage is 100 times the number of finite, informative estimates divided
 by the number of eligible omissions for that parameter. The default rules
 apply in this order.
 
-* If LOO details are absent or empty, the fit receives ``warn``. A parameter
+* A single fitted curve gives ``not_evaluated``.
+* Otherwise, absent or empty LOO details give ``warn``. A parameter
   with no eligible omissions also receives ``warn``.
 * With eligible omissions, fewer than two valid estimates always gives
   ``fail``, even for one valid estimate out of one.
@@ -597,8 +605,9 @@ and exclusions follow the LOO robustness table above. Each Ktr group is
 evaluated independently. Only positive, finite estimates from informative
 refits can be compared with a positive, finite full-fit estimate. One
 usable comparison is enough to assess influence. Use ``check_loo_coverage()``
-to assess the number of refits. A parameter with no usable comparisons
-warns, as does a fit with no recorded LOO omissions.
+to assess the number of refits. A single fitted curve gives
+``not_evaluated``. For multiple fitted curves, a parameter with no usable
+comparisons warns, as does a fit with no recorded LOO omissions.
 
 The ``parameters`` table shows the full-fit and LOO estimates, usable refit
 count, maximum fold change, omitted trace, concentration, cycle, Smax
@@ -738,6 +747,19 @@ A method that has never run contributes no warning and its cells read
 profiles. An attempted calculation with no usable results retains the
 warnings from the individual checks. Older fits with summary tables but
 no detailed diagnostics also warn.
+
+**With only one fitted curve**, the classifier skips LOO entirely, even
+when the uncertainty calculation appears in ``failed_fits`` because it
+could produce no summary. The result is independent of whether LOO ran.
+
+====================  =========================
+RSS precision         Combined post-error QC
+====================  =========================
+No RSS calculation    ``not_evaluated``
+``pass``              ``pass``
+``warn``              ``warn``
+``fail``              ``fail``
+====================  =========================
 
 The classifier uses the current ``PostErrorQCConfig``. Re-run it after
 changing thresholds or restoring a saved fit. Passing ``posterror_qc=False``

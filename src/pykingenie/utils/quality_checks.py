@@ -37,12 +37,31 @@ def _posterror_result(parameters):
 _LOO_TRACE_COLUMNS = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID']
 
 
+def _loo_applicable(fit):
+    """Omitting a fitted curve must leave at least one other fitted curve."""
+    if fit.model == 'one_site_dissociation' and 'S0' in fit.fit_params_kinetics:
+        # Fully trimmed traces have no fitted amplitude and no omission.
+        return fit.fit_params_kinetics['S0'].count() > 1
+    return len(fit.assoc_lst) > 1
+
+
+def _single_curve_loo(columns, omissions=None):
+    """Preserve each check's table schema when there is nothing to omit."""
+    result = {'flag': 'not_evaluated', 'reasons': ['LOO requires at least two fitted curves.'],
+              'parameters': pd.DataFrame(columns=columns)}
+    if omissions is not None:
+        result['omissions'] = omissions
+    return result
+
+
 def loo_coverage(fit, config):
     """Score finite, informative estimates over eligible LOO omissions."""
     columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'Eligible refits',
                'Coverage (%)', 'Flag', 'Reason']
     metadata = [*_LOO_TRACE_COLUMNS, 'Status', 'Reason']
     empty = pd.DataFrame(columns=['Parameter', *metadata])
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, empty)
     details = getattr(fit, 'df_fit_loo_details', None)
     if details is None or details.empty:
         return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
@@ -74,6 +93,8 @@ def loo_robustness(fit, config):
     """Score LOO CV per parameter and limit secondary contributions to warnings."""
     columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',
                'CV (%)', 'Flag', 'Reason']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns)
     details = getattr(fit, 'df_fit_loo_details', None)
     if details is None or details.columns.empty:
         return {'flag': 'not_evaluated', 'reasons': ['No LOO details available.'],
@@ -111,6 +132,8 @@ def loo_influence(fit, config):
     comparison = ['LOO estimate', *_LOO_TRACE_COLUMNS]
     columns = [*base, 'Usable refits', 'Max fold change', *comparison, 'Flag', 'Reason']
     omission_columns = [*base, 'Fold change', *comparison, 'Flag']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, pd.DataFrame(columns=omission_columns))
     details = getattr(fit, 'df_fit_loo_details', None)
     if details is None or details.empty:
         return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
@@ -216,7 +239,7 @@ def posterror_summary(fit, config):
     checks = {}
     # An empty table records an attempted calculation. Older fits may have
     # summaries but lack the per-omission or per-endpoint diagnostics.
-    has_loo = fit.fit_params_kinetics is not None and any(
+    has_loo = fit.fit_params_kinetics is not None and _loo_applicable(fit) and any(
         getattr(fit, name, None) is not None for name in ('df_fit_loo_details', 'df_fit_loo'))
     has_rss = (getattr(fit, 'df_fit_ci95_details', None) is not None
                or getattr(fit, 'fit_params_kinetics_ci95', None) is not None
