@@ -281,7 +281,8 @@ def test_subtract_interactions_once_in_acquisition_order(single_cycle, inplace):
         assert len(exp.xs[result]) == len(exp.ys[result]) == len(exp.df_steps)
         for i, phase in enumerate(exp.df_steps["Type"]):
             original = reference.ys[sensor][i]
-            expected = np.zeros_like(original) if phase in ("ASSOC", "DISASSOC") else original
+            baseline = i in ([2] if single_cycle else [2, 8])
+            expected = np.zeros_like(original) if baseline or phase in ("ASSOC", "DISASSOC") else original
             np.testing.assert_array_equal(exp.ys[result][i], expected)
             assert exp.xs[result][i].shape == expected.shape
             if not inplace:
@@ -293,7 +294,8 @@ def test_subtract_interactions_from_fully_compatible_experiment():
     exp = load(concentrations=concs)
     reference = deepcopy(exp)
     exp.subtract_experiment(reference, only_interaction=True)
-    np.testing.assert_array_equal(exp.ys[0][2], reference.ys[0][2])
+    np.testing.assert_array_equal(exp.ys[0][0], reference.ys[0][0])
+    np.testing.assert_array_equal(exp.ys[0][2], 0)
     np.testing.assert_array_equal(exp.ys[0][3], 0)
     np.testing.assert_array_equal(exp.ys[0][4], 0)
 
@@ -301,15 +303,76 @@ def test_subtract_interactions_from_fully_compatible_experiment():
 def test_subtract_interactions_with_different_preparation_steps():
     exp = load(concentrations=concs)
     reference = deepcopy(exp)
-    reference.df_steps = reference.df_steps.iloc[3:].reset_index(drop=True)
+    # The reference omits loading, but retains the baseline used for alignment.
+    reference.df_steps = reference.df_steps.iloc[2:].reset_index(drop=True)
     for times, signals in zip(reference.xs, reference.ys):
-        del times[:3]
-        del signals[:3]
+        del times[:2]
+        del signals[:2]
 
     assert exp.find_experiments_compatibility(reference) == (True, "interaction")
     exp.subtract_experiment(reference, only_interaction=True)
-    for signal in exp.ys[0][3:]:
+    for signal in exp.ys[0][2:]:
         np.testing.assert_array_equal(signal, 0)
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("single_cycle", [True, False], ids=["sck", "mck"])
+@pytest.mark.parametrize("shift", [0., 0.5])
+def test_interaction_subtraction_then_alignment_removes_reference_offset(single_cycle, inplace, shift):
+    exp = load(concentrations=concs) if single_cycle else load_mck()
+    reference = deepcopy(exp)
+    reference.xs[0][0] = reference.xs[0][0] + 10
+    reference.ys = [[y + shift for y in sensor] for sensor in reference.ys]
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+
+    exp.subtract_experiment(reference, inplace=inplace, only_interaction=True)
+    first = 0 if inplace else len(reference.sensor_names)
+    exp.align_association(exp.sensor_names[first:])
+    for sensor in exp.ys[first:]:
+        for phase, signal in zip(exp.df_steps.Type, sensor, strict=True):
+            if phase in ("ASSOC", "DISASSOC"):
+                np.testing.assert_allclose(signal, 0., atol=1e-12)
+
+
+@pytest.mark.parametrize("problem", ["missing", "clock", "nonfinite", "length", "signal"])
+def test_unmatched_cycle_baseline_rejects_whole_subtraction(problem):
+    exp = load_mck()
+    original = deepcopy(exp)
+    reference = deepcopy(exp)
+    if problem == "missing":
+        reference.df_steps.loc[8, "Type"] = "LOADING"
+    elif problem == "clock":
+        reference.xs[-1][8][5] += 0.2
+    elif problem == "nonfinite":
+        reference.xs[-1][8][5] = np.nan
+    elif problem == "length":
+        reference.xs[-1][8] = reference.xs[-1][8][:-1]
+    else:
+        reference.ys[-1][8] = reference.ys[-1][8][:-1]
+    if problem != "signal":
+        assert exp.find_experiments_compatibility(reference) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible"):
+        exp.subtract_experiment(reference, only_interaction=True)
+    assert exp.sensor_names == original.sensor_names
+    pd.testing.assert_frame_equal(exp.ligand_conc_df, original.ligand_conc_df)
+    for actual, expected in zip(exp.ys, original.ys, strict=True):
+        np.testing.assert_array_equal(np.concatenate(actual), np.concatenate(expected))
+
+
+def test_matching_empty_baselines_and_first_step_associations():
+    exp = load(concentrations=concs)
+    for times, signals in zip(exp.xs, exp.ys):
+        times[2] = times[2][:0]
+        signals[2] = signals[2][:0]
+    exp.subtract_experiment(deepcopy(exp), only_interaction=True)
+    assert exp.ys[0][2].size == 0
+    exp = load(concentrations=concs)
+    exp.df_steps = exp.df_steps.iloc[3:].reset_index(drop=True)
+    for times, signals in zip(exp.xs, exp.ys):
+        del times[:3]
+        del signals[:3]
+    exp.subtract_experiment(deepcopy(exp), only_interaction=True)
+    np.testing.assert_array_equal(exp.ys[0][-1], 0.)
 
 
 @pytest.mark.parametrize("mismatch", ["clock", "signal", "phase", "missing_clock", "missing_signal"])

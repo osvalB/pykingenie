@@ -428,9 +428,13 @@ class SurfaceBasedExperiment:
         return None
 
     def _interaction_indices(self):
-        """Return each association and dissociation once, in acquisition order."""
-        return [i for i, phase in enumerate(self.df_steps["Type"])
-                if phase in ("ASSOC", "DISASSOC")]
+        """Include each cycle's alignment baseline and each interaction step once."""
+        types = self.df_steps["Type"].tolist()
+        return [
+            i for i, phase in enumerate(types)
+            if phase in ("ASSOC", "DISASSOC")
+            or (phase == "BASELINE" and i + 1 < len(types) and types[i + 1] == "ASSOC")
+        ]
 
     def _experiment_subtraction_plan(self, other):
         """Match sensors and interaction steps, checking all clocks before subtraction."""
@@ -458,9 +462,14 @@ class SurfaceBasedExperiment:
                 return "none", [], []
             for i, j in interactions:
                 x, ref_x = xs[i], ref_xs[j]
-                if len(x) != len(ref_x) or not len(x):
+                if np.ndim(x) != 1 or np.shape(x) != np.shape(ref_x):
                     return "none", [], []
-                if not np.allclose(x - np.min(x), ref_x - np.min(ref_x), rtol=0.01):
+                if types[i] == "BASELINE" and not len(x):
+                    continue  # Some SPR imports have two empty baseline arrays.
+                if not len(x) or not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
+                    return "none", [], []
+                rtol = 0.0 if types[i] == "BASELINE" else 0.01
+                if not np.allclose(x - np.min(x), ref_x - np.min(ref_x), rtol=rtol):
                     return "none", [], []
 
             if full_match:
@@ -485,8 +494,8 @@ class SurfaceBasedExperiment:
             Whether the experiments are compatible.
         compatibility_type : str
             'all' for matching step types and clocks, 'interaction' for matching
-            association and dissociation phases on relative clocks only, or
-            'none' for incompatible experiments.
+            association, dissociation and immediately preceding cycle baselines
+            on relative clocks, or 'none' for incompatible experiments.
         """
         status, _, _ = self._experiment_subtraction_plan(other_experiment)
         return status != "none", status
@@ -502,8 +511,11 @@ class SurfaceBasedExperiment:
             If True, the subtraction is done in place, otherwise new sensors
             are created, by default True.
         only_interaction : bool, optional
-            If True, subtract only association and dissociation phases in
-            acquisition order. All other steps retain their original signals.
+            If True, subtract each association and dissociation once, as well
+            as the paired baseline immediately before each association cycle.
+            This keeps the signal used by :meth:`align_association` on the same
+            scale as the interaction. Other preparation steps are unchanged.
+            A missing or incompatible baseline pair prevents subtraction.
             Defaults to False.
         """
         if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
@@ -521,7 +533,7 @@ class SurfaceBasedExperiment:
             if len(signals) != len(self.df_steps) or len(ref_signals) != len(other_experiment.df_steps):
                 raise ValueError("Signal and step counts are incompatible for subtraction")
             for i, j in steps:
-                if not (len(signals[i]) == len(self.xs[sensor][i]) == len(ref_signals[j])):
+                if not (np.shape(signals[i]) == np.shape(self.xs[sensor][i]) == np.shape(ref_signals[j])):
                     raise ValueError("Signal and time lengths are incompatible for subtraction")
 
         for sensor, reference in sensors:
