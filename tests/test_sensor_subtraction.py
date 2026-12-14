@@ -21,17 +21,35 @@ def assert_unchanged(exp, before):
 
 
 @pytest.mark.parametrize("inplace", [True, False])
-def test_shifted_interior_samples_are_not_subtracted_by_position(inplace):
+def test_shifted_interior_samples_are_interpolated(inplace):
     exp = load(concentrations=concs)
     exp.xs[1][3] = exp.xs[1][3].copy()
     exp.xs[1][3][1:-1] += 0.2
     # Identical linear signals would produce a false -0.2 residual by position.
     for i in (0, 1):
         exp.ys[i][3] = exp.xs[i][3].copy()
+    exp.subtraction_one_to_one("A1", "B1", inplace=inplace)
+    np.testing.assert_allclose(exp.ys[0 if inplace else -1][3], 0., atol=1e-12)
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("shift", [-0.05, 0.05])
+def test_reference_uses_target_times_and_never_crosses_phase_boundaries(inplace, shift):
+    exp = load(concentrations=concs)
+    for i, x in enumerate(exp.xs[0]):
+        exp.xs[1][i] = x + shift
+        # Large jumps between steps expose any use of adjacent phases.
+        exp.ys[0][i] = 3 * x + i * 100 + 2
+        exp.ys[1][i] = 3 * (x + shift) + i * 100
     before = deepcopy(exp)
-    with pytest.raises(RuntimeError, match="A1.*B1.*step 4"):
-        exp.subtraction_one_to_one("A1", "B1", inplace=inplace)
-    assert_unchanged(exp, before)
+    exp.subtraction("A1", "B1", inplace=inplace)
+    result = 0 if inplace else -1
+    for i, y in enumerate(exp.ys[result]):
+        np.testing.assert_allclose(y, 2., atol=1e-10)
+        np.testing.assert_array_equal(exp.xs[result][i], before.xs[0][i])
+        np.testing.assert_array_equal(exp.ys[1][i], before.ys[1][i])
+        if not inplace:
+            np.testing.assert_array_equal(exp.ys[0][i], before.ys[0][i])
 
 
 def test_timestamp_tolerance_only_absorbs_roundoff():
@@ -42,10 +60,10 @@ def test_timestamp_tolerance_only_absorbs_roundoff():
 
     # A relative tolerance would accept a millisecond shift after 1,000 seconds.
     exp.xs[1][-1] += 0.001
-    before = deepcopy(exp)
-    with pytest.raises(RuntimeError, match="sampling times"):
-        exp.subtraction_one_to_one("A1", "B1")
-    assert_unchanged(exp, before)
+    exp.ys[1][-1] = exp.xs[1][-1].copy()
+    exp.ys[0][-1] = exp.xs[0][-1].copy()
+    exp.subtraction_one_to_one("A1", "B1")
+    np.testing.assert_allclose(exp.ys[0][-1], 0., atol=1e-12)
 
 
 @pytest.mark.parametrize("targets, reference, missing", [
@@ -79,6 +97,30 @@ def test_invalid_later_wash_leaves_earlier_steps_intact(problem):
     assert_unchanged(exp, before)
 
 
+@pytest.mark.parametrize("problem", ["duplicate", "reversed", "singleton", "nonfinite", "gap", "offset"])
+def test_unsafe_interpolation_leaves_all_steps_unchanged(problem):
+    exp = load(concentrations=concs)
+    x, y = exp.xs[1][-1], exp.ys[1][-1]
+    if problem == "duplicate":
+        x[2] = x[1]
+    elif problem == "reversed":
+        exp.xs[1][-1] = x[::-1]
+    elif problem == "singleton":
+        exp.xs[1][-1], exp.ys[1][-1] = x[:1], y[:1]
+    elif problem == "offset":
+        # More than half a sampling interval, even though the counts agree.
+        exp.xs[1][-1] = x + 0.3
+    elif problem == "gap":
+        exp.xs[1][-1], exp.ys[1][-1] = np.delete(x, [4, 5, 6]), np.delete(y, [4, 5, 6])
+    else:
+        x[2] += 0.1
+        y[2] = np.nan
+    before = deepcopy(exp)
+    with pytest.raises(RuntimeError, match="A1.*B1.*step 13"):
+        exp.subtraction_one_to_one("A1", "B1")
+    assert_unchanged(exp, before)
+
+
 @pytest.mark.parametrize("inplace", [True, False])
 @pytest.mark.parametrize("by_column", [True, False])
 def test_invalid_second_pair_cancels_whole_request(by_column, inplace):
@@ -88,7 +130,7 @@ def test_invalid_second_pair_cancels_whole_request(by_column, inplace):
         exp.sensor_names = [renamed.get(name, name) for name in exp.sensor_names]
         exp.ligand_conc_df["Sensor"] = exp.ligand_conc_df["Sensor"].replace(renamed)
         exp.create_unique_sensor_names()
-    exp.xs[1][-1] = exp.xs[1][-1] + 0.2
+    exp.xs[1][-1] = exp.xs[1][-1] + 5.
     before = deepcopy(exp)
     with pytest.raises(RuntimeError, match="B1.*step 11"):
         if by_column:
