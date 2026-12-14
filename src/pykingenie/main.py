@@ -1366,6 +1366,8 @@ class KineticsAnalyzer:
 
         Each parameter needs two finite refit estimates to report a mean and
         standard deviation in ``df_fit_loo``. Missing summaries are NaN.
+        Each fitter's ``df_fit_loo_details`` keeps the omitted curve and
+        the estimates or failure reason for each refit.
 
         Returns
         -------

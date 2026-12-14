@@ -402,6 +402,32 @@ there is no refit. Each reported parameter needs at least two finite
 estimates from successful refits. Otherwise its mean, standard deviation
 and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
 
+Inspect ``fitter.df_fit_loo_details`` after running LOO to match each refit
+to the omitted curve. Each row identifies the original one-based ``Trace``,
+``Injection_concentration_micromolar``, ``Cycle_ID`` (when available) and
+the fitter's zero-based ``Smax_ID``. The parameter columns match
+``df_fit_loo`` and hold numeric estimates. A Ktr group absent from a
+refit has a missing value. A single fitted curve gives an empty table.
+Fully trimmed dissociation-only traces have no omission row.
+
+``Status`` describes the omission and ``Reason`` explains any exception
+or limitation.
+
+* ``success`` means the refit returned finite estimates.
+* ``insufficient_information`` means the retained data cannot determine
+  the requested parameters.
+* ``uninformative`` means the omitted dissociation curve supplied no rate
+  information. The estimate is shown but excluded from the summary.
+* ``non_finite`` means at least one returned estimate was non-finite.
+  Other finite estimates still contribute to their parameter summaries.
+* ``failed`` records a refit exception, including its type and message.
+
+For example, to inspect omissions that need attention, run
+``fitter.df_fit_loo_details.query("Status != 'success'")``.
+The table is saved and restored with its fit.
+
+The summary applies the following rules.
+
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
 * For dissociation-only fits, both the omitted curve and at least one retained
