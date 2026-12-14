@@ -108,13 +108,19 @@ class SurfaceBasedExperiment:
         Returns
         -------
         str
-            A unique sensor name, either the original if it doesn't exist 
-            or a modified version with ' rep' appended.
+            The proposed name if available, otherwise the first available
+            name with a suffix of ' rep', ' rep 2', ' rep 3', and so on.
         """
-        if new_sensor_name in self.sensor_names:
-            new_sensor_name += ' rep'
+        used = set(self.sensor_names)
+        if new_sensor_name not in used:
+            return new_sensor_name
 
-        return new_sensor_name
+        candidate = f"{new_sensor_name} rep"
+        number = 2
+        while candidate in used:
+            candidate = f"{new_sensor_name} rep {number}"
+            number += 1
+        return candidate
 
     def subtraction_one_to_one(self, sensor_name1, sensor_name2, inplace=True):
         """Subtract the signal of one sensor from another.
@@ -356,10 +362,9 @@ class SurfaceBasedExperiment:
         for sensor in sensor_indices:
 
             # Start - Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' aligned' if use_new_names else self.sensor_names[sensor]
-
-            if new_sensor_name in self.sensor_names and not inplace:
-                new_sensor_name += ' rep'
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' aligned')
             # End of - Determine the new sensor name
 
             # Create a copy of the list
@@ -700,9 +705,9 @@ class SurfaceBasedExperiment:
             ys = copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' inter-step corr.' if use_new_names else self.sensor_names[sensor]
-
-            new_sensor_name = new_sensor_name + ' rep' if new_sensor_name in self.sensor_names and not inplace else new_sensor_name
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' inter-step corr.')
 
             for diss_step_index in dissociation_steps_indices:
 
@@ -733,7 +738,7 @@ class SurfaceBasedExperiment:
 
                 self.xs.append(self.xs[sensor])
                 self.ys.append(ys)
-                self.sensor_names.append(self.sensor_names[sensor] + ' inter-step corr.')
+                self.sensor_names.append(new_sensor_name)
 
                 # Add the new sensor name to the ligand conc df
                 previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == self.sensor_names[sensor]]
@@ -795,10 +800,9 @@ class SurfaceBasedExperiment:
             ys = copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' diss. aligned' if use_new_names else self.sensor_names[sensor]
-
-            if new_sensor_name in self.sensor_names and not inplace:
-                new_sensor_name += ' rep'
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' diss. aligned')
 
             for diss_step_index in dissociation_steps_indices:
 
@@ -829,7 +833,7 @@ class SurfaceBasedExperiment:
 
                 self.xs.append(self.xs[sensor])
                 self.ys.append(ys)
-                self.sensor_names.append(self.sensor_names[sensor] + ' diss. aligned')
+                self.sensor_names.append(new_sensor_name)
 
                 # Add the new sensor name to the ligand conc df
                 previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == self.sensor_names[sensor]]
