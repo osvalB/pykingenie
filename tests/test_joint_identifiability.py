@@ -158,3 +158,31 @@ def test_sck_carryover_with_shared_scale_keeps_repeated_endpoints_informative():
     fitter = series([0.3] * 3, gap=90, trim_time=61, linked=True)
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
     np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=1e-4)
+
+
+@pytest.mark.parametrize("noise", [0., .01])
+def test_two_endpoint_conditions_cannot_constrain_both_rates_and_amplitude(noise):
+    """Duplicate doses add precision, but no independent decay measurement."""
+    fitter = series([.1, .1, 1., 1.], gap=61, trim_time=61)
+    rng = np.random.default_rng(42)
+    for signal in fitter.disso_lst:
+        signal += rng.normal(0., noise, size=signal.size)
+    with pytest.raises(ValueError, match="both Kd and k_off"):
+        fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+
+
+def test_free_start_time_requires_more_than_two_wash_amplitudes():
+    """A long wash estimates k_off but cannot fix the start of association."""
+    fitter = series([.1, 1.], gap=180, trim_time=61)
+    with pytest.raises(ValueError, match="start times"):
+        fitter.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=1e-4)
+
+
+def test_joint_rank_checked_again_after_each_omission():
+    """Three doses support free t0 while each two-dose subset does not."""
+    fitter = series([.1, .3, 1.], gap=180, trim_time=61)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False, calc_loo=True)
+    assert fitter.params is not None
+    assert fitter.Kd_loo == fitter.k_off_loo == []

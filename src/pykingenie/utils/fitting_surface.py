@@ -1499,6 +1499,38 @@ def _check_joint_affinity(concentrations, times, groups, initial_states):
     )
 
 
+def _check_joint_rate_rank(jacobian, concentrations, times, n_t0s, n_params):
+    """Require two rate directions after accounting for fitted Smax and t0.
+
+    A single post-switch sample need not identify a decay, and an unknown
+    start time can absorb a change in affinity. Probe the actual retained
+    design with the analytical Jacobian, including linked starting states.
+    Use representative rates independent of the optimizer seed so that a
+    saturated starting guess cannot rule out an informative experiment.
+    """
+    dose_scale = max(concentrations)
+    time_scale = max(t[-1] for t in times)
+    probe = np.ones(n_params)
+    probe[2:2 + n_t0s] = 0.
+    # Retry at another point to avoid a coincidental dependence (for
+    # instance, a nonzero initial response equal to a trial equilibrium).
+    for factor in (1., 0.4):
+        probe[:2] = dose_scale * factor, factor / time_scale
+        jac = jacobian(1, *probe)
+        # Normalize nonempty columns to make the test independent of units.
+        norms = np.linalg.norm(jac, axis=0)
+        jac /= np.where(norms > 0, norms, 1.)
+        nuisance = np.linalg.matrix_rank(jac[:, 2:], tol=1e-10)
+        if np.linalg.matrix_rank(jac, tol=1e-10) == nuisance + 2:
+            return
+
+    raise _UnidentifiableAssociation(
+        "The retained observations cannot distinguish both Kd and k_off "
+        "from Smax and any fitted start times. Retain more distinct samples "
+        "or fix t0 if its value is known."
+    )
+
+
 def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
                                  disso_signal_lst, disso_time_lst,
                                  initial_parameters, low_bounds, high_bounds,
@@ -1788,6 +1820,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             _check_joint_affinity(analyte_conc_lst, retained_assoc, groups, initial_states)
         else:
             _check_association_doses(analyte_conc_lst, retained_assoc, None, links, dissociation_end, groups)
+
+        _check_joint_rate_rank(_jac_points(jac_fx, mask), analyte_conc_lst, t_rel_assoc,
+                               n_t0s, len(initial_parameters))
 
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
