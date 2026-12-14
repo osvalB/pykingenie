@@ -11,6 +11,20 @@ def _hash_array(digest, value):
     digest.update(array.tobytes())
 
 
+def surface_seed_fingerprint(fitter):
+    """Identify the observations used for cached steady-state and Smax guesses.
+
+    The dissociation seed is estimated afresh for each fit. Its timestamps
+    and signals can be incomplete and are validated by that estimator.
+    """
+    digest = hashlib.sha256()
+    for values in (fitter.lig_conc_lst, fitter.smax_id, fitter.is_single_cycle):
+        _hash_array(digest, values)
+    for signal in fitter.assoc_lst:
+        _hash_array(digest, signal)
+    return digest.hexdigest()
+
+
 def fitting_data_fingerprint(fitter):
     """Identify numeric inputs, including trace order, Smax grouping and trimming.
 
