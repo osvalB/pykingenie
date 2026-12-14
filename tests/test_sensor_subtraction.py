@@ -48,11 +48,15 @@ def test_timestamp_tolerance_only_absorbs_roundoff():
     assert_unchanged(exp, before)
 
 
-def test_unknown_later_sensor_cancels_whole_request():
+@pytest.mark.parametrize("targets, reference, missing", [
+    (["A1", "X1"], "H1", "X1"),
+    (["A1", "B1"], "X2", "X2"),
+])
+def test_unknown_sensor_cancels_whole_request(targets, reference, missing):
     exp = load_mck()
     before = deepcopy(exp)
-    with pytest.raises(ValueError, match="unknown"):
-        exp.subtraction(["A1", "unknown"], "H1")
+    with pytest.raises(ValueError, match=f"Unknown sensor '{missing}'"):
+        exp.subtraction(targets, reference)
     assert_unchanged(exp, before)
 
 

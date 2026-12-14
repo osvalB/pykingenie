@@ -148,6 +148,8 @@ class SurfaceBasedExperiment:
         
         Raises
         ------
+        ValueError
+            If the target or reference sensor name is unknown.
         RuntimeError
             If no traces are loaded or if sensors are incompatible.
         """
@@ -175,6 +177,13 @@ class SurfaceBasedExperiment:
             differences.append(np.subtract(y, ref_y))
         return differences
 
+    def _subtraction_sensor_index(self, name):
+        """Identify a missing sensor by name on every supported Python version."""
+        try:
+            return self.sensor_names.index(name)
+        except ValueError:
+            raise ValueError(f"Unknown sensor {name!r} for subtraction") from None
+
     def _subtract_sensor_pairs(self, pairs, inplace):
         """Prepare every pair from the original traces before publishing any results."""
         if not self.traces_loaded:
@@ -182,8 +191,8 @@ class SurfaceBasedExperiment:
 
         pending = []
         for name, ref_name in pairs:
-            target = self.sensor_names.index(name)
-            reference = self.sensor_names.index(ref_name)
+            target = self._subtraction_sensor_index(name)
+            reference = self._subtraction_sensor_index(ref_name)
             signals = self._sensor_difference(target, reference)
             pending.append((target, name, ref_name, signals))
 
