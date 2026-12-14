@@ -163,6 +163,12 @@ class SurfaceBasedExperiment:
 
         self._subtract_sensor_pairs([(sensor_name1, sensor_name2)], inplace)
 
+    @classmethod
+    def _interpolate_reference(cls, x, ref_x, ref_y, location):
+        """Evaluate one reference phase at the target times with bounded edge extension."""
+        weights = cls._reference_weights(x, ref_x, location)
+        return cls._apply_reference_weights(ref_y, weights, location)
+
     @staticmethod
     def _reference_weights(x, ref_x, location):
         """Validate bounded interpolation and return reference segments and weights."""
@@ -195,12 +201,6 @@ class SurfaceBasedExperiment:
             raise RuntimeError(f"Incompatible sampling times for {location} (nonfinite reference data)")
         left, weight = weights
         return ref_y[left] + weight * (ref_y[left + 1] - ref_y[left])
-
-    @classmethod
-    def _interpolate_reference(cls, x, ref_x, ref_y, location):
-        """Evaluate one reference phase at the target times with bounded edge extension."""
-        weights = cls._reference_weights(x, ref_x, location)
-        return cls._apply_reference_weights(ref_y, weights, location)
 
     def _sensor_difference(self, target, reference):
         """Validate each phase and subtract the reference on the target time grid."""
