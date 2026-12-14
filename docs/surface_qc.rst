@@ -563,6 +563,50 @@ Both thresholds are percentages and must satisfy
 ``check_loo_robustness()`` for a single call. When ``posterror_qc=False``,
 the check returns an empty dictionary.
 
+Checking LOO influence
+~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``check_loo_influence()`` to find the curve whose omission changes each
+fitted parameter the most. The check reads saved LOO results for the
+active surface kinetic fit. It leaves the fit and its QC verdict unchanged.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   for name, result in analysis.check_loo_influence().items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       print(result["omissions"])
+
+For each comparison, divide the larger of the full-fit and LOO estimates
+by the smaller. For example, if the full-fit Kd is 10 nM, omitting a curve
+that changes Kd to 40 nM or 2.5 nM gives the same 4-fold change.
+
+The largest fold change determines the parameter verdict.
+
+* Below 3-fold, the parameter passes.
+* From 3-fold through 6-fold, including both endpoints, it warns.
+* Above 6-fold, a primary parameter fails and a secondary parameter warns.
+
+The overall verdict follows the most severe parameter verdict. The roles
+and exclusions follow the LOO robustness table above. Each Ktr group is
+evaluated independently. Only positive, finite estimates from informative
+refits can be compared with a positive, finite full-fit estimate. One
+usable comparison is enough to assess influence. Use ``check_loo_coverage()``
+to assess the number of refits. A parameter with no usable comparisons
+warns, as does a fit with no recorded LOO omissions.
+
+The ``parameters`` table shows the full-fit and LOO estimates, usable refit
+count, maximum fold change, omitted trace, concentration, cycle, Smax
+group and verdict. In a tie, the first recorded maximum appears in the
+summary. The ``omissions`` table lists every usable comparison and its flag.
+
+Set ``loo_influence_warn`` and ``loo_influence_fail`` in ``PostErrorQCConfig``,
+through ``analysis.set_posterror_qc()``, or for one call to
+``check_loo_influence()``. Use fold ratios satisfying
+``1 <= loo_influence_warn < loo_influence_fail``. Disabling post-error QC
+returns an empty dictionary.
+
 RSS profile diagnostics
 -----------------------
 

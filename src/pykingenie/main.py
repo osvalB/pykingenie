@@ -19,7 +19,8 @@ from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
-    inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_robustness, plateau_saturation, rss_precision,
+    inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_influence, loo_robustness,
+    plateau_saturation, rss_precision,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -206,7 +207,8 @@ class KineticsAnalyzer:
         """Update uncertainty checks without changing any fit or post-fit verdict.
 
         Pass a PostErrorQCConfig, True for defaults, or False to disable checks.
-        LOO thresholds use percentages and RSS interval widths use fold ratios.
+        LOO coverage and CV use percentages. LOO influence and RSS interval
+        widths use fold ratios.
         """
         self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
         return self._posterror_qc
@@ -1464,6 +1466,32 @@ class KineticsAnalyzer:
             Disabled post-error QC returns an empty dictionary.
         """
         return self._check_loo(loo_robustness, loo_cv_warn=loo_cv_warn, loo_cv_fail=loo_cv_fail)
+
+    def check_loo_influence(self, *, loo_influence_warn=None, loo_influence_fail=None):
+        """Find the omitted curve that changes each kinetic parameter the most.
+
+        Compare each positive, finite, informative LOO estimate with the full
+        fit by dividing the larger value by the smaller. Use the largest
+        ratio for each parameter. This check reads saved results without refitting.
+
+        Parameters
+        ----------
+        loo_influence_warn, loo_influence_fail : float, optional
+            Per-call fold thresholds. By default, changes below 3-fold pass,
+            3-fold through 6-fold warn, and larger changes fail for primary
+            parameters or warn for secondary parameters.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons, a
+            ``parameters`` table with the most influential omission for each
+            parameter, and an ``omissions`` table with all usable comparisons.
+            Missing comparisons warn. Disabled post-error QC returns an
+            empty dictionary.
+        """
+        return self._check_loo(loo_influence, loo_influence_warn=loo_influence_warn,
+                               loo_influence_fail=loo_influence_fail)
 
     def _check_loo(self, check, **overrides):
         """Apply an uncertainty check to the saved refits of active kinetic fits."""
