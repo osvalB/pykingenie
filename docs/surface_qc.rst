@@ -442,6 +442,52 @@ The summary applies the following rules.
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
+Checking LOO coverage
+~~~~~~~~~~~~~~~~~~~~~
+
+Call ``check_loo_coverage()`` to see how often each rate or affinity has a
+usable estimate. For example, two similar estimates out of ten omissions
+can give a low CV while coverage is only 20%. The check reads the active
+surface kinetic fit's saved LOO results without running any refits.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   for name, result in analysis.check_loo_coverage().items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       print(result["omissions"])
+
+Coverage is 100 times the number of finite, informative estimates divided
+by the number of eligible omissions for that parameter. The default rules
+apply in this order.
+
+* If LOO details are absent or empty, the fit receives ``warn``. A parameter
+  with no eligible omissions also receives ``warn``.
+* With eligible omissions, fewer than two valid estimates always gives
+  ``fail``, even for one valid estimate out of one.
+* Below 40% gives ``fail``. From 40% through 75%, including both boundaries,
+  the result is ``warn``. Above 75% gives ``pass``.
+
+Failed, insufficient and uninformative omissions count against coverage.
+A non-finite estimate affects only its own parameter. If an omission
+removes an entire Smax group, exclude it only from that group's Ktr
+denominator. Fully trimmed dissociation traces have no omission row.
+
+The ``parameters`` table reports the role, full-fit value, valid and eligible
+counts, percentage, flag and reason. The ``omissions`` table has one row
+for each missing or uninformative estimate from an eligible omission,
+with parameter, trace, concentration, cycle, group, status and reason.
+Coverage uses the same roles and exclusions as LOO robustness below.
+A primary failure fails the fit. Secondary failures contribute at most a
+warning. Neither check changes the post-fit verdict.
+
+Set ``loo_coverage_pass`` and ``loo_coverage_fail`` in ``PostErrorQCConfig``,
+through ``analysis.set_posterror_qc()``, or for one call to
+``check_loo_coverage()``. Both are percentages and must satisfy
+``0 <= loo_coverage_fail < loo_coverage_pass < 100``. Disabling post-error
+QC returns an empty dictionary.
+
 Checking LOO robustness
 ~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -126,6 +126,10 @@ def test_single_cycle_loo_covers_true_parameters(case):
     qc = result["parameters"].set_index("Parameter")
     excluded = {"fraction_site1", "Signal ratio (AL/ALint)"}
     assert set(qc.index) == set(fitter.df_fit_loo.columns) - excluded
+    coverage = analyzer.check_loo_coverage()[case]
+    assert coverage["flag"] == "pass" and coverage["omissions"].empty
+    assert coverage["parameters"]["Parameter"].tolist() == qc.index.tolist()
+    assert coverage["parameters"]["Coverage (%)"].eq(100).all()
 
     for label, truth in spec['expected'].items():
         fitted = float(fitted_parameters[label])

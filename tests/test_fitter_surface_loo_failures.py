@@ -184,10 +184,15 @@ def test_loo_needs_two_informative_omissions_and_preserves_fit_and_qc(region, le
     assert analyzer.postfit_qc_results["sample"] is verdict
     assert len(fitter.k_off_loo) == n_refits
     details = fitter.df_fit_loo_details
+    coverage = analyzer.check_loo_coverage()["sample"]
     if len(lengths) == 1:
+        assert coverage["flag"] == "warn" and coverage["parameters"].empty
         assert details.empty and "k_off [1/s]" in details
     else:
         assert details["Trace"].tolist() == list(range(1, len(lengths) + 1))
+        assert coverage["flag"] == ("fail" if lengths.count(120) < 2 else "warn")
+        assert coverage["parameters"].at[0, "Eligible refits"] == len(lengths)
+        assert coverage["omissions"].at[0, "Status"] == "uninformative"
         assert details.at[0, "Status"] == "uninformative"
         assert details.at[0, "k_off [1/s]"] == fitter.k_off_loo[0]
         if lengths.count(120) == 1:
@@ -236,6 +241,10 @@ def test_mass_transport_keeps_shared_estimates_with_one_refit_per_group():
     np.testing.assert_allclose(details[fitter.df_fit_loo.columns[-2:]],
                                [[np.nan, 0.6], [0.3, np.nan]], rtol=0.05)
     assert saved["df_fit_loo_details"].equals(details)
+    coverage = analyzer.check_loo_coverage()["sample"]
+    assert coverage["flag"] == "warn" and coverage["omissions"].empty
+    assert coverage["parameters"]["Eligible refits"].tolist() == [2, 2, 1, 1]
+    assert coverage["parameters"]["Flag"].tolist() == ["pass", "pass", "fail", "fail"]
     assert saved["ktr_loo"] == fitter.ktr_loo
     assert np.isnan(saved["ktr_loo_stds"]).all()
 

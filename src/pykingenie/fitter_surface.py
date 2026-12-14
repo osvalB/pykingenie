@@ -3,6 +3,7 @@
 
 import itertools
 import copy
+from collections import Counter
 from functools import partial, wraps
 
 import numpy as np
@@ -3520,13 +3521,30 @@ class KineticsFitter(KineticsFitterGeneral):
             ratio = params[3] / params[2] if params[2] else np.nan
             yield '(Derived) Kd2 [signal]', 'secondary', ratio
 
-    def _loo_cv_inputs(self):
-        """Yield the estimates and refit statistics for each LOO parameter."""
+    def _loo_parameter_refits(self):
+        """Identify finite, informative refits separately for each parameter."""
         details = self.df_fit_loo_details
         # A non-finite result in a different parameter does not invalidate this one.
         informative = details['Status'].isin(['success', 'non_finite'])
         for label, role, value in self._posterror_parameters():
-            yield label, role, value, _loo_statistics(details[label], informative)
+            yield label, role, value, informative & np.isfinite(details[label])
+
+    def _loo_cv_inputs(self):
+        """Yield the estimates and refit statistics for each LOO parameter."""
+        for label, role, value, valid in self._loo_parameter_refits():
+            yield label, role, value, _loo_statistics(self.df_fit_loo_details[label], valid)
+
+    def _loo_coverage_inputs(self):
+        """Yield eligible omission counts and the rows missing a valid estimate."""
+        details = self.df_fit_loo_details
+        # Omitting the only curve in a group removes just that group's Ktr.
+        singletons = {_ktr_column(g): g for g, n in Counter(self.smax_id).items() if n == 1}
+        for label, role, value, valid in self._loo_parameter_refits():
+            if label in singletons:
+                eligible = details['Smax_ID'].ne(singletons[label])
+                yield label, role, value, int(eligible.sum()), details.loc[eligible & ~valid]
+            else:
+                yield label, role, value, len(details), details.loc[~valid]
 
     def calc_leave_one_out_errors(self):
         """Calculate leave-one-out estimates for the currently fitted model.
