@@ -1217,8 +1217,10 @@ class KineticsAnalyzer:
             Whether to fit sigma (cooperativity) for the two_to_one model.
             Ignored for one_to_one and one_to_one_if models. Default is False.
         fixed_t0 : bool, optional
-            Whether to fix t0 for association/dissociation fitting. Used by
-            the heterogeneous ligand and bivalent analyte models. Default is True.
+            Fix the association time offset at zero by default. Set False
+            to fit one offset per Smax group in joint 1:1, mass transport,
+            2:1, heterogeneous ligand and bivalent analyte fits. Induced-fit
+            and single-phase models keep their fixed timing.
         Kd1_values : list, optional
             Candidate Kd1 values for the heterogeneous ligand grid search.
         Kd2_values : list, optional
@@ -1288,10 +1290,10 @@ class KineticsAnalyzer:
             try:
 
                 if fitting_model == 'one_to_one' and fitting_region == 'association_dissociation':
-                    kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax)
+                    kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0)
 
                 if fitting_model == 'one_to_one_mtl' and fitting_region == 'association_dissociation':
-                    kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fit_ktr=True)
+                    kf.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=True)
 
                 if fitting_model == 'one_to_one' and fitting_region == 'association':
                     kf.fit_one_site_association(shared_smax=shared_smax)
@@ -1304,7 +1306,7 @@ class KineticsAnalyzer:
                                                        fit_signal_ratio=fit_signal_ratio)
 
                 if fitting_model == 'two_to_one' and fitting_region == 'association_dissociation':
-                    kf.fit_two_site_assoc_and_disso(shared_smax=shared_smax, fit_sigma=fit_sigma)
+                    kf.fit_two_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_sigma=fit_sigma)
 
                 if fitting_model in heterogeneous_ligand_models and fitting_region == 'association_dissociation':
                     kf.fit_two_site_heterogeneous_ligand_assoc_and_disso(
