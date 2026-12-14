@@ -834,7 +834,11 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.get_steady_state()
 
-        ligand_values = np.array(self.lig_conc_lst_per_id[0], dtype=float)
+        # Shared affinities need a dose scale independent of Smax group order.
+        # Keep blanks in the fit, but do not use them to seed log parameters.
+        _check_steady_state_doses(self.lig_conc_lst_per_id, amplitudes=1, shared=3)
+        doses = np.asarray(self.lig_conc_lst, dtype=float)
+        ligand_values = doses[np.isfinite(doses) & (doses > 0)]
         Kd_init = np.median(ligand_values)
         kd_min = np.min(ligand_values) / 1e3
         kd_max = np.max(ligand_values) * 1e3
