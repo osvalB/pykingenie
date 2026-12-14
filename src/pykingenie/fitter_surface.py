@@ -1237,7 +1237,7 @@ class KineticsFitter(KineticsFitterGeneral):
         rel_error = _relative_standard_errors(fit, cov)
 
         df_error = pd.DataFrame({'Kd [µM]':   rel_error[0],
-                                 'k_off': rel_error[1],
+                                 'k_off [1/s]': rel_error[1],
                                  'Smax': rel_error[2:]})
 
         self.fit_params_kinetics       = df_fit
@@ -1474,7 +1474,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         s0 = np.full(len(self.disso_lst_subset), np.nan)
         s0[indices] = fit[1:]
-        self.fit_params_kinetics = pd.DataFrame({'k_off': self.k_off, 'S0': s0})
+        self.fit_params_kinetics = pd.DataFrame({'k_off [1/s]': self.k_off, 'S0': s0})
 
         rel_error = _relative_standard_errors(fit, cov)
         s0_error = np.full(len(s0), np.nan)
