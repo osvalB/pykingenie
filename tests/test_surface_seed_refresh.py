@@ -6,6 +6,8 @@ import pytest
 from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.signal_surface import one_site_association_analytical
 
+from .test_association_identifiability import KD, KOFF, SMAX, series
+
 
 def _fitter(scale=1.0, groups=None):
     time = np.arange(0.0, 501.0, 2.0)
@@ -94,3 +96,100 @@ def test_switching_from_single_cycle_drops_the_old_dose_median():
     fitter.lig_conc_lst = [2 * c for c in fitter.lig_conc_lst]
     start, _, _ = fitter.get_k_off_initial_guess()
     assert start[0] == np.median(fitter.lig_conc_lst)
+
+
+def _short_association(spike=False, **kwargs):
+    """Leave just two retained points in the last association."""
+    fit = series([0.1, 0.3, 1., 3., 0.6], trim_time=2., **kwargs)
+    fit.time_assoc_lst[-1] = fit.time_assoc_lst[-1][:6]
+    fit.assoc_lst[-1] = fit.assoc_lst[-1][:6]
+    elapsed = fit.time_disso_lst[-1] - fit.time_disso_lst[-1][0]
+    fit.time_disso_lst[-1] = fit.time_assoc_lst[-1][-1] + elapsed
+    fit.disso_lst[-1] = fit.assoc_lst[-1][-1] * np.exp(-KOFF * elapsed)
+    if spike:
+        fit.assoc_lst[-1][:4] = 40.
+    return fit
+
+
+@pytest.mark.parametrize("method", ["fit_one_site_association", "fit_one_site_assoc_and_disso"])
+@pytest.mark.parametrize("shared", [True, False])
+def test_partial_trim_keeps_spikes_out_of_kinetic_bounds(method, shared):
+    clean, spike = _short_association(), _short_association(spike=True)
+    for fit in (clean, spike):
+        fit.get_steady_state()
+        getattr(fit, method)(shared_smax=shared)
+        np.testing.assert_allclose(fit.params[:2], [KD, KOFF], rtol=1e-5)
+        np.testing.assert_allclose(fit.params[2:], SMAX, rtol=1e-5)
+        assert len(fit.signal_assoc_fit[-1]) == 6
+        assert fit.signal_assoc_fit[-1][0] == pytest.approx(0.)
+    for name in ("p0", "low_bounds", "high_bounds", "params"):
+        np.testing.assert_allclose(getattr(clean, name), getattr(spike, name))
+    assert spike.signal_ss[0][-1] == 40.
+
+
+def test_steady_state_fit_cannot_reintroduce_trimmed_samples():
+    clean, spike = _short_association(), _short_association(spike=True)
+    for fit in (clean, spike):
+        fit.fit_steady_state_one_site()
+        kd_ss = fit.Kd_ss
+        fit.fit_one_site_assoc_and_disso()
+        assert fit.Kd_ss == kd_ss
+        np.testing.assert_allclose(fit.params, [KD, KOFF, SMAX], rtol=1e-5)
+    assert clean.Kd_ss != spike.Kd_ss
+    for name in ("p0", "low_bounds", "high_bounds"):
+        np.testing.assert_allclose(getattr(clean, name), getattr(spike, name))
+
+
+def test_partial_trim_preserves_manual_settings():
+    fit = _short_association(spike=True)
+    fit.get_steady_state()
+    fit.Kd_ss = 0.25
+    fit.smax_guesses_unq = [7.]
+    fit.Smax_upper_bound_factor = 30
+    fit.fit_one_site_assoc_and_disso()
+    np.testing.assert_allclose(fit.p0[::2], [0.25, 7.])
+    assert fit.high_bounds[-1] == 210.
+
+
+def test_partial_trim_uses_retained_tail_for_each_group_and_new_trim_time():
+    fit = _short_association(spike=True, smax_id=[0, 0, 0, 0, 1])
+    fit.get_steady_state()
+    for trim, count in [(2., 2), (2.5, 1), (0., 6)]:
+        fit.trim_time = trim
+        expected = 1.5 * np.median(fit.assoc_lst[-1][-count:])
+        assert fit._kinetic_smax_guesses(True)[1] == pytest.approx(expected)
+        assert fit._kinetic_smax_guesses(False)[-1] == pytest.approx(expected)
+    assert fit.signal_ss[1] == [40.]
+
+
+def test_partial_trim_keeps_loo_and_rss_profiles_independent_of_spikes():
+    clean, spike = _short_association(), _short_association(spike=True)
+    for fit in (clean, spike):
+        fit.assoc_lst[0][-1] += 0.01  # Give the RSS profile a nonzero residual.
+        fit.fit_one_site_assoc_and_disso(calc_loo=True)
+        fit.calculate_ci95()
+    np.testing.assert_allclose(clean.Kd_loo, spike.Kd_loo)
+    np.testing.assert_allclose(clean.k_off_loo, spike.k_off_loo)
+    limits = ["95% CI lower", "95% CI upper"]
+    expected = clean.fit_params_kinetics_ci95[limits]
+    assert np.isfinite(expected.to_numpy()).all()
+    np.testing.assert_allclose(expected, spike.fit_params_kinetics_ci95[limits])
+
+
+def test_trimmed_group_uses_retained_wash_when_no_association_remains():
+    fit = _short_association(spike=True, smax_id=[0, 0, 0, 0, 1])
+    fit.trim_time = 3.
+    fit.disso_lst[-1][0] = 1e4
+    fit.get_steady_state()
+    time = fit.time_disso_lst[-1]
+    retained = fit.disso_lst[-1][time - time[0] >= fit.trim_time]
+    assert fit._kinetic_smax_guesses(True)[1] == pytest.approx(1.5 * retained.max())
+
+
+def test_partial_trim_keeps_mass_transport_grid_independent_of_spikes():
+    clean, spike = _short_association(), _short_association(spike=True)
+    for fit in (clean, spike):
+        fit.fit_one_site_assoc_and_disso(fit_ktr=True)
+    np.testing.assert_allclose(clean.p0, spike.p0)
+    np.testing.assert_allclose(clean._mtl_start_candidates(clean.p0, True),
+                               spike._mtl_start_candidates(spike.p0, True))

@@ -106,6 +106,15 @@ alignment change those arrays and can change the flags. For example, aligning
 dissociation to the association endpoint can remove a loss that occurred before
 the first dissociation sample.
 
+Kinetic fitting sets the initial Smax for each group to 1.5 times the
+largest association median in that group. Each median uses the last ten
+retained samples, or all retained samples if fewer remain. If
+trimming overlaps the window used for steady-state fitting, the kinetic
+fit uses the median positive concentration for its initial Kd and the
+default Smax upper-bound factor. Explicit overrides still apply.
+Steady-state fitting keeps its original measurements, and kinetic models
+keep the original start time of each phase.
+
 The thresholds below are the defaults used by ``classify_fittings()``. Unless
 otherwise stated, a check uses the highest stored concentration, including every
 replicate tied at that concentration. For a time window such as 75–95%, use the
