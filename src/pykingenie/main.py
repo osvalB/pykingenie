@@ -1426,7 +1426,9 @@ class KineticsAnalyzer:
         fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
         Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
         If any fitted parameter touches a bound, every RSS interval endpoint
-        in that fit's fit_params_kinetics_ci95 table is NaN.
+        in that fit's fit_params_kinetics_ci95 table is NaN. Inspect
+        ``df_fit_ci95_details`` on the fitter for per-endpoint status,
+        reasons and the bound factors attempted during profiling.
         """
         for kf in self.fittings.values():
 

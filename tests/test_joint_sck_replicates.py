@@ -370,6 +370,13 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
 
     assert trials
     ci = fitter.fit_params_kinetics_ci95
+    details = fitter.df_fit_ci95_details
+    assert details[ci.columns].equals(ci)
+    for side in ("Lower", "Upper"):
+        resolved = details[f"{side} status"].eq("resolved")
+        assert resolved.equals(ci[f"95% CI {side.lower()}"].notna())
+        assert details[f"{side} reason"].isna().equals(resolved)
+    assert fitter.fit_results[fitter.active_fit_result]["df_fit_ci95_details"].equals(details)
     assert np.isfinite(ci[["95% CI lower", "95% CI upper"]]).any().any()
     assert fitter.fit_results[fitter.active_fit_result]["fit_params_kinetics_ci95"].equals(ci)
 
