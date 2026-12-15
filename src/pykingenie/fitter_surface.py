@@ -2442,9 +2442,16 @@ class KineticsFitter(KineticsFitterGeneral):
         See ode_bivalent_analyte in utils.signal_surface for the rate equations.
 
         Both bound states give the same signal per analyte (signal = AL + AL2), and
-        Rmax is the signal with one analyte on every ligand. k_a2 and Kd2 are in the
-        units of the data (signal: RU for SPR, nm for BLI), so they depend on the
-        ligand density and are not comparable between instruments.
+        Rmax is the signal with one analyte on every ligand. Kd1 is in µM.
+        The second arm binds a surface ligand, so k_a2 has units of
+        1/(signal·s) and the reported ``Kd2 = k_d2 / k_a2`` has signal units
+        (RU for SPR or nm for BLI). Both depend on the signal scale.
+        Consider ligand density and calibration when comparing surfaces.
+
+        The model uses the per-arm dissociation rate k_d2. Either arm can
+        detach from AL2, so the rate constant for AL2 to AL is ``2 * k_d2``.
+        At equilibrium for this step, ``AL * free_ligand / AL2 = 2 * Kd2``,
+        where ``free_ligand = Rmax - AL - 2 * AL2`` in signal units.
 
         Avidity slows the observed dissociation, so the one-to-one fit underestimates
         k_off1, but its association rate approximates 2 * k_on1. A grid search on
@@ -2757,8 +2764,10 @@ class KineticsFitter(KineticsFitterGeneral):
             Mass-transport fits report one Ktr interval per Smax group in group
             order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
             when fitted. Bivalent-analyte fits report the four fitted kinetic
-            parameters and the derived second-arm Kd2. Unresolved endpoints are
-            NaN. Unsupported fits get an empty table.
+            parameters and the derived per-arm ratio ``Kd2 = k_d2 / k_a2`` in
+            signal units. Each trial fixes this ratio by enforcing
+            ``k_d2 = Kd2 * k_a2`` within both rate bounds. Unresolved endpoints
+            are NaN. Unsupported fits get an empty table.
 
         Raises
         ------

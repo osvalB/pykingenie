@@ -1828,7 +1828,9 @@ def ode_bivalent_analyte(t, x, ka1, kd1, ka2, kd2, a_conc, Rmax):
     ka2 : float
         Association rate constant of the second arm, 1/(signal·s).
     kd2 : float
-        Dissociation rate constant of the second arm, 1/s.
+        Per-arm dissociation rate constant, 1/s. Either arm can detach from
+        AL2, giving a loss term of ``2 * kd2 * x2``. The fitted table reports
+        ``Kd2 = kd2 / ka2`` in signal units.
     a_conc : float
         Analyte concentration, µM (0 during dissociation).
     Rmax : float
