@@ -802,8 +802,8 @@ class KineticsAnalyzer:
               Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
               the step is too short or its start signal is not positive) and Above
               threshold (bool). The start and end signals are the medians of up to
-              5 measured points at each end, after trim_time and removal of
-              nonfinite responses.
+              5 measured points at each end, using only finite time-response
+              pairs after trim_time.
 
         Raises
         ------

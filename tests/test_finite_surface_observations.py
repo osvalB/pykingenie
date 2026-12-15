@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pykingenie import KineticsAnalyzer, SurfaceCsvExperiment
+from pykingenie import KineticsAnalyzer, KineticsFitter, SurfaceCsvExperiment
 from pykingenie.utils.fit_results import saved_fit_residuals
 
 from .test_dissociation_fraction import decay, fitter as dissociation_fitter
@@ -178,3 +178,36 @@ def test_missing_response_omission_excluded_from_multiple_rate_refits():
     assert len(fit.k_off_loo) == 3
     assert fit.k_off_loo_mean == pytest.approx(np.mean(fit.k_off_loo[1:]))
     assert fit.k_off_loo_std == pytest.approx(np.std(fit.k_off_loo[1:]))
+
+
+@pytest.mark.parametrize("missing", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("trim", [0, 1])
+def test_dissociation_fraction_ignores_unpaired_endpoints(missing, trim):
+    time = np.arange(50.)
+    signal = np.exp(-0.00115 * time)
+    clock = time + 50
+    clock[-1] = missing
+    fit = KineticsFitter([time], [1 - np.exp(-0.1 * time)], [1.], [clock], [signal], trim_time=trim)
+    ka = KineticsAnalyzer()
+    ka.add_fitting(fit, "sample")
+
+    # At zero trim counting the unmatched endpoint would move the loss above 5%.
+    expected = 1 - signal[-4] / signal[trim + 2]
+    for fitted in (False, True):
+        if fitted:
+            fit.fit_one_site_dissociation()
+        result = ka.check_dissociation_fraction()["sample"]
+        assert result["curves"].at[0, "Dissociated fraction"] == pytest.approx(expected)
+        assert result["flag"] == "warn"
+    assert ka.classify_kinetics_fits()["sample"]["flag"] == "warn"
+    assert ka.check_kinetics_fit_rmse()["sample"]["traces"]["Fitted points"].item() == 49 - trim
+
+
+def test_dissociation_fraction_needs_two_finite_pairs_at_highest_dose():
+    fit = dissociation_fitter(decay(0.3), np.array([1., 0.5]))
+    fit.time_disso_lst[1] = np.array([0., np.nan])
+    ka = KineticsAnalyzer()
+    ka.add_fitting(fit, "sample")
+    result = ka.check_dissociation_fraction()["sample"]
+    assert result["flag"] == "not_evaluated"
+    assert np.isnan(result["curves"].at[1, "Dissociated fraction"])

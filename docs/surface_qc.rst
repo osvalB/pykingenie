@@ -561,8 +561,8 @@ with only one scored curve use the one-scored-curve rule.
 Dissociation fraction and parameter bounds
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* **Dissociation fraction.** Use the measured dissociation after removing
-  samples excluded by ``trim_time`` and all nonfinite responses. Let
+* **Dissociation fraction.** After applying ``trim_time``, keep only samples
+  with both a finite timestamp and a finite response. Let
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and

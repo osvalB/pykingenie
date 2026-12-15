@@ -513,14 +513,17 @@ class KineticsFitter(KineticsFitterGeneral):
         if self.active_fit_result is not None and hasattr(self, 'disso_lst_subset'):
             self.validate_fit_result()
         signals = getattr(self, 'disso_lst_subset', self.disso_lst)
-        signals = [] if signals is None else signals
         times = getattr(self, 'time_disso_lst_subset', self.time_disso_lst)
-        masks = trim_masks(times, self.trim_time) or [slice(None)] * len(signals)
 
         rows = []
-        for conc, signal, mask in zip(self.lig_conc_lst, signals, masks):
-            y = np.asarray(signal, dtype=float)[mask]
-            y = y[np.isfinite(y)]
+        doses = self.lig_conc_lst if signals is not None and len(signals) else ()
+        for i, conc in enumerate(doses):
+            time = times[i] if times is not None and i < len(times) else None
+            signal = signals[i] if i < len(signals) else None
+            if time is None or signal is None or not len(time) or not len(signal):
+                y = np.empty(0)
+            else:
+                y = np.asarray(signal, dtype=float)[observed_mask(time, signal, self.trim_time)]
             n = min(npoints, len(y) // 2)
             start, end = (np.median(y[:n]), np.median(y[-n:])) if n > 0 else (np.nan, np.nan)
             rows.append((len(rows) + 1, conc, start, end, (start - end) / start if start > 0 else np.nan))
