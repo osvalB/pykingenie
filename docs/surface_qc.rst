@@ -77,6 +77,15 @@ starting estimates before calculating intervals. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
+In joint MCK and SCK fits, a recorded association-to-dissociation switch
+is used when it lies between the last association sample and the first
+dissociation sample, inclusive. The association model advances the bound
+state to that time. Dissociation starts from that state and runs for the
+elapsed time before the first dissociation observation. The fit, RSS profiles
+and leave-one-out refits score only measured points. If the switch time is
+unavailable or outside that interval, the last association prediction starts
+the dissociation at its first sample.
+
 For independent injections and the first injection of each SCK cycle,
 an empty surface has zero response at the recorded injection start. The
 first measurement may already show binding. When the start is available
@@ -90,15 +99,6 @@ For example, if injection starts at 20 s and the first reading is at
 wash starts at 50 s, the association has lasted 30 s in total. Only
 measured, untrimmed points contribute to the residuals. The time offset
 is fixed by the acquisition clock and adds no fitted parameter.
-
-In joint MCK and SCK fits, a recorded association-to-dissociation switch
-is used when it lies between the last association sample and the first
-dissociation sample, inclusive. The association model advances the bound
-state to that time. Dissociation starts from that state and runs for the
-elapsed time before the first dissociation observation. The fit, RSS profiles
-and leave-one-out refits score only measured points. If the switch time is
-unavailable or outside that interval, the last association prediction starts
-the dissociation at its first sample.
 
 For direct calls to ``KineticsFitter``, supply ``association_delays`` in
 seconds, one value per trace. Set it to zero for linked injections and
