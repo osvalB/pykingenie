@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
-from pykingenie.utils import plotting_xy
+from pykingenie.utils import fitting_surface, plotting_xy
 from pykingenie.utils.quality_checks import has_rising_dissociation, successive_noise
 from pykingenie.utils.plotting import plot_steady_state
 from pykingenie.utils.signal_surface import (
@@ -373,6 +373,7 @@ def test_one_to_one_recovers_a_small_local_smax_in_a_group(model, region, small_
     assert fitter.Kd == pytest.approx(kd, rel=0.01)
     assert fitter.k_off == pytest.approx(koff, rel=0.01)
     np.testing.assert_allclose(fitter.Smax, local_smax, rtol=0.01)
+    assert np.isfinite(fitter.fit_params_kinetics_error.Smax).all()
     assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
 
     fitter.calculate_ci95()
@@ -384,6 +385,45 @@ def test_one_to_one_recovers_a_small_local_smax_in_a_group(model, region, small_
         parameters.append(estimated_ktr)
     assert (ci["95% CI lower"] < parameters).all()
     assert (ci["95% CI upper"] > parameters).all()
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize("mode", ["association", "joint", "transport"])
+def test_unresolved_local_smax_keeps_the_fit_and_loses_only_its_covariance(mode):
+    kd, koff, ktr = 0.3, 0.02, 0.2
+    ta, td = np.arange(51.), np.arange(0., 90., 0.5)
+    doses = [0.1, 0.35, 1.4]
+    capacities = [5., 1. if mode == "association" else 1e-14, 5.]
+    assoc, disso = [], []
+    for dose, cap in zip(doses, capacities, strict=True):
+        if mode == "transport":
+            rise = one_site_mass_transport_association_analytical(ta, 0, dose, kd, koff, ktr, cap)
+            wash = one_site_mass_transport_dissociation_analytical(td, rise[-1], kd, koff, ktr, cap)
+        else:
+            rise = one_site_association_analytical(ta, 0, cap, koff, kd, dose)
+            wash = rise[-1] * np.exp(-koff * td)
+        assoc.append(rise)
+        disso.append(wash)
+
+    # Nonzero RSS without moving the optimum. At t=0 every trace starts empty.
+    assoc[0][0] += 0.001
+    args = [assoc, [ta] * 3, doses]
+    opts = dict(smax_idx=[0] * 3, shared_smax=False)
+    if mode == "association":
+        # Linear Smax stays observable at tiny values. Keep only t=0 for trace 2.
+        solver = fitting_surface.fit_one_site_association
+        opts["mask_lst"] = [ta >= 0, ta == 0, ta >= 0]
+    else:
+        args.extend([disso, [td + 51.] * 3])
+        solver = (fitting_surface.fit_one_site_assoc_and_disso_ktr if mode == "transport"
+                  else fitting_surface.fit_one_site_assoc_and_disso)
+    p0 = [kd, koff] + ([ktr] if mode == "transport" else []) + capacities
+    params, cov, *_ = solver(*args, p0, [1e-16] * len(p0), [10.] * len(p0), **opts)
+    np.testing.assert_allclose(params, p0, rtol=1e-8, atol=0.)
+    assert np.isnan(cov[-2]).all() and np.isnan(cov[:, -2]).all()
+    retained = np.delete(np.delete(cov, -2, axis=0), -2, axis=1)
+    assert np.isfinite(retained).all()
+    assert (np.diag(retained) > 0).all()
 
 
 # Added with AI assistance.

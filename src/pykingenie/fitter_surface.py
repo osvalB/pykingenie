@@ -1164,6 +1164,8 @@ class KineticsFitter(KineticsFitterGeneral):
         ----------
         shared_smax : bool, optional
             Whether to share Smax across curves with the same Smax ID, default is True.
+            If the fit cannot resolve a local Smax, its fitted value is retained
+            and its standard error and correlations are reported as NaN.
         calc_loo : bool, optional
             Whether to calculate leave-one-out (LOO) estimates for Kd and k_off, default is False.
             
@@ -1569,6 +1571,8 @@ class KineticsFitter(KineticsFitterGeneral):
         ----------
         shared_smax : bool, optional
             Whether to share Smax across curves with the same Smax ID, default is True.
+            If the fit cannot resolve a local Smax, its fitted value is retained
+            and its standard error and correlations are reported as NaN.
         fixed_t0 : bool, optional
             Whether to fix the t0 parameter (time offset) during fitting, default is True.
         fit_ktr : bool, optional
