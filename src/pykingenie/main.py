@@ -18,6 +18,36 @@ from .utils.quality_checks import (
 from .solution_exp import SolutionBasedExp
 
 
+def _validate_explicit_cycles(data, cycles, assoc_times, disso_times):
+    """Reject overlapping injection windows on different sensors in one explicit cycle."""
+    selected = data["Select"] & (data["Concentration_micromolar"] > 0) & data["Cycle_ID"].notna()
+    latest = {}
+    for row in sorted(data.index[selected], key=lambda i: assoc_times[i][0]):
+        sample = data.at[row, "SampleID"]
+        sensor = data.at[row, "Sensor"]
+        experiment, cycle = cycles[row]
+        key = (sample, experiment, cycle)
+        start = assoc_times[row][0]
+        end = assoc_times[row][-1]
+        wash = disso_times[row]
+        if wash is not None and len(wash):
+            end = max(end, wash[-1])
+
+        # Retain the furthest end so a shorter trace cannot hide an overlap.
+        if key in latest:
+            previous_end, previous_sensor = latest[key]
+            if sensor != previous_sensor and start < previous_end:
+                raise ValueError(
+                    f"Cycle_ID {cycle} for sample {sample!r} in experiment {experiment!r} "
+                    f"has overlapping injections on sensors {previous_sensor!r} and {sensor!r}. "
+                    "Use a separate Cycle_ID for each independent sensor or omit Cycle_ID "
+                    "to infer cycles from the acquisition steps."
+                )
+            if end <= previous_end:
+                continue
+        latest[key] = (end, sensor)
+
+
 # Added with AI assistance.
 _PREFIT_MIN_SIGNAL_TO_NOISE = 30
 _PREFIT_MIN_ASSOCIATION_RISE_TO_NOISE = 25
@@ -332,8 +362,11 @@ class KineticsAnalyzer:
         df : pandas.DataFrame
             Experiment data with one row per injection. An optional
             ``Cycle_ID`` groups injections within an experiment independently
-            of ``Smax_ID``. When omitted, known single-cycle sequences are
-            identified from the sensor and acquisition steps.
+            of ``Smax_ID``. For a given sample and experiment, use distinct
+            cycle IDs for sensors whose selected positive-dose injections
+            overlap from association start through dissociation end. The
+            sensors may share a capacity. When ``Cycle_ID`` is omitted, the
+            sensor and acquisition steps identify known single-cycle sequences.
         trim_time : float, optional
             Seconds, from the start of each association and each dissociation,
             left out of the kinetic fits. For example, 1 leaves out the first
@@ -346,6 +379,12 @@ class KineticsAnalyzer:
         -------
         list
             List of messages about fitting creation.
+
+        Raises
+        ------
+        ValueError
+            If trim_time is negative or an explicit cycle ID combines
+            overlapping injections from different sensors.
         """
         # Edited with AI assistance: trim_time.
         if trim_time < 0:
@@ -420,6 +459,9 @@ class KineticsAnalyzer:
 
             time_diss_all.append(time_diss)
             time_assoc_all.append(time_assoc)
+
+        if 'Cycle_ID' in df.columns:
+            _validate_explicit_cycles(df, cycles_all, time_assoc_all, time_diss_all)
 
         # Find same samples with different experiment IDs
         unique_sample = df['SampleID'].unique()

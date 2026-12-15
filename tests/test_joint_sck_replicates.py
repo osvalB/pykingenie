@@ -152,6 +152,100 @@ def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case):
             assert np.sqrt(np.mean(difference**2)) < 0.002 * max(1, np.concatenate(measured).max())
 
 
+@pytest.mark.parametrize("shared_capacity", [False, True])
+def test_explicit_cycle_rejects_overlapping_sensors_before_storing_fits(tmp_path, shared_capacity):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = analyzer.combined_ligand_conc_df.copy()
+    data["Cycle_ID"] = 0
+    if shared_capacity:
+        data["Smax_ID"] = 7
+    # A valid sample comes first. A later error must not leave a partial update.
+    data.loc[data.Sensor == SENSORS[0], "SampleID"] = "other"
+    data = data.sample(frac=1, random_state=2).sort_values("SampleID")
+
+    with pytest.raises(ValueError, match="Cycle_ID 0 .*overlap") as error:
+        analyzer.generate_fittings(data)
+
+    message = str(error.value)
+    assert all(token in message for token in ("sample", "replicates", *SENSORS[1:]))
+    assert not analyzer.fittings
+
+
+@pytest.mark.parametrize("offset", [T_ASSOC - 2, T_ASSOC + 2, T_ASSOC + T_DISSO - 2])
+def test_explicit_cycle_checks_full_injection_window(tmp_path, offset):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = analyzer.combined_ligand_conc_df.copy()
+    data["Cycle_ID"] = "shared"
+    # Keep just the first injection on two sensors and offset the second clock.
+    data["Select"] = (data.Sensor != SENSORS[2]) & (data.Analyte_location == data.Analyte_location.min())
+    get_step = analyzer.experiments["replicates"].get_step_xy
+
+    def shifted(sensor, *args):
+        values = get_step(sensor, *args)
+        if sensor == SENSORS[1] and args[-1] == "x":
+            return values + offset
+        return values
+
+    analyzer.add_experiment(SimpleNamespace(get_step_xy=shifted), "replicates")
+    if offset < T_ASSOC + T_DISSO - 2:
+        with pytest.raises(ValueError, match="Cycle_ID.*overlap"):
+            analyzer.generate_fittings(data)
+    else:
+        analyzer.generate_fittings(data)
+        assert analyzer.fittings["sample"].cycle_id == (0, 0)
+
+
+def test_shorter_trace_does_not_hide_cross_sensor_overlap(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = analyzer.combined_ligand_conc_df.copy()
+    data["Cycle_ID"] = "shared"
+    # Sensor 1 has two nested windows, [0, 208] and [10, 114]. Sensor 2
+    # begins at 150, overlapping only the longer one.
+    data["Select"] = False
+    first, second = data.index[data.Sensor == SENSORS[0]][:2]
+    third = data.index[data.Sensor == SENSORS[1]][0]
+    data.loc[[first, second, third], "Select"] = True
+    get_step = analyzer.experiments["replicates"].get_step_xy
+
+    def shifted(sensor, *args):
+        values = get_step(sensor, *args)
+        if args[-1] != "x":
+            return values
+        if sensor == SENSORS[1]:
+            return values + 150
+        if args[1] == data.at[second, "Analyte_location"]:
+            return 10 + (values - T_ASSOC - T_DISSO) / 2
+        return values
+
+    analyzer.add_experiment(SimpleNamespace(get_step_xy=shifted), "replicates")
+    with pytest.raises(ValueError, match="Cycle_ID.*overlap"):
+        analyzer.generate_fittings(data)
+
+
+def test_explicit_cycle_ignores_unselected_and_zero_dose_injections(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = analyzer.combined_ligand_conc_df.copy()
+    data["Cycle_ID"] = "first"
+    data.loc[data.Sensor == SENSORS[1], "Select"] = False
+    concentration = next(column for column in data if "[Analyte]" in column)
+    data.loc[data.Sensor == SENSORS[2], concentration] = 0
+    analyzer.generate_fittings(data)
+    assert analyzer.fittings["sample"].cycle_id == (0,) * len(CONCS)
+
+
+def test_explicit_cycle_scoped_to_sample_and_experiment(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = analyzer.combined_ligand_conc_df.copy()
+    data["Cycle_ID"] = 1
+    analyzer.add_experiment(analyzer.experiments["replicates"], "second")
+    data["Experiment"] = "replicates"
+    data.loc[data.Sensor == SENSORS[1], "Experiment"] = "second"
+    data.loc[data.Sensor == SENSORS[2], "SampleID"] = "other"
+    analyzer.generate_fittings(data)
+    assert len(set(analyzer.fittings["sample"].cycle_id)) == 2
+    assert len(set(analyzer.fittings["other"].cycle_id)) == 1
+
+
 def test_explicit_cycle_ids_are_independent_of_smax_group(tmp_path):
     """Keep the cycles independent when they intentionally share one capacity."""
     analyzer = _experiment(tmp_path, 'one_to_one', scales=(1.0, 1.0, 1.0))
