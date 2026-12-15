@@ -569,6 +569,83 @@ def test_excluded_sck_injection_with_empty_dissociation(tmp_path, monkeypatch, p
     assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.003)
 
 
+@pytest.mark.parametrize("omitted", [0, 1], ids=["leading", "middle"])
+@pytest.mark.parametrize("selection", ["deselected", "removed", "explicit"])
+@pytest.mark.parametrize("recorded", [True, False], ids=["with-start", "without-start"])
+def test_excluded_sck_injection_with_empty_association(tmp_path, omitted, selection, recorded):
+    missing = f"Association{omitted + 1}"
+    steps, traces = write_single_cycle_files(tmp_path, *_one_site(), noise_sd=0.0, missing_step=missing)
+    experiment = SurfaceCsvExperiment("sample")
+    with pytest.warns(UserWarning, match=f"No data points found for steps: .*{missing}"):
+        experiment.read_files(steps, traces, sample_id="sample")
+    experiment.align_association()
+    if not recorded:
+        experiment.df_steps = experiment.df_steps.drop(columns="Start")
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    data = analyzer.combined_ligand_conc_df.copy()
+    data.loc[data.index[omitted], "Select"] = False
+    if selection == "removed":
+        data = data[data["Select"]]
+    elif selection == "explicit":
+        data["Cycle_ID"] = "one cycle"
+    analyzer.generate_fittings(data.iloc[::-1])
+
+    fitter = analyzer.fittings["sample"]
+    retained = [i for i in range(len(CONCS)) if i != omitted]
+    assert fitter.lig_conc_lst == [CONCS[i] for i in retained]
+    assert fitter.initial_state_traces == (omitted,)
+    assert fitter.cycle_transitions == tuple(
+        None if i == 0 or i == omitted + 1 else (1.0, 0.0) for i in retained
+    )
+    # Both phases of every retained injection must use the same acquisition clock.
+    starts = np.array([t[0] for t in fitter.time_assoc_lst])
+    expected = np.array(retained) * (T_ASSOC + T_DISSO)
+    np.testing.assert_allclose(starts - starts[0], expected - expected[0])
+    if recorded:
+        np.testing.assert_allclose(starts, expected)
+    np.testing.assert_allclose([t[0] for t in fitter.time_disso_lst], starts + T_ASSOC)
+
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose([fitter.Kd, fitter.k_off], [KD, KOFF], rtol=0.02)
+    assert fitter.signal_assoc_fit[omitted][0] == pytest.approx(fitter.assoc_lst[omitted][0], abs=0.003)
+    if omitted:
+        assert fitter.signal_assoc_fit[0][0] == 0.0
+
+
+def test_selected_injection_requires_association_readings(tmp_path):
+    steps, traces = write_single_cycle_files(tmp_path, *_one_site(), missing_step="Association2")
+    experiment = SurfaceCsvExperiment("sample")
+    with pytest.warns(UserWarning, match="No data points found for steps: .*Association2"):
+        experiment.read_files(steps, traces, sample_id="sample")
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(experiment, experiment.name)
+    analyzer.merge_ligand_conc_df()
+    with pytest.raises(ValueError, match="has no association readings"):
+        analyzer.generate_fittings(analyzer.combined_ligand_conc_df.copy())
+
+
+@pytest.mark.parametrize("missing_wash", [True, False])
+def test_excluded_injection_without_acquisition_metadata(tmp_path, missing_wash):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    raw = analyzer.experiments["replicates"]
+    data = analyzer.combined_ligand_conc_df.copy()
+    data = data[data["Sensor"] == SENSORS[0]].copy()
+    data["Cycle_ID"] = "sample"
+    data.loc[data.index[1], "Select"] = False
+    raw.xs[0][3] = np.array([])
+    if missing_wash:
+        raw.xs[0][4] = np.array([])
+    analyzer.add_experiment(SimpleNamespace(get_step_xy=raw.get_step_xy), "replicates")
+    if missing_wash:
+        with pytest.raises(ValueError, match="without timestamps or acquisition order"):
+            analyzer.generate_fittings(data)
+    else:
+        analyzer.generate_fittings(data.iloc[::-1])
+        assert analyzer.fittings["sample"].initial_state_traces == (1,)
+
+
 def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(tmp_path):
     analyzer = _experiment(tmp_path, "bivalent_analyte", sparse=True)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
