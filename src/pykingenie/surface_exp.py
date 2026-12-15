@@ -913,8 +913,20 @@ class SurfaceBasedExperiment:
             return self.df_steps.at[step, 'Start']
         return None
 
-    def _recorded_dissociation_start(self, sensor, step):
+    def _recorded_phase_start(self, sensor, step):
         return self._phase_start_time(sensor, step)
+
+    def _association_start_delay(self, sensor_name, loading, sample, replicate):
+        """Elapsed binding time before the first reading on the acquisition clock."""
+        step = self._association_step_index(loading, sample, replicate)
+        sensor = self.sensor_names.index(sensor_name)
+        times = self.xs[sensor]
+        boundary = self._recorded_phase_start(sensor, step)
+        if not len(times[step]) or pd.isna(boundary) or not np.isfinite(boundary):
+            return 0.0
+        if step and len(times[step - 1]) and times[step - 1][-1] > boundary:
+            return 0.0
+        return max(0.0, float(times[step][0] - boundary))
 
     def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):
         """Return the recorded association duration and delay to the first dissociation sample."""
@@ -923,7 +935,7 @@ class SurfaceBasedExperiment:
         if self.df_steps['Type'].iloc[step + 1:step + 2].tolist() != ['DISASSOC']:
             return None
         assoc, disso = self.xs[sensor][step:step + 2]
-        boundary = self._recorded_dissociation_start(sensor, step + 1)
+        boundary = self._recorded_phase_start(sensor, step + 1)
         if len(assoc) and len(disso) and pd.notna(boundary) and assoc[-1] <= boundary <= disso[0]:
             return float(boundary - assoc[0]), float(disso[0] - boundary)
         return None

@@ -490,7 +490,8 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
         smax_idx=smax_idx, shared_smax=shared_smax, fixed_t0=fixed_t0,
         fixed_Kd=fixed == 'Kd', Kd_value=0.1,
         fixed_koff=fixed == 'koff', koff_value=0.01,
-        phase_switches=phase_switches, fit_initial_state_at=(0,) if fit_start else None)
+        phase_switches=phase_switches, fit_initial_state_at=(0,) if fit_start else None,
+        association_delays=(0.5, 0, 0) if phase_switches and not fit_start else None)
 
     if fit_start:
         p += [0.27]

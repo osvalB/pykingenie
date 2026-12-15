@@ -50,7 +50,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
     it should also include a Cycle column.
     """
 
-    def _recorded_dissociation_start(self, sensor, step):
+    def _recorded_phase_start(self, sensor, step):
         # The CSV contains measured time points and phase labels only.
         return None
 

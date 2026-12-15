@@ -45,6 +45,10 @@ def fitting_data_fingerprint(fitter):
     if phase_switches is not None:
         digest.update(b'phase_switches')
         digest.update(repr(phase_switches).encode('utf-8'))
+    association_delays = getattr(fitter, 'association_delays', None)
+    if association_delays is not None:
+        digest.update(b'association_delays')
+        _hash_array(digest, association_delays)
     initial_state_traces = getattr(fitter, 'initial_state_traces', ())
     if initial_state_traces:
         digest.update(b'initial_state_traces')

@@ -23,6 +23,8 @@ from .utils.fitting_surface import (
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
     _kinetic_ci95,
+    _association_switch_gaps,
+    _sck_sampling_gaps,
     _append_initial_state_parameters,
     _bivalent_kd2_ci95,
     initial_signal_guesses_where_needed,
@@ -206,12 +208,13 @@ class KineticsFitter(KineticsFitterGeneral):
     initial_state_traces = ()
     cycle_transitions = None
     phase_switches = None
+    association_delays = None
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
                  smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
                  dissociation_baselines=None, cycle_id=None, initial_state_traces=(),
-                 cycle_transitions=None, phase_switches=None):
+                 cycle_transitions=None, phase_switches=None, association_delays=None):
         """
         Initialize the KineticsFitter class.
         
@@ -262,6 +265,11 @@ class KineticsFitter(KineticsFitterGeneral):
             recorded association-to-dissociation switch measured from the first
             association sample, and the delay from that switch to the first
             dissociation sample. None retains sample-based phase timing.
+            Both times must be finite and nonnegative. The switch cannot
+            precede the last measured association point.
+        association_delays : sequence, optional
+            Seconds from each known empty start to the first association
+            reading. Use zero for linked injections or fitted initial states.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -282,8 +290,13 @@ class KineticsFitter(KineticsFitterGeneral):
         self.initial_state_traces = tuple(sorted(set(initial_state_traces)))
         self.cycle_transitions = tuple(cycle_transitions) if cycle_transitions is not None else None
         self.phase_switches = tuple(phase_switches) if phase_switches is not None else None
-        if self.phase_switches is not None and len(self.phase_switches) != len(time_assoc_lst):
-            raise ValueError("phase_switches must have one entry per association trace.")
+        if self.phase_switches is not None:
+            _association_switch_gaps(time_assoc_lst, self.phase_switches)
+        if association_delays is not None:
+            self.association_delays = tuple(association_delays)
+            _sck_sampling_gaps(self.cycle_transitions, len(time_assoc_lst), self.association_delays)
+            if any(self.association_delays[i] for i in self.initial_state_traces):
+                raise ValueError("An estimated starting occupancy is defined at the first reading.")
         if self.cycle_id is not None and len(self.cycle_id) != len(time_assoc_lst):
             raise ValueError("cycle_id must have one entry per association trace.")
         self.is_single_cycle = (
@@ -361,12 +374,12 @@ class KineticsFitter(KineticsFitterGeneral):
         return options
 
     def _phase_switch_options(self, omitted):
-        if self.phase_switches is None:
-            return {}
-        switches = self.phase_switches
-        if omitted is not None:
-            switches = switches[:omitted] + switches[omitted + 1:]
-        return {'phase_switches': switches}
+        options = {}
+        for name in ('phase_switches', 'association_delays'):
+            values = getattr(self, name)
+            if values is not None:
+                options[name] = values if omitted is None else values[:omitted] + values[omitted + 1:]
+        return options
 
     def _grid_search_data(self):
         """Subsample long traces while preserving both endpoints of each phase."""
@@ -398,7 +411,7 @@ class KineticsFitter(KineticsFitterGeneral):
         if self.cycle_id is not None and time_disso_lst is not None:
             options['disso_time_lst'] = time_disso_lst
             options.update(self._cycle_fit_options(omitted))
-            options.update(self._phase_switch_options(omitted))
+        options.update(self._phase_switch_options(omitted))
         options.update(self._initial_state_options(omitted, restart))
         return options
 

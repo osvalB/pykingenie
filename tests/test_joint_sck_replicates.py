@@ -54,7 +54,7 @@ def _bivalent(scale):
     return assoc, disso, (0.0, 0.0)
 
 
-def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None, legacy_timing=False):
+def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None, legacy_timing=False, late_start=False):
     concentrations = [0.25, 0.5, 2.0, 8.0, 16.0] if case == 'bivalent_analyte' else CONCS
     starts = 40 + np.arange(len(concentrations)) * (T_ASSOC + T_DISSO)
     ends = starts + T_ASSOC
@@ -87,6 +87,9 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
             for switch in np.r_[starts[1:], ends]:
                 keep &= (time < switch - 2 * step) | (time >= switch + 2 * step)
             time, signal = time[keep], signal[keep]
+        if late_start:
+            keep = time != starts[0]
+            time, signal = time[keep], signal[keep]
         columns.extend([time + offset, signal])
 
     path = tmp_path / "replicates.txt"
@@ -109,9 +112,10 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
 
 
 @pytest.mark.parametrize("case", [*CASES, "one_to_one", "bivalent_analyte", "association", "dissociation"])
-def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case):
+@pytest.mark.parametrize("late_start", [False, True])
+def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case, late_start):
     """Recover global rates with gaps at both types of switch and empty cycle starts."""
-    analyzer = _experiment(tmp_path, case, sparse=True)
+    analyzer = _experiment(tmp_path, case, sparse=True, late_start=late_start)
     data = analyzer.combined_ligand_conc_df
     assert "Cycle_ID" not in data
     # Deliberately shuffle the incoming table to exercise within-cycle ordering.
@@ -120,6 +124,10 @@ def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case):
     cycle_ids = np.asarray(fitter.cycle_id)
     first_steps = np.r_[True, cycle_ids[1:] != cycle_ids[:-1]]
     assert len(set(cycle_ids)) == len(set(fitter.smax_id)) == 3
+    if late_start:
+        np.testing.assert_array_equal(fitter.association_delays, 2.0 * first_steps)
+    else:
+        assert fitter.association_delays is None
     assert [t[0] for t, first in zip(fitter.time_assoc_lst, first_steps) if first] == [0, 0, 0]
     assert len(fitter.time_assoc_lst) == 3 * len(CONCS)
     for cycle in np.unique(cycle_ids):
@@ -208,7 +216,7 @@ def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
 @pytest.mark.parametrize("region", ["association", "joint"])
 @pytest.mark.parametrize("trim_time", [0, 4])
 def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, monkeypatch, region, trim_time):
-    analyzer = _experiment(tmp_path, "one_to_one", sparse=True)
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=True, late_start=True)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=trim_time)
     fitter = analyzer.fittings["sample"]
 
@@ -230,6 +238,8 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
         assert kwargs["cycle_transitions"] == tuple(expected)
         switches = fitter.phase_switches
         assert kwargs["phase_switches"] == switches[:omitted] + switches[omitted + 1:]
+        delays = fitter.association_delays
+        assert kwargs["association_delays"] == delays[:omitted] + delays[omitted + 1:]
         if omitted + 1 < len(fitter.cycle_id) and fitter.cycle_id[omitted] == fitter.cycle_id[omitted + 1]:
             assert kwargs["fit_initial_state_at"] == (omitted,)
         else:
@@ -507,6 +517,9 @@ def test_one_site_profiles_refit_and_count_only_unknown_starts(tmp_path, monkeyp
     getattr(fitter, method)(shared_smax=True)
 
     assert fitter.initial_state_traces == (0,)
+    # Even when the first retained sample is late, the fitted occupancy is
+    # already the occupancy at that reading, so it must not be advanced again.
+    assert fitter.association_delays is None
     assert fitter.cycle_transitions[0] is None
     assert fitter.cycle_transitions[1] == ((6.0, 4.0) if sparse else (2.0, 0.0))
     assert len(fitter.Smax) == len(SENSORS)
