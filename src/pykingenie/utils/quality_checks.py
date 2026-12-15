@@ -5,7 +5,7 @@ import pandas as pd
 from scipy.stats import median_abs_deviation
 
 from ..qc import _DEFAULT_PREFIT_QC
-from .observations import observed_mask, observed_pairs
+from .observations import observed_mask, observed_pairs, phase_origin
 
 
 def successive_noise(signal):
@@ -790,6 +790,8 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
 
         - Curve: number of the curve, from 1.
         - Concentration [µM]: analyte concentration of the curve.
+        - Valid association points: distinct positive elapsed times with finite
+          responses after trimming.
         - Association end: median of the last 5 association points.
         - Association noise: noise of the association points.
         - Normalised slope: absolute normalised slope at the end of the association. NaN if
@@ -808,13 +810,16 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     rows = []
     for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
         time, assoc = observed_pairs(time, assoc)
+        elapsed = time - phase_origin(fit.time_assoc_lst[i]) if time.size else time
+        count = np.unique(elapsed[(elapsed > 0) & (elapsed >= fit.trim_time)]).size
         end = noise = slope = error = points = np.nan
         flag = 'not_evaluated'
         if len(assoc) >= 10:
             end, noise = np.median(assoc[-5:]), successive_noise(assoc)
-            if end > 0 and end >= min_signal_to_noise * noise:
-                n = max(len(assoc) // 5, 3)
-                last, scale = time[-n:], (time[-1] - time[0]) / end
+            n = max(len(assoc) // 5, 3)
+            last = time[-n:]
+            if end > 0 and end >= min_signal_to_noise * noise and np.ptp(last) > 0:
+                scale = (time[-1] - time[0]) / end
                 slope = abs(np.polyfit(last, assoc[-n:], 1)[0]) * scale
                 error = noise / (np.std(last) * np.sqrt(n)) * scale
                 flag = 'warn' if slope - error > max_slope else 'pass'
@@ -822,11 +827,11 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
                 start = assoc[0] if fit.is_single_cycle else 0.0
                 if end - start >= min_signal_to_noise * noise:
                     points = points_before(assoc > (start + end) / 2)
-        rows.append((i + 1, conc, end, noise, slope, error, points, flag))
+        rows.append((i + 1, conc, end, noise, slope, error, points, flag, count))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
                                        'Normalised slope', 'Slope error', 'Points to half',
-                                       'Equilibrium flag'])
+                                       'Equilibrium flag', 'Valid association points'])
 
 
 

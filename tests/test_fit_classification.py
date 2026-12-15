@@ -378,10 +378,10 @@ def test_dissociation_only_submission_reports_when_all_points_are_trimmed():
     fitter = simulate(**MEDIUM)
     fitter.trim_time = 250
     kinetics = analyzer(sample=fitter)
-    assert "kinetics_possible" in kinetics.classify_fittings()["sample"]["flags"]
+    assert "kinetics_blocked" in kinetics.classify_fittings()["sample"]["flags"]
 
     with pytest.warns(UserWarning, match="sample: dissociation-only fit failed.*two distinct retained times"):
-        successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation")
+        successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation", force=True)
 
     assert not successful and failed == [fitter]
     assert fitter.active_fit_result is None

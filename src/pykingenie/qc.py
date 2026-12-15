@@ -175,6 +175,8 @@ class PreFitQCConfig:
     weak_association_noise_lag_tolerance_seconds : float
         Maximum distance from the target lag for an observed pair to count.
         Default is ``0.25`` seconds.
+    association_min_points : int
+        Minimum valid association points per curve after trimming. Default is 10.
     """
 
     association_min_signal_to_noise: float = 30.0
@@ -202,6 +204,7 @@ class PreFitQCConfig:
     weak_association_noise_window: tuple[float, float] = (0.05, 0.95)
     weak_association_noise_lag_seconds: float = 1.0
     weak_association_noise_lag_tolerance_seconds: float = 0.25
+    association_min_points: int = 10
 
     def __post_init__(self):
         """Validate thresholds and store each time window as a tuple.
@@ -217,7 +220,7 @@ class PreFitQCConfig:
             rising-dissociation windows overlap.
         """
         for name in ('steady_state_min_concentrations', 'fast_association_min_points',
-                     'fast_dissociation_min_points'):
+                     'fast_dissociation_min_points', 'association_min_points'):
             _validate_count(name, getattr(self, name))
         for name in ('association_min_signal_to_noise', 'fast_dissociation_min_signal_to_noise',
                      'weak_association_min_signal_to_noise', 'weak_association_noise_lag_seconds'):

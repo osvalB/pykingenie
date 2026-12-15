@@ -100,8 +100,8 @@ fitters. It returns one result per dataset. The first entry in ``flags`` is
 blocking reason per fit type. Use the curve table, ``saturation``, and
 ``dose_order_inversion`` for the underlying diagnostics.
 
-Pre-fit QC operates on the measured arrays in the fitter, including samples
-that ``trim_time`` leaves out of kinetic fitting. Reference subtraction and
+The minimum point count uses the trimmed association. Other pre-fit checks
+use the measured arrays before trimming. Reference subtraction and
 alignment change those arrays and can change the flags. For example, aligning
 dissociation to the association endpoint can remove a loss that occurred before
 the first dissociation sample.
@@ -178,16 +178,19 @@ Noise, association end, and points to half
   is ``Points to half``. A qualifying pair at the first sample gives 0.
   An insufficient rise or a missing pair leaves the count unavailable.
 
-Decision shared by both fit types
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Rules shared by both fit types
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If **every** curve at the highest concentration has ``Equilibrium flag =
-not_evaluated``, both fit types are blocked with the reason ``the highest
-concentration has too little association signal``. An evaluable ``warn`` or
-``pass`` at that concentration clears this gate. A lower concentration cannot
-clear it. This gate also blocks a one-curve dataset with fewer than 10
-association samples. When it blocks, its reason takes precedence for both
-fit types.
+Every curve needs **at least 10 valid association points** by default.
+Count distinct positive elapsed times after trimming, using only finite
+timestamps and responses. If any curve falls short, pre-fit QC blocks both
+steady-state and kinetic fitting for the dataset. The curve table reports
+``Valid association points`` for each curve. Change the minimum with
+``analyzer.set_prefit_qc(association_min_points=10)``.
+
+Next, if every curve at the highest concentration has ``Equilibrium flag =
+not_evaluated``, both fit types are blocked for insufficient association
+signal. A lower concentration cannot clear this check.
 
 Steady-state fit decision
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -391,8 +394,8 @@ time add no new dose or time information.
 * **Local Smax.** At least two doses must each have a curve with two
   distinct positive elapsed times. One sample can be matched by adjusting
   that curve's Smax alone. Two one-point replicates with separate Smax
-  values cannot be pooled. Extra sparse curves can remain in a fit that
-  has enough other curves.
+  values cannot be pooled. These model requirements still apply when
+  pre-fit QC is bypassed.
 * **Shared Smax.** Within each Smax group, count distinct pairs of dose and
   positive elapsed time. Each group uses one pair to determine its scale.
   Groups with at least two pairs must together cover two positive doses

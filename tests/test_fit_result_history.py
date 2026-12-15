@@ -289,6 +289,8 @@ def test_analyzer_keeps_fit_and_runs_postfit_qc_when_one_kobs_is_unavailable(reg
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fitter, "sample")
 
+    # Allow the short curve so this test reaches the post-fit history checks.
+    analyzer.set_prefit_qc(association_min_points=1)
     successful, failed = analyzer.submit_kinetics_fitting(fitting_region=region, shared_smax=True)
 
     assert successful == [fitter] and not failed

@@ -96,11 +96,14 @@ def test_one_retained_point_at_lower_dose_cannot_constrain_local_smax_and_rates(
     fitter = KineticsFitter(times, signals, doses, name_lst=["sample"], trim_time=1.0)
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fitter, "sample")
-    assert "kinetics_possible" in analyzer.classify_fittings()["sample"]["flags"]
+    assert "kinetics_blocked" in analyzer.classify_fittings()["sample"]["flags"]
+    with pytest.warns(UserWarning, match="curve 2 has fewer than 10"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="association") == ([], [fitter])
 
+    # Bypassing QC still requires enough observations to identify both rates.
     with pytest.warns(UserWarning, match="two distinct positive elapsed times"):
         assert analyzer.submit_kinetics_fitting(
-            fitting_region="association", shared_smax=False) == ([], [fitter])
+            fitting_region="association", force=True, shared_smax=False) == ([], [fitter])
     assert not fitter.fit_results and fitter.params is None
     assert not analyzer.postfit_qc_results
     assert fitter.k_obs[0] == pytest.approx(0.1)
@@ -247,10 +250,14 @@ def test_one_retained_sck_sample_cannot_separate_carryover_from_local_smax():
     fit = _short_second_injection()
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fit, "sck")
-    assert "kinetics_possible" in analyzer.classify_fittings()["sck"]["flags"]
+    assert "kinetics_blocked" in analyzer.classify_fittings()["sck"]["flags"]
+    with pytest.warns(UserWarning, match="curve 2 has fewer than 10"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="association") == ([], [fit])
+
+    # Bypassing QC still requires enough observations to identify both rates.
     with pytest.warns(UserWarning, match="sck: .*SCK carryover"):
         assert analyzer.submit_kinetics_fitting(
-            fitting_region="association", shared_smax=False) == ([], [fit])
+            fitting_region="association", force=True, shared_smax=False) == ([], [fit])
     assert fit.params is None and not fit.fit_results
     assert not analyzer.postfit_qc_results
     np.testing.assert_allclose(fit.k_obs, [0.1, np.nan])

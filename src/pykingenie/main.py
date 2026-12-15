@@ -13,7 +13,6 @@ from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_PO
 
 from .utils.processing import get_plotting_df
 from .utils.fitting_surface import _UnidentifiableAssociation
-from .utils.observations import observed_pairs
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
@@ -969,7 +968,7 @@ class KineticsAnalyzer:
             - 'dose_order_inversion': the result of check_dose_order_inversion
               for this fitting.
             - 'curves': one row per curve, with the one-based curve number,
-              concentration, association end and noise, normalised slope
+              concentration, valid association points, association end and noise, normalised slope
               and slope error, points to half, and the equilibrium, decay,
               and below-baseline flags.
         """
@@ -992,10 +991,14 @@ class KineticsAnalyzer:
             saturation = plateau_saturation(df, smax_id, limit=config.steady_state_saturation_ratio)
 
             reasons = {}
-            if (top['Equilibrium flag'] == 'not_evaluated').all():
+            short = df[df['Valid association points'] < config.association_min_points]
+            if not short.empty:
+                curve = short.iloc[0]
+                reason = (f"curve {curve['Curve']} has fewer than {config.association_min_points} finite "
+                          f"association points after trimming (found {curve['Valid association points']})")
+                reasons = {'steady_state': reason, 'kinetics': reason}
+            elif (top['Equilibrium flag'] == 'not_evaluated').all():
                 reason = 'the highest concentration has too little association signal'
-                if all(len(observed_pairs(fit.time_assoc_lst[i], fit.assoc_lst[i])[0]) < 10 for i in top.index):
-                    reason = 'the highest concentration has fewer than 10 finite association observations'
                 reasons = {'steady_state': reason, 'kinetics': reason}
             else:
                 if fit.is_single_cycle:
