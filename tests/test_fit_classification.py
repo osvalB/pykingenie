@@ -462,6 +462,20 @@ def test_plotly_uses_saved_predictions_for_incomplete_or_inconsistent_cooperativ
     assert np.isnan(predictions[1])
 
 
+def test_plotly_omits_the_line_when_only_the_blank_has_a_prediction():
+    fit = SimpleNamespace(
+        names=["sample_id_0"], lig_conc_lst_per_id=[[0.0, 0.5, 1.0]],
+        signal_ss=[[0.0, 1.0, 1.5]], signal_ss_fit=[[0.0, np.nan, np.nan]],
+        fit_params_ss=pd.DataFrame({"Smax": [3.0], "Kd [µM]": [0.5]}),
+    )
+    figure = plot_steady_state(analyzer(sample=fit), plot_fit=True)
+
+    assert all(trace.mode == "markers" for trace in figure.data)
+    excluded, = [trace for trace in figure.data if trace.marker.symbol == "x"]
+    np.testing.assert_array_equal(excluded.x, [0.5, 1.0])
+    np.testing.assert_array_equal(excluded.y, [1.0, 1.5])
+
+
 def test_plotly_validates_legacy_parameters_at_small_signal_scales():
     doses = np.array([0.1, 0.5, 1.0])
     predictions = steady_state_one_site(doses, 5e-12, 0.5)
