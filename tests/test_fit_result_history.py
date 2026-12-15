@@ -60,6 +60,18 @@ def test_apparent_kd_follows_the_selected_fit(fitter):
         fitter.get_apparent_Kd(ONE_SITE)
 
 
+def test_apparent_kd_rejects_unknown_saved_model_without_switching_fits(fitter):
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.save_fit_result('unsupported')
+    fitter.fit_results['unsupported']['fit_model'] = 'unknown_model'
+
+    with pytest.raises(ValueError, match="Cannot determine apparent Kd for 'unknown_model'"):
+        fitter.get_apparent_Kd('unsupported')
+
+    assert fitter.active_fit_result == ONE_SITE
+    assert fitter.get_apparent_Kd() == fitter.Kd_app == fitter.Kd
+
+
 def test_model_switch_and_restore_for_export(fitter):
     fitter.fit_one_site_assoc_and_disso()
     expected_params = fitter.params.copy()
