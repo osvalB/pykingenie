@@ -190,11 +190,16 @@ class KineticsFitter(KineticsFitterGeneral):
         DataFrame with the fitted parameters for the association/dissociation kinetics.
     fit_params_ss : pd.DataFrame
         DataFrame with the values of the fitted parameters - steady state.
+    Kd_app : float, numpy.ndarray or None
+        Free analyte concentration (µM) at half surface-site occupancy.
+        None before fitting or for dissociation alone. See get_apparent_Kd.
     steady_state_excluded : list of int
         Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
 
     steady_state_excluded = ()
+    Kd_app = None
+    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app',)
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
@@ -270,6 +275,87 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_ss_fit    = None
 
         self.Smax_upper_bound_factor = 1e2  # Normal values for lower than micromolar affinity
+
+    def _finalize_fit(self):
+        super()._finalize_fit()
+        self.Kd_app = None if self.fit_model == 'one_site_dissociation' else self.get_apparent_Kd()
+
+    def get_apparent_Kd(self, name=None, *, midpoint='sites'):
+        """Return the equilibrium binding midpoint in µM for a surface fit.
+
+        Parameters
+        ----------
+        name : str, optional
+            Saved fit name. Defaults to the active fit and never switches it.
+        midpoint : {'sites', 'proteins'}, optional
+            'sites' gives the free analyte concentration at half occupancy of
+            the immobilized sites, as stored in Kd_app. 'proteins' counts each
+            immobilized protein with at least one bound analyte once. These
+            differ only for proteins with two binding sites.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            The fitted Kd for 1:1 binding, including mass transport. Bivalent
+            analytes give one value per fitted Rmax, in fit table order.
+            Heterogeneous ligands use response fractions as site fractions,
+            assuming equal response per occupied site.
+
+        Raises
+        ------
+        ValueError
+            If the active fit is missing, stale or dissociation-only, or the midpoint
+            is invalid.
+        KeyError
+            If the requested saved fit does not exist.
+        """
+        if midpoint not in ('sites', 'proteins'):
+            raise ValueError("midpoint must be 'sites' or 'proteins'.")
+        if name is None:
+            if not self._fit_in_progress:
+                self.validate_fit_result()
+            state = vars(self)
+        else:
+            state = self._select_fit_result(name, {})
+            self._validate_fit_data(state)
+
+        model = state['fit_model']
+        params = state['params']
+        if model == 'one_site_dissociation':
+            raise ValueError('A dissociation-only fit cannot determine Kd.')
+        if model in ('steady_state_one_site', 'one_site_association',
+                     'one_site_association_and_dissociation', 'one_site_mass_transport'):
+            return float(params[0])
+        if model in ('one_site_if_assoc_and_disso', 'one_site_if_variable_signal'):
+            kon, koff, kc, krev = params[:4]
+            return float((koff / kon) * krev / (kc + krev))
+        if model == 'bivalent_analyte_association_and_dissociation':
+            # At half occupancy free = AL + 2 AL2 = Rmax / 2.
+            kd1, _, ka2, kd2 = params[:4]
+            values = kd1 / (2 + state['Smax'] * ka2 / kd2)
+            return values.item() if values.size == 1 else values
+        if model in ('steady_state_two_site_heterogeneous_ligand',
+                     'two_site_heterogeneous_ligand_association_and_dissociation'):
+            if model.startswith('steady_state'):
+                kd1, kd2, fraction = params[:3]
+            else:
+                kd1, _, kd2, _, fraction = params[:5]
+            # Solve C² + 2 b C - Kd1 Kd2 = 0 without subtracting close numbers.
+            b = (fraction - 0.5) * (kd2 - kd1)
+            root = np.sqrt(b * b + kd1 * kd2)
+            return float(kd1 * kd2 / (root + b) if b > 0 else root - b)
+        if model in ('steady_state_two_site', 'steady_state_two_site_cooperative',
+                     'two_site_association_and_dissociation', 'two_site_cooperative'):
+            kd = params[0]
+            sigma = 1.0
+            if state['fit_settings']['fit_sigma']:
+                sigma = params[1] if model.startswith('steady_state') else params[2]
+            # With r = C/Kd, half the sites requires sigma*r² = 1.
+            # Half the proteins requires 2*r + sigma*r² = 1.
+            if midpoint == 'proteins':
+                return float(kd / (1 + np.sqrt(1 + sigma)))
+            return float(kd / np.sqrt(sigma))
+        raise ValueError(f'Cannot determine apparent Kd for {model!r}.')
 
     def _fit_masks(self, time_assoc_lst, time_disso_lst):
         """

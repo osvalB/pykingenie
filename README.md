@@ -52,9 +52,18 @@ analysis.generate_fittings(analysis.combined_ligand_conc_df)
 fitted, failed = analysis.submit_kinetics_fitting(shared_smax=True)
 if failed:
     raise RuntimeError("A surface fit failed.")
-print(fitted[0].fit_params_kinetics)
+fit = fitted[0]
+print(fit.fit_params_kinetics)
+print(fit.Kd_app)  # µM at half occupancy of the surface sites
 plot_association_dissociation(analysis).show()
 ```
+
+Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit or
+`fit.get_apparent_Kd("one_site_association_and_dissociation")` for a saved fit on the same data.
+For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins
+with at least one occupied site, use `fit.get_apparent_Kd(midpoint="proteins")`.
+For heterogeneous ligands the calculation assumes equal response per occupied site.
+Bivalent analytes give one value per fitted Rmax. Dissociation alone leaves `Kd_app` as `None`.
 
 Before fitting, `analysis.classify_fittings()` flags each dataset as `steady_state_possible` or `steady_state_blocked`, and as `kinetics_possible` or `kinetics_blocked`. Kinetics is blocked if the binding is too fast to fit. Fits that the data do not allow are skipped with a warning, and curves that did not reach equilibrium are left out of the steady-state fit. Steady state is also blocked if all the curves are close to saturation, because the Kd can then only be an upper limit. Pass `force=True` to the `submit_..._fitting()` method to run them anyway.
 

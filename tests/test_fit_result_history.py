@@ -35,6 +35,31 @@ def fitter():
     return fit
 
 
+def test_apparent_kd_follows_the_selected_fit(fitter):
+    assert fitter.Kd_app is None
+    with pytest.raises(ValueError, match='No active fit'):
+        fitter.get_apparent_Kd()
+    fitter.fit_one_site_assoc_and_disso()
+    kd = fitter.Kd
+    assert fitter.Kd_app == fitter.get_apparent_Kd() == kd
+    assert fitter.fit_results[ONE_SITE]['Kd_app'] == kd
+    assert fitter.fit_result_history[ONE_SITE][0]['Kd_app'] == kd
+
+    fitter.fit_one_site_dissociation()
+    assert fitter.Kd_app is None
+    with pytest.raises(ValueError, match='dissociation-only'):
+        fitter.get_apparent_Kd()
+    assert fitter.get_apparent_Kd(ONE_SITE) == kd
+    assert fitter.active_fit_result == 'one_site_dissociation'
+    fitter.restore_fit_result(ONE_SITE)
+    assert fitter.Kd_app == kd
+    fitter.clear_fittings()
+    assert fitter.Kd_app is None
+    fitter.lig_conc_lst[0] *= 2
+    with pytest.raises(ValueError, match='data have changed'):
+        fitter.get_apparent_Kd(ONE_SITE)
+
+
 def test_model_switch_and_restore_for_export(fitter):
     fitter.fit_one_site_assoc_and_disso()
     expected_params = fitter.params.copy()
@@ -113,6 +138,7 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     assert fitter.active_fit_result == ONE_SITE
     assert fitter.model == ONE_SITE
     np.testing.assert_array_equal(fitter.params, saved['params'])
+    assert fitter.Kd_app == saved['Kd_app']
     pd.testing.assert_frame_equal(fitter.fit_params_kinetics, saved['fit_params_kinetics'])
     assert fitter._fit_in_progress is False
 
@@ -158,6 +184,7 @@ def test_steady_state_results_survive_kinetics_fit(fitter):
     fitter.fit_one_site_assoc_and_disso()
     assert set(fitter.fit_results) == {'steady_state_one_site', ONE_SITE}
     fitter.restore_fit_result('steady_state_one_site')
+    assert fitter.Kd_app == fitter.Kd_ss
     pd.testing.assert_frame_equal(fitter.fit_params_ss, expected)
     np.testing.assert_array_equal(fitter.signal_ss_fit, expected_signals)
     assert fitter.signal_assoc_fit is None
@@ -176,6 +203,7 @@ def test_mass_transport_has_its_own_key(fitter, monkeypatch):
     monkeypatch.setattr(surface_module, 'fit_one_site_assoc_and_disso_ktr', mass_transport)
     monkeypatch.setattr(fitter, '_mtl_start_candidates', lambda *args: [])
     fitter.fit_one_site_assoc_and_disso(fit_ktr=True)
+    assert fitter.Kd_app == fitter.Kd
     assert set(fitter.fit_results) == {ONE_SITE, 'one_site_mass_transport'}
     assert fitter.fit_results['one_site_mass_transport']['fit_settings']['fit_ktr'] is True
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['params'], saved)

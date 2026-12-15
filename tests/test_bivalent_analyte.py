@@ -127,6 +127,7 @@ def test_fit_recovers_parameters():
     assert fitter.model == 'bivalent_analyte_association_and_dissociation'
     _assert_recovered(fitter)
     assert np.isclose(fitter.Smax[0], TRUTH['Rmax'], rtol=0.02)
+    assert fitter.Kd_app == pytest.approx(0.2, rel=0.05)
 
     df = fitter.fit_params_kinetics
     for col in ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]', 'Rmax',
@@ -157,6 +158,17 @@ def test_fit_rmax_per_curve_and_t0():
     fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, fixed_t0=False, **COARSE_GRID)
     _assert_recovered(fitter)
     np.testing.assert_allclose(fitter.Smax, rmax_values, rtol=0.02)
+    # At each midpoint AL + 2 AL2 occupies half the surface at equilibrium.
+    for conc, rmax in zip(fitter.Kd_app, fitter.Smax, strict=True):
+        al = conc * rmax / fitter.Kd1
+        al2 = (rmax / 2 - al) / 2
+        rates = ode_bivalent_analyte(0, [al, al2], fitter.k_off1 / fitter.Kd1,
+                                     fitter.k_off1, fitter.k_a2, fitter.k_d2, conc, rmax)
+        np.testing.assert_allclose(rates, 0, atol=1e-12)
+    saved = fitter.Kd_app.copy()
+    fitter.Kd_app[0] = -1
+    fitter.restore_fit_result(fitter.active_fit_result)
+    np.testing.assert_array_equal(fitter.Kd_app, saved)
     assert any(col.startswith('t0') for col in fitter.fit_params_kinetics.columns)
 
 

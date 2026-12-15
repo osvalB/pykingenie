@@ -57,7 +57,7 @@ def store_fit_result(model, **variants):
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
                     self.fit_parameter_count = int(np.size(self.params))
-                self._store_parameter_bounds()
+                self._finalize_fit()
                 if not hasattr(self, 'model'):
                     self.model = key
                 self.active_fit_result = key
@@ -441,6 +441,10 @@ class KineticsFitterGeneral:
         self.high_bounds = None
 
         return None
+
+    def _finalize_fit(self):
+        """Record derived results before the public fit is saved."""
+        self._store_parameter_bounds()
 
     def _store_parameter_bounds(self):
         """
