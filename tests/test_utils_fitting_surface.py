@@ -457,8 +457,9 @@ def _one_site_traces(continuous):
 @pytest.mark.parametrize('shared_smax', [True, False])
 @pytest.mark.parametrize('fixed_t0', [True, False])
 @pytest.mark.parametrize('fixed', [None, 'Kd', 'koff'])
+@pytest.mark.parametrize('fit_start', [False, True])
 def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, shared_smax,
-                                                    fixed_t0, fixed):
+                                                    fixed_t0, fixed, fit_start):
     # This test is AI generated.
     import pykingenie.utils.fitting_surface as fs
 
@@ -484,8 +485,11 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
         assoc_y, assoc_t, concs, disso_y, disso_t, p, low, high,
         smax_idx=smax_idx, shared_smax=shared_smax, fixed_t0=fixed_t0,
         fixed_Kd=fixed == 'Kd', Kd_value=0.1,
-        fixed_koff=fixed == 'koff', koff_value=0.01)
+        fixed_koff=fixed == 'koff', koff_value=0.01,
+        fit_initial_state_at=(0,) if fit_start else None)
 
+    if fit_start:
+        p += [0.27]
     analytic = captured['jac'](1, *p)
     numeric = _numeric_jacobian(captured['f'], p)
     np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)

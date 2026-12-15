@@ -228,9 +228,9 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
             expected[omitted] = None
         assert kwargs["cycle_transitions"] == tuple(expected)
         if omitted + 1 < len(fitter.cycle_id) and fitter.cycle_id[omitted] == fitter.cycle_id[omitted + 1]:
-            assert kwargs["guess_s0_at"] == (omitted,)
+            assert kwargs["fit_initial_state_at"] == (omitted,)
         else:
-            assert "guess_s0_at" not in kwargs
+            assert "fit_initial_state_at" not in kwargs
         tested.append(omitted)
         return solver(*args, **kwargs)
 
@@ -413,7 +413,7 @@ def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selectio
             fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
             fitter.disso_lst, fitter.time_disso_lst, fitter.params, fitter.low_bounds, fitter.high_bounds,
             smax_idx=fitter.smax_id, shared_smax=shared_smax, cycle_id=fitter.cycle_id,
-            cycle_transitions=fitter.cycle_transitions, guess_s0_at=fitter.initial_state_traces,
+            cycle_transitions=fitter.cycle_transitions, fit_initial_state_at=fitter.initial_state_traces,
             s0_guesses=[None] * len(fitter.assoc_lst),
         )
         np.testing.assert_allclose(refitted, fitter.signal_assoc_fit, atol=1e-8)
@@ -430,7 +430,7 @@ def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selectio
 
 
 @pytest.mark.parametrize(("case", "state_width"), [
-    ("association", 0),
+    ("association", 1),
     ("one_to_one_mtl", 1),
     ("two_to_one_cooperative", 2),
     ("heterogeneous_ligand", 2),
@@ -489,6 +489,63 @@ def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_pat
         np.testing.assert_allclose(fitter.Kd_loo, KD, rtol=0.03)
 
 
+@pytest.mark.parametrize("joint", [True, False])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_one_site_profiles_refit_and_count_only_unknown_starts(tmp_path, monkeypatch, joint, sparse):
+    from pykingenie.utils import fitting_surface as models
+
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=sparse)
+    data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (1, 0, 0))
+    analyzer.generate_fittings(data, trim_time=4)
+    fitter = analyzer.fittings["sample"]
+    method = "fit_one_site_assoc_and_disso" if joint else "fit_one_site_association"
+    getattr(fitter, method)(shared_smax=True)
+
+    assert fitter.initial_state_traces == (0,)
+    assert fitter.cycle_transitions[0] is None
+    assert fitter.cycle_transitions[1] == ((6.0, 4.0) if sparse else (2.0, 0.0))
+    assert len(fitter.Smax) == len(SENSORS)
+    expected_count = 2 + len(SENSORS) + 1
+    assert fitter.fit_parameter_count == len(fitter.params) == expected_count
+    assert 0 < fitter.params[-1] < 1
+    assert fitter.signal_assoc_fit[0][0] == pytest.approx(fitter.Smax[0] * fitter.params[-1])
+    assert fitter.signal_assoc_fit[len(CONCS) - 1][0] == 0.0
+
+    # Track the actual constrained fits and the degrees of freedom used for the RSS cutoff.
+    fit = getattr(surface, method)
+    cutoff = models.rss_p
+    occupancies = {"Kd": [], "koff": []}
+    counts = []
+
+    def record_fit(*args, **kwargs):
+        result = fit(*args, **kwargs)
+        assert kwargs["fit_initial_state_at"] == (0,)
+        assert kwargs["cycle_transitions"] == fitter.cycle_transitions
+        assert kwargs["low_bounds"][-1] == 0
+        assert kwargs["high_bounds"][-1] == 1
+        for name, values in occupancies.items():
+            if kwargs.get("fixed_" + name):
+                values.append(result[0][-1])
+        return result
+
+    def record_cutoff(rss, n, p, alpha):
+        counts.append(p)
+        return cutoff(rss, n, p, alpha)
+
+    monkeypatch.setattr(surface, method, record_fit)
+    monkeypatch.setattr(models, "rss_p", record_cutoff)
+    fitter.calculate_ci95()
+    assert set(counts) == {expected_count}
+    for values in occupancies.values():
+        assert np.ptp(values) > 1e-8
+    assert np.isfinite(fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy(dtype=float)).all()
+
+    # A saved fixed-start fit needs a fresh optimum before it can be profiled.
+    fitter.params = fitter.params[:-1]
+    with pytest.raises(ValueError, match="Refit before calculating intervals"):
+        fitter.calculate_ci95()
+
+
 def test_omitting_only_a_leading_blank_preserves_empty_sck_start(tmp_path):
     analyzer = _experiment(tmp_path, "one_to_one")
     data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (1, 0, 0))
@@ -496,7 +553,11 @@ def test_omitting_only_a_leading_blank_preserves_empty_sck_start(tmp_path):
     data.loc[~data["Select"], concentration] = 0.0
     analyzer.generate_fittings(data)
 
-    assert analyzer.fittings["sample"].initial_state_traces == ()
+    fitter = analyzer.fittings["sample"]
+    assert fitter.initial_state_traces == ()
+    fitter.fit_one_site_assoc_and_disso()
+    assert fitter.fit_parameter_count == 2 + len(SENSORS)
+    assert fitter.signal_assoc_fit[0][0] == 0.0
 
 
 @pytest.mark.parametrize("selection", ["inferred", "prefiltered", "table_only"])
