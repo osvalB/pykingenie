@@ -191,6 +191,112 @@ def test_equilibrium_flag(slope, wiggle, flag):
     assert curves["Normalised slope"][0] == pytest.approx(abs(slope), abs=0.05)
 
 
+# Added with AI assistance.
+def _short_middle_dose(kd):
+    """The middle dose stops after 2 s while the other doses run for 48 s."""
+    doses = [0.10, 0.35, 1.40]
+    t = np.arange(241) / 5
+    times = [t, t[:11], t]
+    wash = np.arange(0., 80., 2.)
+    signals = [
+        one_site_association_analytical(time, 0, 5., 0.02, kd, dose)
+        for time, dose in zip(times, doses)
+    ]
+    return KineticsFitter(
+        times, signals, doses, [wash + time[-1] for time in times],
+        [signal[-1] * np.exp(-0.02 * wash) for signal in signals], cycle_id=(None,) * 3,
+    )
+
+
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+@pytest.mark.parametrize("kd, bound", [(0.01, "lower"), (0.30, "upper")])
+def test_mck_ignores_bound_limited_steady_state_kd_for_kinetic_start(region, kd, bound):
+    fit = _short_middle_dose(kd)
+    analysis = analyzer(sample=fit)
+    if bound == "upper":
+        # The temporary estimate survives even though QC skipped the reported fit.
+        with pytest.warns(UserWarning, match="steady-state fit skipped"):
+            analysis.submit_steady_state_fitting()
+        assert not fit.fit_results and fit.Kd_ss / 700 > kd
+    else:
+        fit.fit_steady_state_one_site()
+        checks = analysis.check_parameter_bounds(kind="steady_state")["sample"]
+        assert checks["parameters"].iloc[0]["Near bound"] == bound
+        assert fit.Kd_ss * 700 < kd
+        saved = fit.fit_params_ss.copy()
+    estimate = fit.Kd_ss
+    factor = fit.Smax_upper_bound_factor
+
+    good, bad = analysis.submit_kinetics_fitting(
+        fitting_region=region, shared_smax=True, compute_k_obs=False,
+    )
+
+    assert good == [fit] and not bad
+    assert fit.p0[0] == pytest.approx(0.35)
+    assert fit.low_bounds[0] == pytest.approx(0.35 / (700 if region == "association" else 1000))
+    assert fit.high_bounds[0] == pytest.approx(0.35 * 700)
+    np.testing.assert_allclose(fit.params, [kd, 0.02, 5.], rtol=1e-5)
+    assert analysis.postfit_qc_results["sample"]["flag"] == "pass"
+    assert fit.Kd_ss == estimate and fit.Smax_upper_bound_factor == factor
+    if bound == "lower":
+        fit.restore_fit_result("steady_state_one_site")
+        pd.testing.assert_frame_equal(fit.fit_params_ss, saved)
+        assert fit.Kd_ss == estimate
+    else:
+        assert "steady_state_one_site" not in fit.fit_results
+
+
+def test_mck_manual_kd_overrides_bound_flag_and_restoring_fit_restores_flag():
+    fit = _short_middle_dose(0.30)
+    analysis = analyzer(sample=fit)
+    fit.fit_steady_state_one_site()
+    fit.save_fit_result("original")
+    estimate = fit.Kd_ss
+    # Explicitly requesting the same value must still count as a manual choice.
+    fit.Kd_ss = estimate
+    analysis.submit_kinetics_fitting(fitting_region="association", compute_k_obs=False)
+    assert fit.p0[0] == estimate
+    assert analysis.postfit_qc_results["sample"]["flag"] == "fail"
+
+    fit.Kd_ss = 0.8
+    fit.fit_one_site_association()
+    assert fit.p0[0] == 0.8
+    fit.restore_fit_result("original")
+    fit.fit_one_site_association()
+    assert fit.p0[0] == pytest.approx(0.35)
+    assert fit.Kd_ss == estimate
+
+
+def test_mck_reuses_interior_steady_state_estimate():
+    fit = simulate(**MEDIUM)
+    fit.fit_steady_state_one_site()
+    estimate = fit.Kd_ss
+    assert not np.isclose(estimate, np.median(fit.lig_conc_lst))
+    fit.fit_one_site_association()
+    assert fit.p0[0] == estimate
+
+
+@pytest.mark.parametrize("fraction, fallback", [(0.995, True), (0.98, False)])
+def test_mck_two_site_kd_uses_final_bound_with_default_tolerance(monkeypatch, fraction, fallback):
+    from pykingenie import fitter_surface
+
+    original = fitter_surface.re_fit
+
+    def controlled_upper_bound(*args, **kwargs):
+        result, cov, predictions, low, high = original(*args, **kwargs)
+        high = np.array(high, copy=True)
+        high[0] = result[0] / fraction
+        return result, cov, predictions, low, high
+
+    monkeypatch.setattr(fitter_surface, "re_fit", controlled_upper_bound)
+    fit = simulate(**MEDIUM)
+    fit.fit_steady_state_two_site()
+    median = np.median(fit.lig_conc_lst)
+    assert not np.isclose(fit.Kd_ss, median)
+    start, _, _ = fit.get_k_off_initial_guess()
+    assert start[0] == pytest.approx(median if fallback else fit.Kd_ss)
+
+
 @pytest.mark.parametrize(("region", "fit_key"), [
     ("association", "one_site_association"),
     ("association_dissociation", "one_site_association_and_dissociation"),
@@ -278,6 +384,42 @@ def test_one_to_one_recovers_a_small_local_smax_in_a_group(model, region, small_
         parameters.append(estimated_ktr)
     assert (ci["95% CI lower"] < parameters).all()
     assert (ci["95% CI upper"] > parameters).all()
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+@pytest.mark.filterwarnings("ignore:Covariance of the parameters could not be estimated")
+def test_kinetics_recovers_when_only_two_rising_wash_readings_remain(region):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    doses = [0.10, 0.35, 1.40]
+    assoc_time = np.arange(51.)
+    wash_times = [np.arange(52) / 10, np.arange(4.), np.arange(4.)]
+    clean = [
+        one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+        for dose in doses
+    ]
+    rng = np.random.default_rng(2)
+    signals = [y + rng.normal(0., 0.003, len(y)) for y in clean]
+    washes = [
+        y[-1] * np.exp(-koff * t) + rng.normal(0., 0.003, len(t))
+        for y, t in zip(clean, wash_times, strict=True)
+    ]
+    # Only the lowest dose retains readings at 5.0 and 5.1 s. Noise reverses their order.
+    assert washes[0][-1] > washes[0][-2]
+    fit = KineticsFitter(
+        [assoc_time] * 3, signals, doses, [t + 51 for t in wash_times], washes,
+        cycle_id=(None,) * 3, trim_time=5,
+    )
+    analysis = analyzer(sample=fit)
+    good, bad = analysis.submit_kinetics_fitting(
+        fitting_region=region, shared_smax=True, compute_k_obs=False,
+    )
+    assert good == [fit] and not bad
+    assert (fit.p0[1], fit.low_bounds[1], fit.high_bounds[1]) == (0.01, 1e-7, 10.)
+    np.testing.assert_allclose(fit.params, [kd, koff, smax], rtol=0.005)
+    assert analysis.postfit_qc_results["sample"]["flag"] == "pass"
+    if region == "association_dissociation":
+        assert [len(y) for y in fit.signal_disso_fit] == [52, 4, 4]
 
 
 @pytest.mark.parametrize("region", ["association", "association_dissociation"])
