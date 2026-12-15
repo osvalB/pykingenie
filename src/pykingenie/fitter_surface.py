@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .utils.fitting_surface import (
+    association_start_modes,
     fit_steady_state_one_site,
     fit_steady_state_two_site,
     fit_steady_state_two_site_heterogeneous_ligand,
@@ -36,7 +37,6 @@ from .utils.fitting_general import (
 from .utils.processing      import (
     subset_data,
     concat_signal_lst,
-    detect_time_list_continuos,
     expand_parameter_list,
     remove_at
 )
@@ -122,11 +122,10 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
     return *selected, remapped_ids, retained_groups
 
 
-def _loo_state_refit_indices(assoc_times, disso_times):
+def _loo_state_refit_indices(assoc_times, disso_times, smax_id):
     """Find omissions whose successor needs a new starting state at the vacated index."""
-    continuous = detect_time_list_continuos(assoc_times, disso_times)
-    return {i - 1 for i in range(1, len(continuous))
-            if continuous[i] and assoc_times[i][0] >= 2}
+    start_modes = association_start_modes(assoc_times, disso_times, smax_id)
+    return {i - 1 for i, mode in enumerate(start_modes) if mode == 'carry'}
 
 
 class KineticsFitter(KineticsFitterGeneral):
@@ -1580,7 +1579,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
             # one ktr per Smax group - replicates with the same Smax ID share the same ktr
             ktrs_loo = [[] for _ in range(n_ktr)]
-            state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+            state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.smax_id)
 
         # Iterate over replicates that may share Smax ID
         for i in range(len(self.assoc_lst)):
@@ -1930,7 +1929,7 @@ class KineticsFitter(KineticsFitterGeneral):
         fit_sigma = self.fit_sigma
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.smax_id)
 
         Kd_loo = []
         k_off_loo = []
@@ -2344,7 +2343,7 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd2_loo = []
         k_off2_loo = []
         fraction_site1_loo = []
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.smax_id)
 
         for i in range(len(self.assoc_lst)):
 
@@ -2692,7 +2691,7 @@ class KineticsFitter(KineticsFitterGeneral):
         names = ['Kd1', 'k_off1', 'k_a2', 'k_d2']
         columns = ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]']
         estimates = {name: [] for name in names}
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.smax_id)
 
         for i in range(len(self.assoc_lst)):
             temp_time_assoc_lst = remove_at(copy.deepcopy(self.time_assoc_lst), i)
@@ -3116,7 +3115,7 @@ class KineticsFitter(KineticsFitterGeneral):
         signal_ratio_loo = []
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
-        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst)
+        state_refits = _loo_state_refit_indices(self.time_assoc_lst, self.time_disso_lst, self.smax_id)
 
         for i in range(len(self.assoc_lst)):
 

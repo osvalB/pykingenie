@@ -198,7 +198,7 @@ def guess_experiment_type(files):
 
     return 'surface'
 
-def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
+def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3, groups=None):
     """
     Detect which association steps come directly after a dissociation step.
     
@@ -212,6 +212,8 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
         List of dissociation time arrays.
     tolerance : float, optional
         Tolerance for the time difference (in seconds), default is 3.
+    groups : sequence, optional
+        Response group per injection. Each group has its own time origin.
         
     Returns
     -------
@@ -223,8 +225,9 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
 
     for i, element in enumerate(assoc_time_lst):
 
-        if i == 0:
-
+        if i == 0 or (groups is not None and groups[i] != groups[i - 1]):
+            # A late first injection (e.g. after exclusion) needs its own
+            # starting signal, even if another sensor just finished a wash.
             continuos.append(element[0] < tolerance)
 
         else:
