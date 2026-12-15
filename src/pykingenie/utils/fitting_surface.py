@@ -702,6 +702,8 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     order_kd : bool, optional
         Constrain Kd1 <= Kd2 within the supplied bounds. This assigns the
         higher-affinity interaction to site 1 in fits and fixed-parameter refits.
+        With all three shared parameters free, refine the solution within the
+        same bounds to resolve weak-site fits before testing for bound hits.
         The default leaves the labels in the caller's parameter order.
 
     Returns
@@ -751,10 +753,30 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     # The Kds and Rmax span orders of magnitude: on a linear scale, many fits do not converge
     if order_kd:
         kd_indices = (None if fixed_Kd1 else 0, None if fixed_Kd2 else int(not fixed_Kd1))
-        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
-            fit_fx, all_signal, initial_parameters, low_bounds, high_bounds,
-            kd_indices, (Kd1_value, Kd2_value),
-        )
+
+        def solve(start, **options):
+            """Apply the same ordering and bounds to both solver passes."""
+            return _fit_ordered_heterogeneous_kds(
+                fit_fx, all_signal, start, low_bounds, high_bounds,
+                kd_indices, (Kd1_value, Kd2_value), **options,
+            )
+
+        # One common residual scale makes the gradient tolerance independent
+        # of response units without changing the relative weights of groups.
+        response_scale = np.max(np.abs(all_signal)) or 1.0
+        if fixed_Kd1 or fixed_Kd2 or fixed_fraction_site1:
+            # Constrained profiles already compare multiple starts.
+            global_fit_params, cov = solve(initial_parameters, sigma=response_scale, gtol=1e-12)
+        else:
+            # Keep the usual search path, then refine before re_fit checks
+            # bounds. Kd2 and Rmax can grow together with very little change
+            # in RSS, so the default stopping criteria can miss a bound hit.
+            budget = 400 * len(initial_parameters)
+            start, _ = solve(initial_parameters, max_nfev=budget)
+            global_fit_params, cov = solve(
+                start, sigma=response_scale, jac='3-point', max_nfev=budget,
+                ftol=1e-12, xtol=1e-12, gtol=1e-12,
+            )
     else:
         global_fit_params, cov = curve_fit_log_scale(
             fit_fx, 1, all_signal, p0=initial_parameters, bounds=(low_bounds, high_bounds),
@@ -1929,7 +1951,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
-def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values):
+def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values,
+                                   **solver_options):
     """Fit within the original box and the additional constraint Kd1 <= Kd2."""
     initial, lower, upper = [
         np.array(values, dtype=float, copy=True) for values in (initial, low_bounds, high_bounds)
@@ -1954,7 +1977,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
         start = np.clip(initial, lower, upper)
         free = lower < upper
         if free.all():
-            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper))
+            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper), **solver_options)
 
         # A fixed profile value can force the other Kd to a single feasible value.
         def evaluate_free(x, *args):
@@ -1964,6 +1987,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
 
         fitted, cov = curve_fit_log_scale(
             evaluate_free, 1, signal, start[free], bounds=(lower[free], upper[free]),
+            **solver_options,
         )
         start[free] = fitted
         expanded_cov = np.zeros((len(start), len(start)))

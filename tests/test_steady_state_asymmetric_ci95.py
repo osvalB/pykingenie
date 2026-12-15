@@ -5,6 +5,7 @@ import pytest
 
 import pykingenie.fitter_surface as surface
 from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.main import KineticsAnalyzer
 from pykingenie.utils.fitting_surface import (
     _best_steady_state_refit,
     _steady_state_asymmetric_ci95,
@@ -276,6 +277,44 @@ def test_steady_state_profile_rejects_a_jump_over_the_rss_target(scale):
     assert lower == pytest.approx(0.5)
     assert np.isnan(upper)
     assert not blocked
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-4])
+def test_weak_second_site_reaches_same_bound_for_equivalent_signals(scale):
+    c = np.geomspace(0.02, 15.0, 14)
+    noise = np.random.default_rng(14).normal(0, 0.05, c.size)
+    signals = (
+        5.8 * (0.25 * c / (c + 0.25) + 0.75 * c / (c + 1.0)),
+        steady_state_two_site_heterogeneous_ligand(c, 5.8, 0.25, 1.0, 0.25),
+    )
+
+    for signal in signals:
+        fitter = fit_titration(c, scale * (signal + noise), model="two_site_heterogeneous_ligand")
+        row = fitter.fit_params_ss.iloc[0]
+        # The three retries widen Kd1, Kd2 and finally Rmax. The RSS still
+        # decreases up to the last Kd2 ceiling, so this is a bound hit.
+        assert fitter.high_bounds[1] == pytest.approx(150_000.0)
+        assert row["Kd2 [µM]"] == pytest.approx(fitter.high_bounds[1], rel=1e-5)
+        assert np.isnan(row["Kd2_max95"])
+        assert row["fraction_site1_min95"] == pytest.approx(0.000159811, rel=0.001)
+
+        analyzer = KineticsAnalyzer()
+        analyzer.add_fitting(fitter, "weak")
+        qc = analyzer.check_parameter_bounds(kind="steady_state")["weak"]
+        assert qc["flag"] == "error"
+        assert qc["parameters"].set_index("Parameter").loc["Kd2 [µM]", "Near bound"] == "upper"
+
+
+def test_weak_second_site_can_have_an_interior_optimum_beyond_the_highest_dose():
+    c = np.geomspace(0.02, 15.0, 14)
+    signal = steady_state_two_site_heterogeneous_ligand(c, 5.8, 0.25, 1.0, 0.25)
+    signal += np.random.default_rng(8).normal(0, 0.05, c.size)
+    fitter = fit_titration(c, signal, model="two_site_heterogeneous_ligand")
+
+    # Independently minimizing over the two Kds with both site amplitudes
+    # solved linearly gives an interior minimum even though Kd2 >> max(c).
+    assert fitter.Kd2_ss == pytest.approx(287.835, rel=0.001)
+    assert fitter.high_bounds[1] == pytest.approx(15_000.0)
 
 
 def test_steady_state_refit_keeps_the_lowest_finite_rss_across_starts():
