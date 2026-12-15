@@ -879,6 +879,9 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
     if reference_at_bound:
         return limits, True
 
+    # Scale the check to the required RSS increase, allowing for roundoff
+    # in the subtraction when the target is very close to the reference.
+    rss_tolerance = max(-best_excess * 1e-5, 32 * np.finfo(float).eps * rss_desired)
     amplitude_blocked = False
     for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
         inner = log_estimate
@@ -889,10 +892,11 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
                 excess, amplitude_at_bound = trial(outer)
                 if excess >= 0:
                     root = brentq(lambda value: trial(value)[0], *sorted((inner, outer)))
-                    # A bracket endpoint can be beyond both the crossing and
-                    # the amplitude bound. Check the amplitude at the root.
-                    _, amplitude_at_bound = trial(root)
-                    if not amplitude_at_bound:
+                    # A switch between local minima can shrink the bracket
+                    # without reaching the target. Check both RSS and amplitude
+                    # at the root, since the outer trial can hit a bound first.
+                    excess, amplitude_at_bound = trial(root)
+                    if not amplitude_at_bound and abs(excess) <= rss_tolerance:
                         limits[side] = np.clip(np.exp(root), *bounds)
                     amplitude_blocked |= amplitude_at_bound
                     break
@@ -1024,9 +1028,29 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
     return limits
 
 
+def _best_steady_state_refit(fit_model, observed, starts, lower, upper, **kwargs):
+    """Return the lowest finite RSS and nuisance parameters at one fixed value."""
+    lowest = np.inf
+    for initial in starts:
+        try:
+            candidate, _, predictions = fit_model(
+                initial_parameters=np.clip(initial, lower, upper),
+                low_bounds=lower, high_bounds=upper, **kwargs,
+            )
+        except (RuntimeError, ValueError):
+            # A failed start need not invalidate another solution at this value.
+            continue
+        rss = get_rss(observed, concat_signal_lst(predictions))
+        if rss < lowest:
+            lowest, fitted = rss, candidate
+    if not np.isfinite(lowest):
+        raise ValueError("No constrained refit returned a finite RSS.")
+    return lowest, fitted
+
+
 def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
                                   profile_names, *, amplitude_start, high_limits=np.inf,
-                                  **fit_options):
+                                  profile_starts=None, **fit_options):
     """Compute 95% RSS-profile intervals with relaxed nuisance bounds.
 
     Parameters
@@ -1045,6 +1069,10 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
         Zero-based index of the first response amplitude in the full vector.
     high_limits : float or array_like, optional
         Physical upper limits on widened nuisance bounds. Defaults to infinity.
+    profile_starts : callable, optional
+        Given the profile name and trial value, yield extra starting points
+        in the full parameter order. Compare these with the nearest cached
+        solution and keep the lowest finite RSS.
     **fit_options : dict
         Extra arguments forwarded to the model fitter.
 
@@ -1102,13 +1130,13 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                     """
                     if value not in refits:
                         nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
-                        fitted_params, _, predictions = fit_model(
-                            initial_parameters=np.clip(refits[nearest][1], free_lower, free_upper),
-                            low_bounds=free_lower, high_bounds=free_upper,
+                        starts = [refits[nearest][1]]
+                        if profile_starts is not None:
+                            starts.extend(np.asarray(seed)[free] for seed in profile_starts(name, value))
+                        refits[value] = _best_steady_state_refit(
+                            fit_model, observed, starts, free_lower, free_upper,
                             **kwargs, **{f'fixed_{name}': True, f'{name}_value': value},
                         )
-                        rss = get_rss(observed, concat_signal_lst(predictions))
-                        refits[value] = rss, fitted_params
                     rss, fitted_params = refits[value]
                     # The numerical solver can stop just inside an active bound.
                     response = fitted_params[amplitudes]

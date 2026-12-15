@@ -718,7 +718,8 @@ class KineticsFitter(KineticsFitterGeneral):
         group has its own total Rmax. The fit and all RSS refits enforce
         Kd1 <= Kd2, so fraction_site1 refers to the higher-affinity site.
         Profile-RSS 95% confidence limits for Kd1, Kd2, and fraction_site1
-        use their final fit bounds.
+        use their final fit bounds. Constrained refits keep the lowest RSS
+        across starting points and each endpoint must reach the RSS threshold.
 
         Returns
         -------
@@ -801,9 +802,18 @@ class KineticsFitter(KineticsFitterGeneral):
         else:
             names = [self.names[0] for _ in range(n_groups)]
 
+        def profile_starts(name, value):
+            """Seed both separated sites and a weak site beyond the measured doses."""
+            yield p0
+            if name == 'fraction_site1':
+                # If site 2 barely binds, site 1 accounts for nearly all the
+                # observed signal, so total capacity scales as 1 / fraction.
+                yield [Kd_init, kd_max, value, *(np.asarray(p0[3:]) / value)]
+
         intervals = _steady_state_asymmetric_ci95(
             fit_model, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, ('Kd1', 'Kd2', 'fraction_site1'), amplitude_start=3,
+            profile_starts=profile_starts,
             high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
         )
         self.fit_params_ss = pd.DataFrame(

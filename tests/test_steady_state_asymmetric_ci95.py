@@ -6,6 +6,7 @@ import pytest
 import pykingenie.fitter_surface as surface
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import (
+    _best_steady_state_refit,
     _steady_state_asymmetric_ci95,
     _steady_state_profile_limits,
     fit_steady_state_one_site,
@@ -240,6 +241,56 @@ def test_heterogeneous_steady_state_profiles_keep_the_higher_affinity_site_first
     assert row["Kd2_min95"] == pytest.approx(0.682312, rel=0.003)
     assert row["Kd2_min95"] < row["Kd2 [µM]"]
     assert np.isnan(row["Kd2_max95"])
+    # A second ordered solution with very weak site 2 binding allows smaller
+    # fractions than the local crossing at 0.01352.
+    assert row["fraction_site1_min95"] == pytest.approx(0.00468556, rel=0.003)
+
+
+@pytest.mark.parametrize("factored", [True, False], ids=["factored", "per-site"])
+def test_heterogeneous_fraction_profile_follows_lower_rss_minimum(factored):
+    c = np.geomspace(0.02, 15.0, 14)
+    if factored:
+        signal = 5.8 * (0.25 * c / (c + 0.25) + 0.75 * c / (c + 1.0))
+    else:
+        signal = steady_state_two_site_heterogeneous_ligand(c, 5.8, 0.25, 1.0, 0.25)
+    signal += np.random.default_rng(40).normal(0, 0.05, c.size)
+
+    fitter = fit_titration(c, signal, model="two_site_heterogeneous_ligand")
+    row = fitter.fit_params_ss.iloc[0]
+
+    # Equivalent arithmetic used to switch between two ordered minima near
+    # fraction 0.747. Profiling both Kds with Rmax solved analytically gives
+    # the crossing below, with Kd1 ~ 0.642 and Kd2 ~ 6.30.
+    assert row["fraction_site1"] == pytest.approx(0.55254, abs=1e-4)
+    assert row["fraction_site1_max95"] == pytest.approx(0.93802229, abs=1e-5)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-14])
+def test_steady_state_profile_rejects_a_jump_over_the_rss_target(scale):
+    def profile_at(value):
+        # Only the lower side crosses the threshold continuously.
+        return scale * ((value - 1.0) ** 2 + (value >= 1.25)), False
+
+    (lower, upper), blocked = _steady_state_profile_limits(profile_at, 1.0, (0.25, 4.0), 0.25 * scale)
+
+    assert lower == pytest.approx(0.5)
+    assert np.isnan(upper)
+    assert not blocked
+
+
+def test_steady_state_refit_keeps_the_lowest_finite_rss_across_starts():
+    def fit_model(*, initial_parameters, **kwargs):
+        if initial_parameters[0] == 0:
+            raise RuntimeError("This start failed")
+        return initial_parameters, None, [initial_parameters]
+
+    observed = np.array([1.0])
+    failed = [[0.0], [np.nan]]
+    rss, fitted = _best_steady_state_refit(fit_model, observed, [[3.0], *failed, [1.5], [2.0]], [0], [5])
+    assert rss == pytest.approx(0.25)
+    np.testing.assert_array_equal(fitted, [1.5])
+    with pytest.raises(ValueError, match="finite RSS"):
+        _best_steady_state_refit(fit_model, observed, failed, [0], [5])
 
 
 @pytest.mark.parametrize(
