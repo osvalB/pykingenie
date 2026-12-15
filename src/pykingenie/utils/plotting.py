@@ -314,32 +314,58 @@ def plot_traces_all(pyKinetics, legends_df,
     return subplot_fig
 
 
+def _steady_state_plot_model(fit, group):
+    """Select a group's saved model, inferring it only for fits without a steady-state key."""
+    table = getattr(fit, 'fit_params_ss', None)
+    if not isinstance(table, pd.DataFrame) or group >= len(table) or not table.columns.is_unique:
+        return None
+
+    # Steady-state fit keys match the signal function names. A cooperative fit
+    # missing sigma must never fall through to the independent two-site model.
+    key = getattr(fit, 'fit_model', None)
+    has_key = isinstance(key, str) and key.startswith('steady_state_')
+    row = table.iloc[group]
+    for model, columns in _STEADY_STATE_MODELS:
+        if has_key and key != model.__name__:
+            continue
+        if all(column in row for column in columns):
+            try:
+                parameters = row[list(columns)].to_numpy(dtype=float, na_value=np.nan)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if np.isfinite(parameters).all():
+                return model, parameters
+            break
+    return None
+
+
 def _steady_state_fit_line(fit, group, concentrations, predictions):
-    """Evaluate the saved model over the positive doses shown for this group."""
+    """Draw a smooth model only if it reproduces this group's saved predictions."""
     positive = np.isfinite(concentrations) & (concentrations > 0)
     predicted = positive & np.isfinite(predictions)
-    visible_doses = concentrations[positive]
-    fit_params = getattr(fit, 'fit_params_ss', None)
-    if predicted.any() and fit_params is not None and group < len(fit_params):
-        low, high = visible_doses.min(), visible_doses.max()
-        if low < high:
-            row = fit_params.iloc[group]
-            # The parameter columns identify the steady-state model even when
-            # the fitter also holds results from a kinetic fit.
-            for model, columns in _STEADY_STATE_MODELS:
-                if all(column in row for column in columns):
-                    parameters = row[list(columns)].to_numpy(dtype=float)
-                    if np.isfinite(parameters).all():
-                        grid = np.geomspace(low, high, 128)
-                        response = model(grid, *parameters)
-                        if np.isfinite(response).all():
-                            return grid, response
-                    break
-
-    # Older fitters may have saved predictions without the model parameters.
-    doses = concentrations[predicted]
+    doses, saved = concentrations[predicted], predictions[predicted]
     order = np.argsort(doses)
-    return doses[order], predictions[predicted][order]
+    fallback = doses[order], saved[order]
+    if not doses.size:
+        return fallback
+
+    visible = concentrations[positive]
+    low, high = visible.min(), visible.max()
+    selected = _steady_state_plot_model(fit, group)
+    if selected is None or low == high:
+        return fallback
+
+    model, parameters = selected
+    try:
+        with np.errstate(divide='raise', invalid='raise', over='raise'):
+            # A fixed absolute tolerance could hide a mismatch at low signal scales.
+            if not np.allclose(model(doses, *parameters), saved, rtol=1e-7, atol=0):
+                return fallback
+            grid = np.geomspace(low, high, 128)
+            response = model(grid, *parameters)
+    except (ValueError, FloatingPointError):
+        return fallback
+    return (grid, response) if np.isfinite(response).all() else fallback
 
 
 def plot_steady_state(pyKinetics,
@@ -356,7 +382,8 @@ def plot_steady_state(pyKinetics,
 
     A gray × marks each observation excluded from the steady-state fit,
     even when the fitted line is hidden. The line evaluates the saved model
-    on a separate concentration grid.
+    on a separate concentration grid when it agrees with the saved predictions.
+    Otherwise the line connects finite predictions at positive concentrations.
 
     Parameters
     ----------

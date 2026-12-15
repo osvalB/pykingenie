@@ -408,8 +408,11 @@ def test_plotly_steady_state_draws_the_model_across_alternating_exclusions(model
 
 
 @pytest.mark.parametrize("fit_params", [
-    None, pd.DataFrame({"Kd [µM]": [np.nan], "Smax": [4.0]}),
-], ids=["missing-model-parameters", "incomplete-model-parameters"])
+    None,
+    pd.DataFrame({"Kd [µM]": [np.nan], "Smax": [4.0]}),
+    pd.DataFrame({"Kd [µM]": ["unknown"], "Smax": [4.0]}),
+    pd.DataFrame({"Kd1 [µM]": [0.1], "Kd2 [µM]": [3.0], "Rmax": [4.0], "fraction_site1": [1.2]}),
+], ids=["missing-model-parameters", "incomplete-model-parameters", "non-numeric-kd", "invalid-fraction"])
 def test_plotly_steady_state_connects_finite_saved_predictions_without_model_parameters(fit_params):
     fit = SimpleNamespace(
         names=["sample_id_0", "sample_id_1"],
@@ -427,6 +430,53 @@ def test_plotly_steady_state_connects_finite_saved_predictions_without_model_par
     hidden = plot_steady_state(kinetics)
     assert all(trace.mode == "markers" for trace in hidden.data)
     assert any(trace.name == "Excluded (not at equilibrium)" for trace in hidden.data)
+
+
+@pytest.mark.parametrize(("fit_model", "sigma", "saved_sigma"), [
+    ("steady_state_two_site_cooperative", None, 3.0),
+    ("steady_state_two_site_cooperative", pd.NA, 3.0),
+    ("steady_state_two_site_cooperative", 2.0, 3.0),
+    # Even identical predictions at sigma=1 cannot supply a missing model parameter.
+    ("steady_state_two_site_cooperative", None, 1.0),
+    (None, None, 3.0),
+], ids=["absent-sigma", "nullable-sigma", "changed-sigma", "explicit-model", "legacy-no-model"])
+def test_plotly_uses_saved_predictions_for_incomplete_or_inconsistent_cooperative_fits(
+        fit_model, sigma, saved_sigma):
+    doses = np.array([2.0, 1.0, 0.5, 0.25])
+    signals = steady_state_two_site_cooperative(doses, 2.5, 5.0, 0.5, saved_sigma)
+    predictions = signals.copy()
+    predictions[1] = np.nan
+    table = pd.DataFrame({"Rmax_PL": [2.5], "Rmax_LPL": [5.0], "Kd [µM]": [0.5]})
+    if sigma is not None:
+        table["sigma"] = sigma
+    fit = SimpleNamespace(
+        names=["sample_id_0"], lig_conc_lst_per_id=[doses], signal_ss=[signals],
+        signal_ss_fit=[predictions], fit_params_ss=table, fit_model=fit_model,
+    )
+
+    figure = plot_steady_state(analyzer(sample=fit), plot_fit=True)
+
+    line, = [trace for trace in figure.data if trace.mode == "lines"]
+    np.testing.assert_array_equal(line.x, doses[[3, 2, 0]])
+    np.testing.assert_array_equal(line.y, signals[[3, 2, 0]])
+    assert np.isnan(predictions[1])
+
+
+def test_plotly_validates_legacy_parameters_at_small_signal_scales():
+    doses = np.array([0.1, 0.5, 1.0])
+    predictions = steady_state_one_site(doses, 5e-12, 0.5)
+    fit = SimpleNamespace(
+        names=["sample_id_0"], lig_conc_lst_per_id=[doses], signal_ss=[predictions],
+        signal_ss_fit=[predictions], fit_params_ss=pd.DataFrame({"Smax": [5e-12], "Kd [µM]": [0.5]}),
+    )
+    kinetics = analyzer(sample=fit)
+    line, = [t for t in plot_steady_state(kinetics, plot_fit=True).data if t.mode == "lines"]
+    assert len(line.x) == 128
+
+    fit.fit_params_ss.loc[0, "Smax"] *= 2
+    line, = [t for t in plot_steady_state(kinetics, plot_fit=True).data if t.mode == "lines"]
+    np.testing.assert_array_equal(line.x, doses)
+    np.testing.assert_array_equal(line.y, predictions)
 
 
 # A saved fit is scored with its own curves, whatever a later fit leaves out
