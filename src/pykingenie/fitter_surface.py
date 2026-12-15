@@ -79,9 +79,13 @@ def _dissociation_fit_start(signals):
     return [0.1, *amplitudes], low_bounds, high_bounds
 
 
-def _has_distinct_dissociation_times(times):
-    """Check whether any trace can constrain a shared dissociation rate."""
-    return any(len(time) >= 2 and np.ptp(time) > 0 for time in times)
+def _has_distinct_dissociation_times(times, signals):
+    """Require a trace with finite responses at two distinct measured times."""
+    for time, signal in zip(times, signals, strict=True):
+        observed, _ = observed_pairs(time, signal)
+        if observed.size >= 2 and np.ptp(observed) > 0:
+            return True
+    return False
 
 
 def without_excluded_curves(method):
@@ -1558,7 +1562,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 self.time_disso_lst_subset.append(time[within_limit])
 
         indices, signals, times, _, delays = self._dissociation_fit_data()
-        if not _has_distinct_dissociation_times(times):
+        if not _has_distinct_dissociation_times(times, signals):
             raise ValueError("Dissociation-only fitting requires two distinct retained times in at least one trace.")
 
         self.p0, self.low_bounds, self.high_bounds = _dissociation_fit_start(signals)
@@ -1633,20 +1637,21 @@ class KineticsFitter(KineticsFitterGeneral):
         informative = []
         for i in range(len(signals)):
             fold_times = remove_at(times, i)
-            if not _has_distinct_dissociation_times(fold_times):
+            fold_signals = remove_at(signals, i)
+            if not _has_distinct_dissociation_times(fold_times, fold_signals):
                 continue
 
             # The shared rate is first, followed by one amplitude per fitted trace.
             s0_index = i + 1
             try:
                 fit_loo, _, _ = fit_one_site_dissociation(
-                    remove_at(signals, i), fold_times, remove_at(params, s0_index),
+                    fold_signals, fold_times, remove_at(params, s0_index),
                     low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )
                 k_off_loo.append(fit_loo[0])
                 # Dropping a trace with only one retained time removes an
                 # amplitude but no information about the shared rate.
-                informative.append(_has_distinct_dissociation_times([times[i]]))
+                informative.append(_has_distinct_dissociation_times([times[i]], [signals[i]]))
             except Exception:
                 continue
 

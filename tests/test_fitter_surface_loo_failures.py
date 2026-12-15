@@ -97,7 +97,6 @@ def test_calc_leave_one_out_errors_rejects_unavailable_model(model):
 
 @pytest.mark.parametrize("model, method_name, expected", [
     ("association", "one_site_association_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
-    ("dissociation", "one_site_dissociation_loo", {"k_off_loo": 0.03}),
     ("one_site", "one_site_assoc_and_disso_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
     ("two_site", "two_site_assoc_and_disso_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
     ("cooperative", "two_site_assoc_and_disso_loo", {
@@ -131,6 +130,18 @@ def test_loo_skips_invalid_data_and_keeps_successful_fit(model, method_name, exp
         assert np.isnan(getattr(fitter, attribute + "_std"))
     assert fitter.df_fit_loo.shape == (1, len(expected))
     assert fitter.df_fit_loo.isna().all(axis=None)
+
+
+def test_loo_omitting_an_all_missing_wash_gives_no_rate_information():
+    """The only solvable fold drops a curve with no measured decay."""
+    fitter = _create_loo_fitter("dissociation")
+    fitter.one_site_dissociation_loo()
+
+    assert fitter.k_off_loo == pytest.approx([0.03])
+    assert np.isnan(fitter.k_off_loo_mean)
+    assert np.isnan(fitter.k_off_loo_std)
+    assert fitter.df_fit_loo.shape == (1, 1)
+    assert np.isnan(fitter.df_fit_loo.at[0, "k_off [1/s]"])
 
 
 def test_only_finite_estimates_count_per_parameter():

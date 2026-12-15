@@ -9,6 +9,7 @@ import pytest
 from pykingenie import KineticsAnalyzer, SurfaceCsvExperiment
 from pykingenie.utils.fit_results import saved_fit_residuals
 
+from .test_dissociation_fraction import decay, fitter as dissociation_fitter
 from .test_surface_csv import concs, read_traces_file, steps_file, traces_file
 
 
@@ -149,3 +150,31 @@ def test_limited_wash_keeps_other_readings_and_saved_counts(tmp_path, attribute)
     assert count == 499
     assert ka.check_kinetics_fit_rmse()["sample"]["traces"]["Fitted points"].sum() == count
     assert np.isnan(getattr(fit, attribute)[-1][25])
+
+
+@pytest.mark.parametrize("missing", [np.nan, np.inf, -np.inf])
+def test_dissociation_rate_needs_two_observed_times_in_one_trace(missing):
+    fit = dissociation_fitter(np.array([1., missing]), np.array([missing, 2.]))
+    with pytest.raises(ValueError, match="two distinct retained times"):
+        fit.fit_one_site_dissociation()
+
+
+@pytest.mark.parametrize("trim, limit", [(0, 0), (1, 5)])
+def test_missing_response_cannot_make_a_dissociation_fold_informative(trim, limit):
+    short = np.array([1., np.nan]) if not trim else np.array([2., 1., np.nan, np.nan, np.nan, 0.5])
+    fit = dissociation_fitter(decay(0.5), short, trim_time=trim)
+    fit.fit_one_site_dissociation(time_limit=limit, calc_loo=True)
+    # Only dropping the one-point curve leaves a measurable decay. That
+    # omission removes no rate information, so it cannot enter the summary.
+    assert fit.k_off_loo == pytest.approx([fit.k_off])
+    assert np.isnan(fit.k_off_loo_mean)
+    assert np.isnan(fit.k_off_loo_std)
+    assert fit.df_fit_loo.isna().all(axis=None)
+
+
+def test_missing_response_omission_excluded_from_multiple_rate_refits():
+    fit = dissociation_fitter(np.array([1., np.nan]), decay(0.3), decay(0.6))
+    fit.fit_one_site_dissociation(calc_loo=True)
+    assert len(fit.k_off_loo) == 3
+    assert fit.k_off_loo_mean == pytest.approx(np.mean(fit.k_off_loo[1:]))
+    assert fit.k_off_loo_std == pytest.approx(np.std(fit.k_off_loo[1:]))

@@ -145,6 +145,10 @@ Pre-fit checks use the remaining finite pairs. The highest concentration
 needs at least ten such association readings for the equilibrium check.
 Kinetic fitting, leave-one-out refits, RSS profiles and residual statistics
 exclude missing pairs as well as any points excluded by time trimming.
+A dissociation-only fit needs at least one curve with finite responses at
+two distinct retained times. A leave-one-out estimate contributes to the
+rate summary only if the omitted curve and at least one remaining curve
+each meet that requirement.
 If fitting fails, the analyzer warns with the sample name and reason.
 
 Noise, association end, and points to half
