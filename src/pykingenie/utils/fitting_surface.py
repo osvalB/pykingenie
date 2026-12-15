@@ -1670,6 +1670,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
 
     order_kd : bool, optional
         Require Kd1 <= Kd2 while retaining the supplied parameter bounds.
+        With all five site parameters free, try both assignments of the
+        starting off-rates and fractions and retain the lower masked RSS.
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
         to fit (see trim_masks). The model is still evaluated at every point,
@@ -1833,10 +1835,32 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
             None if fixed_Kd1 else 0,
             None if fixed_Kd2 else int(not fixed_Kd1) + int(not fixed_koff1),
         )
-        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
-            fit_fx_points, signal_points, initial_parameters, low_bounds, high_bounds,
-            kd_indices, (Kd1_value, Kd2_value),
-        )
+        starts = [initial_parameters]
+        if not any((fixed_Kd1, fixed_koff1, fixed_Kd2, fixed_koff2, fixed_fraction_site1)):
+            # A grid optimum can assign the fast decay to the wrong population.
+            # The ordered Kds cannot cross to undo that assignment during fitting.
+            alternate = np.array(initial_parameters, dtype=float, copy=True)
+            alternate[[1, 3]] = alternate[[3, 1]]
+            alternate[4] = 1 - alternate[4]
+            if not np.array_equal(alternate, initial_parameters):
+                starts.append(alternate)
+
+        best_rss = np.inf
+        for attempt, start in enumerate(starts, 1):
+            try:
+                params, candidate_cov = _fit_ordered_heterogeneous_kds(
+                    fit_fx_points, signal_points, start, low_bounds, high_bounds,
+                    kd_indices, (Kd1_value, Kd2_value),
+                )
+            except (RuntimeError, ValueError):
+                if attempt == len(starts) and not np.isfinite(best_rss):
+                    raise
+                continue
+            rss = get_rss(signal_points, fit_fx_points(1, *params))
+            if rss < best_rss:
+                global_fit_params, cov, best_rss = params, candidate_cov, rss
+        if not np.isfinite(best_rss):
+            raise RuntimeError("No ordered heterogeneous-ligand fit returned a finite RSS.")
     else:
         global_fit_params, cov = curve_fit_log_scale(
             fit_fx_points,
