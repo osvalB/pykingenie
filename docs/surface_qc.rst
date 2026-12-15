@@ -434,21 +434,28 @@ Dissociation fraction and parameter bounds
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and
-  ``start > 0``. This uses the measured step, including measurements after
-  a time-limited fit's prediction ends. At the highest concentration
+  ``start > 0``. For an active dissociation-only fit, the calculation also
+  excludes samples at or beyond its time limit. At the highest concentration
   in either mode, one replicate strictly above **5%** makes the diagnostic
   ``pass``. If at least one fraction is available and none exceeds 5%,
   it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
   classifier adds an upper-limit warning for ``k_off`` and KD only when
   the fraction diagnostic warns **and** the active fit includes a
   dissociation prediction. A missing fraction adds no reason by itself.
+* **Skipped highest dose.** When every replicate at the highest concentration
+  falls outside the dissociation-only fit window, the fraction diagnostic
+  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
+  with fitted points. If at least one fraction there is available and none
+  exceeds the configured threshold, QC warns that ``k_off`` may only be an
+  upper limit. This additional warning leaves bound failures intact.
 * **Parameter bounds.** For each fitted parameter and each bound, the
   parameter is near that bound when ``abs(value - bound) <= 0.01 *
   abs(bound)``. A zero bound requires an exact zero. The lower bound is
   used if both match. Parameters whose names begin with ``Kd``, ``k_``,
   or ``sigma`` fail at a bound. Other parameters at a bound, such as a
-  fitted Smax or t0, warn. With the upper-limit warning above, a parameter
-  beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
+  fitted Smax or t0, warn. When the original highest-dose diagnostic warns
+  and the fit predicts dissociation, a parameter beginning with ``Kd`` or
+  ``k_off`` near its **lower** bound contributes
   a warning instead of a failure. Upper bounds and other binding
   parameters still fail.
 
