@@ -173,6 +173,7 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
 
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
                                         assoc_mask_lst=None, *, cycle_id=None, guess_s0_at=None,
+                                        fit_initial_state_at=None,
                                         cycle_transitions=None):
     """
     Guess the initial signal only for the association traces that need it.
@@ -204,6 +205,8 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         transition from a preceding injection, otherwise None.
     guess_s0_at : int or sequence of int, optional
         Traces that need their starting signal estimated from the observations.
+    fit_initial_state_at : int or sequence of int, optional
+        Skip fixed guesses for traces whose occupancy is fitted.
 
     Returns
     -------
@@ -213,7 +216,8 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
     # This function is AI generated.
     starts_empty, chained = association_state_flags(
         assoc_time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
-    needed = sorted(set(np.flatnonzero(~(starts_empty | chained))) | set(_trace_indices(guess_s0_at)))
+    needed = set(np.flatnonzero(~(starts_empty | chained))) | set(_trace_indices(guess_s0_at))
+    needed = sorted(needed.difference(_trace_indices(fit_initial_state_at)))
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -1158,7 +1162,8 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              fixed_t0=True,
                              fixed_Kd=False, Kd_value=None,
                              fixed_koff=False, koff_value=None,
-                             mask_lst=None, *, disso_time_lst=None, cycle_id=None, guess_s0_at=None,
+                             mask_lst=None, *, disso_time_lst=None, cycle_id=None,
+                             fit_initial_state_at=None, guess_s0_at=None,
                              cycle_transitions=None, phase_switches=None):
     """
     Global fit to a list of association traces - one-to-one binding model.
@@ -1208,6 +1213,11 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
+    fit_initial_state_at : int or sequence of int, optional
+        Fit one initial occupancy fraction in [0, 1] per specified trace.
+        Fractions follow the capacities in the parameter vector. The starting
+        response is the fraction times the trace's Smax. This takes precedence
+        over a fixed starting signal for the same trace.
     guess_s0_at : int or sequence of int, optional
         Estimate the starting signal at this trace if a previous injection
         was omitted.
@@ -1234,6 +1244,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
         s0_guesses = initial_signal_guesses_where_needed(
             time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst,
+            fit_initial_state_at=fit_initial_state_at,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
         for i, empty in enumerate(starts_empty):
             if empty and i not in guess_s0_at:
@@ -1244,6 +1255,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
+    responses = smax_idx if shared_smax else range(len(signal_lst))
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        signal_lst, mask_lst, start, responses, fractions=(None,))
 
     # Pre-compute slice boundaries
     _n_traces = len(time_lst)
@@ -1266,7 +1281,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             t            = assoc_grid[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            s0 = prev_disso_end if chained[i] and i not in guess_s0_at else s0_guesses[i]
+            if i in state_layout:
+                s0 = s_max * args[state_layout[i].start]
+            else:
+                s0 = prev_disso_end if chained[i] and i not in guess_s0_at else s0_guesses[i]
             predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
             out[_offsets[i]:_offsets[i + 1]] = predicted[:_lengths[i]]
             if cycle_id is not None:
@@ -1415,7 +1433,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  s0_guesses=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, cycle_id=None, guess_s0_at=None, cycle_transitions=None, phase_switches=None):
+                                 *, cycle_id=None, fit_initial_state_at=None, guess_s0_at=None, cycle_transitions=None, phase_switches=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one binding model.
     
@@ -1472,6 +1490,11 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
+    fit_initial_state_at : int or sequence of int, optional
+        Fit one initial occupancy fraction in [0, 1] per specified trace.
+        Fractions follow the capacities in the parameter vector. The starting
+        response is the fraction times the trace's Smax. This takes precedence
+        over a fixed starting signal for the same trace.
     guess_s0_at : int or sequence of int, optional
         Estimate the starting signal from the observations at this injection.
         Used when a preceding injection is omitted during leave-one-out.
@@ -1499,6 +1522,10 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     start = 2 - sum([fixed_Kd, fixed_koff])
 
     n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
+    responses = smax_idx if shared_smax else range(len(assoc_signal_lst))
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, start + n_t0s, responses, fractions=(None,))
 
     starts_empty, chained = association_state_flags(
         time_lst_assoc, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
@@ -1514,8 +1541,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     if s0_guesses is None:
         s0_guesses = initial_signal_guesses_where_needed(
             assoc_time_lst, assoc_signal_lst, disso_time_lst, assoc_mask_lst=assoc_mask_lst,
+            fit_initial_state_at=fit_initial_state_at,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
-    missing_guesses = [i for i in guess_s0_at if s0_guesses[i] is None]
+    missing_guesses = [i for i in guess_s0_at if i not in state_layout and s0_guesses[i] is None]
     if missing_guesses:
         s0_guesses = list(s0_guesses)
         guesses = guess_initial_signal(
@@ -1575,7 +1603,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if i in guess_s0_at:
+            if i in state_layout:
+                s0, carries_state = s_max * args[state_layout[i].start], False
+            elif i in guess_s0_at:
                 s0, carries_state = s0s[i], False
             elif starts_empty[i]:
                 s0, carries_state = 0.0, False
@@ -1629,6 +1659,11 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             block = np.zeros((len(tau), len(args))) if assoc_tails[i] else jac[rows_a]
             if carries_state:
                 np.multiply(decay[:, None], prev_disso_grad, out=block)
+            elif i in state_layout:
+                # s0 = Smax * occupancy. Both derivatives propagate into later injections.
+                i_state = state_layout[i].start
+                block[:, i_state] = s_max * decay
+                block[:, i_smax] = args[i_state] * decay
             amplitude = (s0 - s_eq) * decay
             block[:, i_smax] += (1 - decay) * (analyte_conc / (analyte_conc + Kd))
             if i_kd is not None:

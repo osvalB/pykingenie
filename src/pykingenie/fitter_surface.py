@@ -251,7 +251,9 @@ class KineticsFitter(KineticsFitterGeneral):
             sequence preserves the historical timing rules.
         initial_state_traces : sequence of int, optional
             Zero-based indices whose preceding injections were excluded.
-            Estimate their starting state from the retained association.
+            For 1:1 fits, each listed trace adds one fitted occupancy
+            fraction after the capacities. RSS profiles refit these fractions
+            together with the other free parameters.
         cycle_transitions : sequence, optional
             Each entry is None or the (dissociation tail, association head)
             in seconds at a recorded transition from the preceding injection.
@@ -276,7 +278,8 @@ class KineticsFitter(KineticsFitterGeneral):
         self.time_assoc_lst   = time_assoc_lst
         self.time_disso_lst   = time_diss_lst
         self.cycle_id = tuple(cycle_id) if cycle_id is not None else None
-        self.initial_state_traces = tuple(initial_state_traces)
+        # Keep parameter labels in the same trace order as the state block.
+        self.initial_state_traces = tuple(sorted(set(initial_state_traces)))
         self.cycle_transitions = tuple(cycle_transitions) if cycle_transitions is not None else None
         self.phase_switches = tuple(phase_switches) if phase_switches is not None else None
         if self.phase_switches is not None and len(self.phase_switches) != len(time_assoc_lst):
@@ -329,14 +332,14 @@ class KineticsFitter(KineticsFitterGeneral):
         return {'assoc_mask_lst': trim_masks(time_assoc_lst, self.trim_time),
                 'disso_mask_lst': trim_masks(time_disso_lst, self.trim_time)}
 
-    def _initial_state_options(self, parameter, omitted, restart):
+    def _initial_state_options(self, omitted, restart):
         """Remap selected starting states and add any trace affected by LOO."""
         traces = set(self.initial_state_traces)
         if omitted is not None:
             traces = {trace - (trace > omitted) for trace in traces if trace != omitted}
             if restart:
                 traces.add(omitted)
-        return {parameter: tuple(sorted(traces))} if traces else {}
+        return {'fit_initial_state_at': tuple(sorted(traces))} if traces else {}
 
     def _cycle_fit_options(self, omitted):
         if self.cycle_id is None:
@@ -381,12 +384,11 @@ class KineticsFitter(KineticsFitterGeneral):
             [np.asarray(y)[idx] for y, idx in zip(self.disso_lst, disso)],
         )
 
-    def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *,
-                           state_parameter='fit_initial_state_at', restart=False):
+    def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *, restart=False):
         """Return the point masks, cycle IDs and starting-state setup for a joint refit."""
         options = self._fit_masks(time_assoc_lst, time_disso_lst)
         options.update(self._cycle_fit_options(omitted))
-        options.update(self._initial_state_options(state_parameter, omitted, restart))
+        options.update(self._initial_state_options(omitted, restart))
         options.update(self._phase_switch_options(omitted))
         return options
 
@@ -396,8 +398,8 @@ class KineticsFitter(KineticsFitterGeneral):
         if self.cycle_id is not None and time_disso_lst is not None:
             options['disso_time_lst'] = time_disso_lst
             options.update(self._cycle_fit_options(omitted))
-            options.update(self._initial_state_options('guess_s0_at', omitted, restart))
             options.update(self._phase_switch_options(omitted))
+        options.update(self._initial_state_options(omitted, restart))
         return options
 
     @staticmethod
@@ -1107,10 +1109,7 @@ class KineticsFitter(KineticsFitterGeneral):
         low_bounds  += [x/15 for x in p0[2:]]
         high_bounds += [x*self.Smax_upper_bound_factor for x in p0[2:]]
 
-        self.p0           = p0
-        self.low_bounds  = low_bounds
-        self.high_bounds = high_bounds
-
+        base_count = len(p0)
         fit, cov, fit_vals = fit_one_site_association(
             self.assoc_lst,self.time_assoc_lst,self.lig_conc_lst,
             p0,low_bounds,high_bounds,smax_idx=self.smax_id,shared_smax=shared_smax,
@@ -1118,13 +1117,15 @@ class KineticsFitter(KineticsFitterGeneral):
         )
 
         self.params = fit
+        self.p0, self.low_bounds, self.high_bounds = self._include_initial_state_bounds(
+            fit, p0, low_bounds, high_bounds)
 
         self._store_correlation(cov, ['Kd [µM]', 'k_off [1/s]'] + self._amplitude_labels('Smax', shared_smax))
         self.signal_assoc_fit = fit_vals
 
         self.Kd = fit[0]
         self.k_off = fit[1]
-        self.Smax = fit[2:]
+        self.Smax = fit[2:base_count]
 
         # Create a dataframe with the fitted parameters
         df_fit = pd.DataFrame({'Kd [µM]':   self.Kd,
@@ -1136,7 +1137,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         df_error = pd.DataFrame({'Kd [µM]':   rel_error[0],
                                  'k_off': rel_error[1],
-                                 'Smax': rel_error[2:]})
+                                 'Smax': rel_error[2:base_count]})
 
         self.fit_params_kinetics       = df_fit
         self.fit_params_kinetics_error = df_error
@@ -1608,7 +1609,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 smax_idx=self.smax_id,
                 shared_smax=shared_smax,
                 fixed_t0=fixed_t0,
-                **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst, state_parameter='guess_s0_at'))
+                **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst))
+            p0, low_bounds, high_bounds = self._include_initial_state_bounds(fit, p0, low_bounds, high_bounds)
 
         self.signal_assoc_fit = fit_vals_assoc
         self.signal_disso_fit = fit_vals_disso
@@ -1772,7 +1774,6 @@ class KineticsFitter(KineticsFitterGeneral):
                 'high_bounds' : temp_high_bounds,
                 **self._joint_fit_options(
                     temp_time_assoc_lst, temp_time_disso_lst, omitted=i,
-                    state_parameter='fit_initial_state_at' if fit_ktr else 'guess_s0_at',
                     restart=i in state_refits)
             }
 
@@ -2986,10 +2987,7 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_assoc_fit,)
             mask_groups = (options['mask_lst'],)
         else:
-            ordinary_one_site = model == 'one_site_association_and_dissociation' and not fit_settings['fit_ktr']
-            options = self._joint_fit_options(
-                self.time_assoc_lst, self.time_disso_lst,
-                state_parameter='guess_s0_at' if ordinary_one_site else 'fit_initial_state_at')
+            options = self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
             if model == 'two_site_association_and_dissociation':
                 joint_fit = fit_two_site_assoc_and_disso
                 fit_options = {'fit_sigma': self.fit_sigma}
@@ -3052,16 +3050,10 @@ class KineticsFitter(KineticsFitterGeneral):
                 s0_guesses = initial_signal_guesses_where_needed(
                     self.time_assoc_lst, self.assoc_lst, self.time_disso_lst,
                     assoc_mask_lst=options['assoc_mask_lst'], cycle_id=options.get('cycle_id'),
-                    guess_s0_at=options.get('guess_s0_at'),
+                    fit_initial_state_at=options.get('fit_initial_state_at'),
                     cycle_transitions=options.get('cycle_transitions'),
                 )
                 fit_options = {'s0_guesses': s0_guesses}
-
-            if options.get('fit_initial_state_at'):
-                state_width = 1 if model == 'one_site_association_and_dissociation' else 2
-                n_states = len(self.initial_state_traces) * state_width
-                high_limits = np.broadcast_to(high_limits, (len(self.params),)).copy()
-                high_limits[-n_states:] = 1.0
 
             fit_model = partial(
                 joint_fit, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
@@ -3083,6 +3075,16 @@ class KineticsFitter(KineticsFitterGeneral):
                     fitted_groups = (assoc, disso)
                 except (RuntimeError, ValueError):
                     profile_params = None
+
+        if model != 'one_site_dissociation' and self.initial_state_traces:
+            one_site = model in ('one_site_association', 'one_site_association_and_dissociation')
+            n_states = len(self.initial_state_traces) * (1 if one_site else 2)
+            if one_site:
+                start = 2 if model == 'one_site_association' else self.smax_param_start
+                if len(self.params) != start + len(self.Smax) + n_states:
+                    raise ValueError("Saved fit lacks fitted initial occupancies. Refit before calculating intervals.")
+            high_limits = np.broadcast_to(high_limits, (len(self.params),)).copy()
+            high_limits[-n_states:] = 1.0
 
         intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
@@ -3156,10 +3158,11 @@ class KineticsFitter(KineticsFitterGeneral):
         self.fit_one_site_assoc_and_disso(shared_smax=shared_smax)
         self.model = "one_site_if_assoc_and_disso"
 
-        # Get the initial parameters from the single site fit
-        p0          = self.p0
-        low_bounds  = self.low_bounds
-        high_bounds = self.high_bounds
+        # The induced model seeds its own two-state occupancy for each affected trace.
+        base_count = 2 + len(self.Smax)
+        p0 = self.p0[:base_count]
+        low_bounds = self.low_bounds[:base_count]
+        high_bounds = self.high_bounds[:base_count]
 
         # Find kon from Kd (1st fitted param) and koff (2nd fitted param)
         kon = p0[1] / p0[0]

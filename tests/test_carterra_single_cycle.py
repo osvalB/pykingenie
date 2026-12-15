@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 import pykingenie.fitter_surface as fitter_surface
-import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie import CarterraExperiment, KineticsAnalyzer
 from pykingenie.utils.processing import detect_time_list_continuos
 
@@ -130,27 +129,17 @@ def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkey
     fitter.fit_one_site_assoc_and_disso(shared_smax=True, calc_loo=False)
 
     native_fit = fitter_surface.fit_one_site_assoc_and_disso
-    native_guess = fitting_surface.guess_initial_signal
     refits = []
-    guessed_starts = []
-
-    def record_guess(times, signals, **kwargs):
-        guessed_starts.extend(t[0] for t in times)
-        return native_guess(times, signals, **kwargs)
 
     def record_fit(**kwargs):
         result = native_fit(**kwargs)
         refits.append((kwargs, result))
         return result
 
-    monkeypatch.setattr(fitting_surface, "guess_initial_signal", record_guess)
     monkeypatch.setattr(fitter_surface, "fit_one_site_assoc_and_disso", record_fit)
     fitter.one_site_assoc_and_disso_loo()
 
     assert len(refits) == len(fitter.Kd_loo) == len(fitter.k_off_loo) == 3
-    np.testing.assert_allclose(
-        guessed_starts, [fitter.time_assoc_lst[1][0], fitter.time_assoc_lst[2][0]]
-    )
     for omitted, (inputs, result) in enumerate(refits):
         retained = [i for i in range(3) if i != omitted]
         np.testing.assert_allclose(
@@ -158,7 +147,15 @@ def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkey
             [fitter.time_assoc_lst[i][0] for i in retained],
         )
         params, _, associations, dissociations = result
-        np.testing.assert_allclose(params, [0.2, 0.02, 10], rtol=0.05)
+        np.testing.assert_allclose(params[:3], [0.2, 0.02, 10], rtol=0.05)
+        if omitted < 2:
+            assert inputs["fit_initial_state_at"] == (omitted,)
+            assert len(params) == 4
+            assert 0 < params[3] < 1
+            assert associations[omitted][0] == pytest.approx(params[2] * params[3])
+        else:
+            assert "fit_initial_state_at" not in inputs
+            assert len(params) == 3
         continuity = detect_time_list_continuos(
             inputs["assoc_time_lst"], inputs["disso_time_lst"]
         )
