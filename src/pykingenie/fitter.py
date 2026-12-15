@@ -360,8 +360,10 @@ class KineticsFitterGeneral:
         -------
         pandas.DataFrame
             Model, Fit settings, Parameter count, Reduced χ² and BIC columns,
-            indexed by Result. Lower BIC is preferred. Empty archives return
-            an empty table with these columns.
+            indexed by Result. Lower BIC is preferred. Surface fits also include
+            Kd_app in µM at half site occupancy, with one value per fitted Rmax
+            for bivalent analytes and a missing value for dissociation alone.
+            Empty archives return an empty table with the same columns.
 
         Notes
         -----
@@ -405,6 +407,8 @@ class KineticsFitterGeneral:
             })
         columns = ['Result', 'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC']
         comparison = pd.DataFrame(rows, columns=columns).set_index('Result')
+        if 'Kd_app' in self._fit_output_attributes:
+            comparison['Kd_app'] = [copy.deepcopy(state.get('Kd_app')) for _, state in selected]
         return comparison if sort_by is None else comparison.sort_values('BIC', kind='stable')
 
     def clear_fittings(self):

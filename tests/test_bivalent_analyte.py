@@ -166,6 +166,10 @@ def test_fit_rmax_per_curve_and_t0():
                                      fitter.k_off1, fitter.k_a2, fitter.k_d2, conc, rmax)
         np.testing.assert_allclose(rates, 0, atol=1e-12)
     saved = fitter.Kd_app.copy()
+    compared = fitter.compare_saved_fits()['Kd_app'].iloc[0]
+    np.testing.assert_array_equal(compared, saved)
+    compared[0] = -1
+    np.testing.assert_array_equal(fitter.compare_saved_fits()['Kd_app'].iloc[0], saved)
     fitter.Kd_app[0] = -1
     fitter.restore_fit_result(fitter.active_fit_result)
     np.testing.assert_array_equal(fitter.Kd_app, saved)

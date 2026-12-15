@@ -486,6 +486,7 @@ def test_comparison_scores_and_optional_bic_sorting_preserve_active_fit(fitter):
         expected_bic = n * math.log(rss / n) + k * math.log(n)
         assert comparison.loc[name, 'Reduced χ²'] == pytest.approx(rss / (n - k))
         assert comparison.loc[name, 'BIC'] == pytest.approx(expected_bic)
+        assert comparison.loc[name, 'Kd_app'] == state['Kd']
     assert fitter.active_fit_result == active
     np.testing.assert_array_equal(fitter.params, params)
 
@@ -497,6 +498,7 @@ def test_default_comparison_includes_each_configuration_once(fitter):
     comparison = fitter.compare_saved_fits()
     assert len(comparison) == 2
     assert set(comparison['Parameter count']) == {3, 6}
+    assert comparison['Kd_app'].tolist() == [state['Kd'] for state in fitter.fit_result_history[ONE_SITE]]
     comparison.iloc[0]['Fit settings']['shared_smax'] = 'changed'
     assert all(isinstance(state['fit_settings']['shared_smax'], bool)
                for state in fitter.fit_result_history[ONE_SITE])
@@ -518,6 +520,7 @@ def test_comparison_refuses_different_regions_or_time_limits(fitter):
               for observed, time, predicted in zip(
                   fitter.disso_lst, fitter.time_disso_lst, state['signal_disso_fit']))
     comparison = fitter.compare_saved_fits('short')
+    assert pd.isna(comparison.loc['short', 'Kd_app'])
     assert comparison.loc['short', 'Reduced χ²'] == pytest.approx(rss / (n - 5))
 
 
@@ -537,7 +540,7 @@ def test_empty_comparison_has_expected_columns(fitter):
     comparison = fitter.compare_saved_fits()
     assert comparison.empty
     assert comparison.columns.tolist() == [
-        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC',
+        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC', 'Kd_app',
     ]
 
 
@@ -555,6 +558,7 @@ def test_solution_comparison_counts_offsets_amplitudes_and_rates(method, kwargs,
     solution = KineticsFitterSolution('sample', signals, concentrations, [1] * 2, [t] * 2)
     getattr(solution, method)(**kwargs)
     comparison = solution.compare_saved_fits()
+    assert 'Kd_app' not in comparison
     assert comparison['Parameter count'].iloc[0] == parameter_count
     rss = sum(np.sum((observed - predicted) ** 2)
               for observed, predicted in zip(solution.assoc_lst, solution.signal_assoc_fit))
@@ -568,6 +572,7 @@ def test_steady_state_comparison_uses_steady_state_points(fitter):
     fitter.names = ['sample']
     fitter.fit_steady_state_one_site()
     comparison = fitter.compare_saved_fits()
+    assert comparison['Kd_app'].iloc[0] == fitter.Kd_ss
     observed = np.concatenate(fitter.signal_ss)
     predicted = np.concatenate(fitter.signal_ss_fit)
     rss = np.sum((observed - predicted) ** 2)
