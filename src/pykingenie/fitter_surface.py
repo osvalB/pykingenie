@@ -122,6 +122,14 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
     return *selected, remapped_ids, retained_groups
 
 
+def _swap_heterogeneous_sites(params):
+    """Exchange both affinity/rate pairs and complement the site-1 fraction."""
+    swapped = np.array(params, dtype=float, copy=True)
+    swapped[:4] = swapped[[2, 3, 0, 1]]
+    swapped[4] = 1 - swapped[4]
+    return swapped
+
+
 def _loo_state_refit_indices(assoc_times, disso_times):
     """Find omissions whose successor needs a new starting state at the vacated index."""
     continuous = detect_time_list_continuos(assoc_times, disso_times)
@@ -2038,7 +2046,8 @@ class KineticsFitter(KineticsFitterGeneral):
         The model is a weighted sum of two independent 1:1 interactions. A grid
         search over fixed Kd1/Kd2 pairs is used to find initial parameters before
         the full model is fitted. Only pairs where Kd1 < Kd2 are evaluated, so
-        Kd1 represents the higher-affinity site.
+        Kd1 represents the higher-affinity site. The final ordered fit tries
+        both assignments of the initial off-rates and their fractions.
 
         Parameters
         ----------
@@ -2340,6 +2349,9 @@ class KineticsFitter(KineticsFitterGeneral):
         n_fits_loo_ok = 0
         n_fits_loo_fail = 0
 
+        # Solve in affinity order and report each omission in the saved fit's order.
+        reversed_sites = self.params[0] > self.params[2]
+        start = _swap_heterogeneous_sites(self.params) if reversed_sites else self.params
         Kd1_loo = []
         k_off1_loo = []
         Kd2_loo = []
@@ -2364,7 +2376,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
             temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
                 _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
+                    start, self.low_bounds, self.high_bounds, self.smax_id, i,
                     shared_smax=shared_smax, n_global=5,
                     group_blocks=(1,) * (not fixed_t0), response_width=1,
                 )
@@ -2391,6 +2403,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_loo, _, _, _ = fit_two_site_heterogeneous_ligand_assoc_and_disso(
                     **kwargs_loo
                 )
+                if reversed_sites:
+                    fit_loo = _swap_heterogeneous_sites(fit_loo)
                 Kd1, k_off1, Kd2, k_off2, fraction_site1 = fit_loo[:5]
                 Kd1_loo.append(Kd1)
                 k_off1_loo.append(k_off1)
@@ -2774,8 +2788,8 @@ class KineticsFitter(KineticsFitterGeneral):
         from the stored fit. Induced-fit reference retries also try the original
         starting parameters and retain the lower RSS. Heterogeneous-ligand
         fits report both Kd and k_off pairs and the site-1 fraction. Profiles
-        use site labels ordered by Kd. An older unordered fit is refitted as
-        an ordered reference for calculating the intervals.
+        use an affinity-ordered reference. Intervals follow the saved site's
+        labels, including for older fits with Kd1 > Kd2.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
@@ -2806,6 +2820,7 @@ class KineticsFitter(KineticsFitterGeneral):
         linear_profiles = ()
         reference_start = None
         profile_params = self.params
+        reversed_sites = False
         if model == 'one_site_dissociation':
             signal = self.disso_lst_subset
             time = self.time_disso_lst_subset
@@ -2896,10 +2911,8 @@ class KineticsFitter(KineticsFitterGeneral):
             mask_groups = (masks['assoc_mask_lst'], masks['disso_mask_lst'])
 
             if model == 'two_site_heterogeneous_ligand_association_and_dissociation' and self.params[0] > self.params[2]:
-                # Keep each off-rate with its site when relabeling a legacy reference.
-                ordered = np.array(self.params, copy=True)
-                ordered[:4] = ordered[[2, 3, 0, 1]]
-                ordered[4] = 1 - ordered[4]
+                reversed_sites = True
+                ordered = _swap_heterogeneous_sites(self.params)
                 try:
                     profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
                     fitted_groups = (assoc, disso)
@@ -2913,6 +2926,12 @@ class KineticsFitter(KineticsFitterGeneral):
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start,
         )
+        if reversed_sites:
+            intervals['Kd1'], intervals['Kd2'] = intervals['Kd2'], intervals['Kd1']
+            intervals['koff1'], intervals['koff2'] = intervals['koff2'], intervals['koff1']
+            # Complementing a fraction reverses the sides, including missing limits.
+            lower, upper = intervals['fraction_site1']
+            intervals['fraction_site1'] = (1 - upper, 1 - lower)
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],

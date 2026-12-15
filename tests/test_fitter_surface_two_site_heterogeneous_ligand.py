@@ -415,6 +415,80 @@ def test_heterogeneous_ligand_steady_state_fit_of_one_site(kd):
     assert fitter.high_bounds[2] == 1
 
 
+@pytest.mark.parametrize('kd2, fraction', [(0.48, 0.3), (0.48, 0.7), (0.6, 0.3), (0.6, 0.7)])
+def test_ordered_fit_recovers_close_affinities_with_slow_first_site(kd2, fraction):
+    """The default grid can assign the faster off-rate to the higher-affinity site."""
+    rng = np.random.default_rng(93)
+    time = np.arange(0., 161, 2)
+    doses = [0.03, 0.12, 0.45, 1.6, 5., 12.]
+    assoc, disso = [], []
+
+    def response(dose, kd, koff, capacity):
+        return capacity * dose / (dose + kd) * (1 - np.exp(-koff * (1 + dose / kd) * time))
+
+    for dose in doses:
+        slow = response(dose, 0.4, 0.009, 8 * fraction)
+        fast = response(dose, kd2, 0.14, 8 * (1 - fraction))
+        decay = slow[-1] * np.exp(-0.009 * time) + fast[-1] * np.exp(-0.14 * time)
+        assoc.append(slow + fast + rng.normal(0, 0.012, time.size))
+        disso.append(decay + rng.normal(0, 0.012, time.size))
+
+    fitter = KineticsFitter([time] * len(doses), assoc, doses, [time + 162] * len(doses), disso)
+    fitter.get_steady_state()
+    fitter.fit_two_site_heterogeneous_ligand_assoc_and_disso()
+
+    np.testing.assert_allclose(fitter.params, [0.4, 0.009, kd2, 0.14, fraction, 8.], rtol=0.01)
+    residuals = np.concatenate(assoc + disso) - np.concatenate(fitter.signal_assoc_fit + fitter.signal_disso_fit)
+    assert residuals @ residuals < 0.15
+
+
+@pytest.mark.parametrize('failed_attempt', [None, 1, 2, 'both', 'nonfinite'])
+def test_ordered_fit_selects_parameters_and_covariance_on_retained_points(monkeypatch, failed_attempt):
+    """Discarded observations favor the first start, retained ones favor the second."""
+    time = np.arange(0., 100., 2.)
+    keep = time >= 80
+    starts = [np.array([0.4, 0.14, 0.6, 0.009, 0.7, 8.]),
+              np.array([0.4, 0.009, 0.6, 0.14, 0.3, 8.])]
+
+    def predict(p):
+        a = solve_two_site_heterogeneous_ligand_association(
+            time, 0.45, *p[:4], Rmax=p[5], fraction_site1=p[4])
+        d = solve_two_site_heterogeneous_ligand_dissociation(
+            time, p[1], p[3], fraction_site1=p[4], s1_0=a[-1, 1], s2_0=a[-1, 2])
+        return a[:, 0], d[:, 0]
+
+    curves = [predict(p) for p in starts]
+    assoc, disso = [np.where(keep, second, first) for first, second in zip(*curves)]
+    attempts = []
+
+    def solve(model, signal, start, *args):
+        attempts.append(start)
+        index = len(attempts)
+        np.testing.assert_allclose(start, starts[index - 1])
+        if failed_attempt in (index, 'both'):
+            raise RuntimeError('failed start')
+        if failed_attempt == 'nonfinite':
+            return np.full(6, np.nan), None
+        return start, np.eye(6) * index
+
+    monkeypatch.setattr('pykingenie.utils.fitting_surface._fit_ordered_heterogeneous_kds', solve)
+
+    def fit():
+        return fit_two_site_heterogeneous_ligand_assoc_and_disso(
+            [assoc], [time], [0.45], [disso], [time + 100], starts[0].copy(),
+            [1e-5] * 6, [10.] * 6, assoc_mask_lst=[keep], disso_mask_lst=[keep], order_kd=True)
+
+    if failed_attempt in ('both', 'nonfinite'):
+        with pytest.raises(RuntimeError):
+            fit()
+    else:
+        params, cov, a, d = fit()
+        winner = 0 if failed_attempt == 2 else 1
+        np.testing.assert_allclose(params, starts[winner])
+        np.testing.assert_array_equal(cov, np.eye(6) * (winner + 1))
+        np.testing.assert_allclose((a[0], d[0]), curves[winner])
+    assert len(attempts) == 2
+
 
 def _noisy_heterogeneous_profile_fitter(fraction=0.35):
     fitter, _ = _create_heterogeneous_ligand_kinetic_fitter(
@@ -488,6 +562,11 @@ def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatc
     swapped[:4] = swapped[[2, 3, 0, 1]]
     swapped[4] = 1 - swapped[4]
     fitter.params = swapped.copy()
+    fitter.Kd1, fitter.k_off1, fitter.Kd2, fitter.k_off2, fitter.fraction_site1 = swapped[:5]
+    columns = ['Kd1 [µM]', 'k_off1 [1/s]', 'Kd2 [µM]', 'k_off2 [1/s]', 'fraction_site1']
+    fitter.fit_params_kinetics[columns] = swapped[:5]
+    fitter.save_fit_result('legacy')
+    fitter.restore_fit_result('legacy')
 
     if refit_fails:
         def failed_refit(*args, **kwargs):
@@ -504,8 +583,18 @@ def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(refit_fails, monkeypatc
     if refit_fails:
         assert np.isnan(actual).all()
     else:
-        np.testing.assert_allclose(actual, expected, rtol=1e-5)
+        np.testing.assert_allclose(actual[:4], expected[[2, 3, 0, 1]], rtol=1e-5)
+        np.testing.assert_allclose(actual[4], 1 - expected[4, ::-1], rtol=1e-5)
+        assert fitter.fit_params_kinetics_ci95['Parameter'].tolist() == columns
+        estimates = fitter.fit_params_kinetics.loc[0, columns].to_numpy(dtype=float)
+        assert np.all((actual[:, 0] < estimates) & (estimates < actual[:, 1]))
+        fitter.calc_leave_one_out_errors()
+        for name, value in zip(('Kd1', 'k_off1', 'Kd2', 'k_off2', 'fraction_site1'), swapped[:5]):
+            refits = getattr(fitter, name + '_loo')
+            assert len(refits) == 4
+            np.testing.assert_allclose(refits, value, rtol=0.1)
     np.testing.assert_equal(fitter.params, swapped)
+    np.testing.assert_equal(fitter.fit_results['legacy']['params'], swapped)
 
 
 def test_ordered_profile_accepts_a_tied_affinity_at_the_bound():
