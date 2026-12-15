@@ -1304,7 +1304,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         When Kd and k_off are both free, independent association curves
         require two distinct positive concentrations after masking. With local
         Smax, at least one trace per qualifying dose must retain two distinct
-        positive elapsed times. A linked SCK pair across a nonzero dissociation
+        positive elapsed times with finite responses. A linked SCK pair across a nonzero dissociation
         must supply two rate constraints in addition to its fitted Smax values.
     """
     all_signal = concat_signal_lst(signal_lst)
@@ -1335,9 +1335,6 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     if cycle_id is not None:
         durations = np.array([t[-1] - t[0] for t in disso_time_lst]) + disso_heads + tails
     mask = _concat_masks([mask_lst], [signal_lst])
-    if not fixed_Kd and not fixed_koff:
-        smax_groups = smax_idx if shared_smax else range(len(time_lst))
-        _check_association_doses(analyte_conc_lst, time_lst, mask_lst, chained, durations, smax_groups)
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
 
@@ -1349,6 +1346,12 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     _offsets[0] = 0
     for _k, _n in enumerate(_lengths):
         _offsets[_k + 1] = _offsets[_k] + _n
+
+    if not fixed_Kd and not fixed_koff:
+        # Count exactly the observations scored by the optimizer, trace by trace.
+        retained_masks = None if mask is None else np.split(mask, _offsets[1:-1])
+        smax_groups = smax_idx if shared_smax else range(_n_traces)
+        _check_association_doses(analyte_conc_lst, time_lst, retained_masks, chained, durations, smax_groups)
 
     def fit_fx(dummyVariable, *args):
         """Evaluate the global one-site association model for the optimizer."""

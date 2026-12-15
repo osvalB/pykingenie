@@ -382,10 +382,11 @@ and curve exclusions for MCK. The steady-state submission method skips SCK
 fitters even with ``force=True``.
 
 For a **1:1 association-only fit** with free Smax, independent curves must
-cover at least two distinct positive concentrations. Count only retained
-samples strictly after the modeled association start. A blank, a fully
-trimmed curve and repeated observations at the same dose and elapsed time
-add no new dose or time information.
+cover at least two distinct positive concentrations. For the full fit and
+each leave-one-out refit, count only retained samples with a finite timestamp
+and response strictly after the modeled association start. A zero-dose blank,
+a fully trimmed curve and repeated observations at the same dose and elapsed
+time add no new dose or time information.
 
 * **Local Smax.** At least two doses must each have a curve with two
   distinct positive elapsed times. One sample can be matched by adjusting
