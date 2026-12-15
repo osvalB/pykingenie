@@ -329,6 +329,42 @@ def test_mck_kinetics_starts_with_no_steady_state_guess_when_qc_allows_it(region
     assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
 
 
+# Added with AI assistance.
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+@pytest.mark.filterwarnings("ignore:Covariance of the parameters could not be estimated")
+def test_kinetics_recovers_when_only_two_rising_wash_readings_remain(region):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    doses = [0.10, 0.35, 1.40]
+    assoc_time = np.arange(51.)
+    wash_times = [np.arange(52) / 10, np.arange(4.), np.arange(4.)]
+    clean = [
+        one_site_association_analytical(assoc_time, 0, smax, koff, kd, dose)
+        for dose in doses
+    ]
+    rng = np.random.default_rng(2)
+    signals = [y + rng.normal(0., 0.003, len(y)) for y in clean]
+    washes = [
+        y[-1] * np.exp(-koff * t) + rng.normal(0., 0.003, len(t))
+        for y, t in zip(clean, wash_times, strict=True)
+    ]
+    # Only the lowest dose retains readings at 5.0 and 5.1 s. Noise reverses their order.
+    assert washes[0][-1] > washes[0][-2]
+    fit = KineticsFitter(
+        [assoc_time] * 3, signals, doses, [t + 51 for t in wash_times], washes,
+        cycle_id=(None,) * 3, trim_time=5,
+    )
+    analysis = analyzer(sample=fit)
+    good, bad = analysis.submit_kinetics_fitting(
+        fitting_region=region, shared_smax=True, compute_k_obs=False,
+    )
+    assert good == [fit] and not bad
+    assert (fit.p0[1], fit.low_bounds[1], fit.high_bounds[1]) == (0.01, 1e-7, 10.)
+    np.testing.assert_allclose(fit.params, [kd, koff, smax], rtol=0.005)
+    assert analysis.postfit_qc_results["sample"]["flag"] == "pass"
+    if region == "association_dissociation":
+        assert [len(y) for y in fit.signal_disso_fit] == [52, 4, 4]
+
+
 @pytest.mark.parametrize("region", ["association", "association_dissociation"])
 @pytest.mark.parametrize("has_usable_dissociation", [True, False], ids=["partial-dissociation", "no-dissociation"])
 def test_kinetics_fits_when_trimming_removes_dissociation_samples(region, has_usable_dissociation):

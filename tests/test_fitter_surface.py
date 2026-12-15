@@ -393,6 +393,33 @@ def test_koff_initialization_uses_default_bounds_when_the_seed_is_unavailable(mo
     assert upper == [0.5 * 7e2, 10.0]
 
 
+# Added with AI assistance.
+@pytest.mark.parametrize("offset", [0., 0.001, np.nan], ids=["tie", "worse", "nonfinite"])
+def test_koff_initialization_requires_improvement_over_a_constant_per_wash(monkeypatch, offset):
+    time = np.arange(3.)
+    signals = [np.array([1., 1.1, 1.2]), np.array([10., 10.1, 10.2])]
+    fit = KineticsFitter([time] * 2, signals, [0.1, 1.], [time] * 2, signals)
+
+    def estimate(signals, *args):
+        # Each response level fits better than a pooled mean, even with no decay.
+        predictions = [np.full_like(y, np.mean(y) + offset) for y in signals]
+        return [2e-7, 1.1, 10.1], None, predictions
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+    start, low, high = fit.get_k_off_initial_guess()
+    assert (start[1], low[1], high[1]) == (0.01, 1e-7, 10.)
+
+
+@pytest.mark.filterwarnings("ignore:Covariance of the parameters could not be estimated")
+def test_koff_initialization_accepts_an_informative_two_point_decay():
+    time = np.array([0., 20.])
+    signal = np.exp(-0.04 * time)
+    fit = KineticsFitter([time], [signal], [0.5], [time], [signal])
+    start, low, high = fit.get_k_off_initial_guess()
+    assert start[1] == pytest.approx(0.04, rel=1e-5)
+    assert (low[1], high[1]) == pytest.approx((start[1] / 700, start[1] * 700))
+
+
 def test_koff_initialization_uses_only_valid_paired_samples(monkeypatch):
     time = np.arange(8.0)
     signal = np.exp(-0.02 * time)
@@ -409,7 +436,7 @@ def test_koff_initialization_uses_only_valid_paired_samples(monkeypatch):
         assert len(signals) == len(times) == 1
         np.testing.assert_array_equal(times[0], time[[3, 5, 6, 7]])
         np.testing.assert_array_equal(signals[0], signal[[3, 5, 6, 7]])
-        return [0.02, signal[3]], None, []
+        return [0.02, signal[3]], None, [signal[[3, 5, 6, 7]]]
 
     monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
 

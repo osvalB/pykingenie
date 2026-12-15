@@ -45,7 +45,7 @@ from .utils.processing      import (
     remove_at
 )
 
-from .utils.math import  get_desired_rss, correlation_from_covariance
+from .utils.math import get_desired_rss, get_rss, correlation_from_covariance
 
 from .fitter import KineticsFitterGeneral, store_fit_result, update_fit_result
 from .qc import _DEFAULT_POSTFIT_QC
@@ -1060,7 +1060,8 @@ class KineticsFitter(KineticsFitterGeneral):
         manual assignment always takes precedence over the bound check.
         Otherwise the median finite, positive concentration is a kinetic
         starting guess. Estimate k_off from the usable retained dissociation
-        points, or use 0.01 per second when an interior estimate is unavailable.
+        points. Use 0.01 per second and broad bounds if no interior estimate
+        improves on fitting a separate constant to each retained trace.
 
         Returns
         -------
@@ -1124,14 +1125,21 @@ class KineticsFitter(KineticsFitterGeneral):
 
         p0, lower, upper = _dissociation_fit_start(signals)
         try:
-            params, _, _ = fit_one_site_dissociation(signals, times, p0, lower, upper)
+            params, _, fitted = fit_one_site_dissociation(signals, times, p0, lower, upper)
+            koff = params[0]
+            if not np.isfinite(koff) or _kinetic_bound_touched(koff, lower[0], upper[0]):
+                return None
+
+            # Noise can put a rising wash just inside the lower rate bound.
+            # Only narrow the kinetic bounds if decay improves on a free level per wash.
+            decay_rss = sum(get_rss(y, pred) for y, pred in zip(signals, fitted, strict=True))
+            flat_rss = sum(get_rss(y, np.mean(y)) for y in signals)
         except (ArithmeticError, RuntimeError, ValueError):
             return None
 
-        koff = params[0]
-        if np.isfinite(koff) and not _kinetic_bound_touched(koff, lower[0], upper[0]):
-            return koff
-        return None
+        if not np.isfinite(decay_rss) or not np.isfinite(flat_rss) or decay_rss >= flat_rss:
+            return None
+        return koff
 
     @store_fit_result('one_site_association')
     def fit_one_site_association(self, shared_smax=True, calc_loo=False):
