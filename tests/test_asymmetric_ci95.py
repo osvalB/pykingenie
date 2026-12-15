@@ -654,16 +654,16 @@ def capture_resolved_profiles(monkeypatch):
     return resolved
 
 
-def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
-    """Fit noisy synthetic 2:1 traces with the first two samples of each phase trimmed."""
+def _two_site_fitter(fit_sigma, shared_smax, fixed_t0, *, t0=0., trim_time=6, noise_sd=0.035):
+    """Fit synthetic 2:1 traces with known onset and optional initial trimming."""
     rng = np.random.default_rng(31)
     kd, koff = 0.6, 0.025
     concentrations = [0.06, 0.2, 0.6, 2.0, 7.0]
     elapsed_assoc = np.arange(0.0, 240.0, 3.0)
     elapsed_disso = np.arange(0.0, 245.0, 3.0)
-    trim_time = 6
-    # A fitted t0 is confined to ±0.001 s and needs low-noise data here.
-    noise_sd = 0.035 if fixed_t0 else 0.003
+    # Generate physical times independently of the fitted offset, including
+    # the origin so a negative t0 advances the first observed state.
+    binding_times = np.r_[0., np.maximum(elapsed_assoc - t0, 0.)]
     if fit_sigma:
         associate = solve_two_site_cooperative_association
         dissociate = solve_two_site_cooperative_dissociation
@@ -677,7 +677,7 @@ def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
     for i, concentration in enumerate(concentrations):
         rmax_pl, rmax_lpl = (6.0, 12.0) if shared_smax else (6.0 + 0.3 * i, 12.0 + 0.4 * i)
         amplitudes = {'Rmax_PL': rmax_pl, 'Rmax_LPL': rmax_lpl}
-        binding = associate(elapsed_assoc, concentration, koff / kd, koff, **kinetics, **amplitudes)
+        binding = associate(binding_times, concentration, koff / kd, koff, **kinetics, **amplitudes)[1:]
         decay = dissociate(
             elapsed_disso, koff, fPL_0=binding[-1, 1] / rmax_pl,
             fLPL_0=binding[-1, 2] / rmax_lpl, **kinetics, **amplitudes,
@@ -693,6 +693,43 @@ def _two_site_fitter(fit_sigma, shared_smax, fixed_t0):
     fitter.Kd_ss = kd
     fitter.fit_two_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_sigma=fit_sigma)
     return fitter
+
+
+@pytest.mark.parametrize("fit_sigma", [False, True])
+@pytest.mark.parametrize("t0", [-0.2, 0., 0.2])
+def test_two_site_fit_recovers_shift_with_first_sample_retained(fit_sigma, t0):
+    fitter = _two_site_fitter(fit_sigma, True, False, t0=t0, trim_time=0, noise_sd=0.)
+    index = 3 if fit_sigma else 2
+    assert (fitter.low_bounds[index], fitter.high_bounds[index]) == (-0.25, 0.25)
+    assert fitter.params[index] == pytest.approx(t0, abs=1e-5)
+    relative_error = fitter.fit_params_kinetics_error["t0"].iloc[0]
+    if fitter.params[index] == 0.:
+        assert np.isnan(relative_error)
+    else:
+        assert np.isfinite(relative_error) and relative_error >= 0.
+    np.testing.assert_allclose(fitter.params[:2], [0.6, 0.025], rtol=1e-5)
+
+
+@pytest.mark.parametrize("t0", [-0.5, 0.5])
+def test_two_site_shift_outside_bounds_skips_all_intervals(t0):
+    fitter = _two_site_fitter(True, True, False, t0=t0)
+    assert fitter.params[3] == pytest.approx(np.sign(t0) * 0.25)
+    fitter.calculate_ci95()
+    assert fitter.fit_params_kinetics_ci95.iloc[:, 1:].isna().all().all()
+
+
+@pytest.mark.parametrize("fit_sigma", [False, True])
+def test_two_site_profile_retry_preserves_t0_limits(fit_sigma, monkeypatch):
+    fitter = _two_site_fitter(fit_sigma, True, False)
+    # Exercise the retry with wider amplitude bounds even for an interior fit.
+    monkeypatch.setattr(fitting_surface, '_KINETIC_BOUND_FACTORS', (5,))
+    resolved = capture_resolved_profiles(monkeypatch)
+    fitter.calculate_ci95()
+    index = 3 if fit_sigma else 2
+    assert len(resolved) == index
+    for (lower, upper), _, _ in resolved:
+        assert (lower[index], upper[index]) == (-0.25, 0.25)
+        assert upper[-1] == pytest.approx(5 * fitter.high_bounds[-1])
 
 
 @pytest.mark.parametrize(("fit_sigma", "shared_smax", "fixed_t0"), [

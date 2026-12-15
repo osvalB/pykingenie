@@ -11,6 +11,23 @@ from pykingenie.utils.signal_surface import (
 )
 
 
+@pytest.mark.parametrize("solve, kinetics", [
+    (solve_two_site_association, {}),
+    (solve_two_site_cooperative_association, {"sigma": 0.4}),
+])
+@pytest.mark.parametrize("pl, lpl", [(0., 0.), (0.2, 0.3)])
+def test_two_site_shift_preserves_initial_state_until_onset(solve, kinetics, pl, lpl):
+    """The phase starts from empty or carried occupancy on the shifted clock."""
+    time = 100.0 + np.array([0., 0.125, 0.25, 0.375, 0.5])
+    options = dict(a_conc=7., kon=0.025 / 0.6, koff=0.025, Rmax_PL=6., Rmax_LPL=12.,
+                   fPL_0=pl, fLPL_0=lpl, **kinetics)
+    delayed = solve(time, t0=0.25, **options)
+    initial = [6 * pl + 12 * lpl, 6 * pl, 12 * lpl]
+    np.testing.assert_allclose(delayed[:3], [initial] * 3, atol=1e-12)
+    np.testing.assert_allclose(delayed[2:], solve(time[:3], **options), atol=1e-12)
+    np.testing.assert_allclose(solve(time[:3], t0=-0.25, **options), solve(time, **options)[2:])
+
+
 class TestSolveTwoSiteAssociation:
     """Tests for the non-cooperative two-site association solver."""
 
