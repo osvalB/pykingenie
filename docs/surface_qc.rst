@@ -63,9 +63,17 @@ The start times in this table are the times passed to the fitter after import.
 Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
 how post-fit QC counts curves.
 
-When earlier SCK injections are excluded, the kinetic fit estimates the
-starting binding state from the first retained association of each affected
-cycle. The fit and RSS profile use only retained observations. When supplying
+When a leading SCK injection containing analyte is excluded, the starting
+binding state of the first retained association is unknown. For 1:1 joint
+and association-only fits, each affected cycle adds one fitted occupancy
+fraction between 0 and 1. Its starting response is this fraction times
+the first retained curve's ``Smax``. A known empty start stays at zero,
+including when only leading blanks are excluded.
+
+The fit and RSS profiles use only retained observations. Each fitted
+occupancy counts as one parameter in the residual degrees of freedom and
+is re-optimized at every profile point. Refit older results with fixed
+starting estimates before calculating intervals. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
