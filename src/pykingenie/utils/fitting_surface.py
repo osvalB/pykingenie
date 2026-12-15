@@ -28,7 +28,9 @@ from .signal_surface import (
 
 from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
+from .fitting_general import (
+    _curve_fit_with_local_smax, curve_fit_log_scale, expand_high_bound, expand_low_bound,
+)
 
 from .math import single_exponential
 
@@ -1277,9 +1279,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, _concat_masks([mask_lst], [signal_lst]))
 
-    global_fit_params, cov = curve_fit(fit_fx_points, 1, signal_points,
-                                       p0=initial_parameters,
-                                       bounds=(low_bounds, high_bounds))
+    global_fit_params, cov = _curve_fit_with_local_smax(
+        fit_fx_points, 1, signal_points, initial_parameters, (low_bounds, high_bounds),
+        local_smax=None if shared_smax else slice(start, start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -1660,10 +1663,12 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                                 p0=initial_parameters,
-                                                 bounds=(low_bounds, high_bounds),
-                                                 jac=_jac_points(jac_fx, mask))
+    smax_start = start + n_t0s
+    global_fit_params, cov = curve_fit_log_scale(
+        fit_fx_points, 1, signal_points, p0=initial_parameters, bounds=(low_bounds, high_bounds),
+        jac=_jac_points(jac_fx, mask),
+        local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -2751,10 +2756,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             # Kd, koff, Ktr and Smax differ by orders of magnitude. Without scaling
             # by the Jacobian, the trust region can stop on xtol far from the minimum.
             # Edited with AI assistance: fitting them on a log scale also needs fewer evaluations.
-            fit = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                      p0=p0,
-                                      bounds=(low_bounds, high_bounds),
-                                      x_scale="jac")
+            fit = curve_fit_log_scale(
+                fit_fx_points, 1, signal_points, p0=p0, bounds=(low_bounds, high_bounds),
+                x_scale="jac",
+                local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+            )
         except RuntimeError as error:
             last_error = error
             continue

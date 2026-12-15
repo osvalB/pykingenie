@@ -1,9 +1,12 @@
 """General curve-fitting utilities for exponential signal models."""
 
 import itertools
+import warnings
+
 import numpy as np
 import pandas as pd
-from scipy.optimize import curve_fit
+from scipy.linalg import svd
+from scipy.optimize import OptimizeWarning, curve_fit, least_squares
 
 from .math import (
     single_exponential,
@@ -309,7 +312,48 @@ def expand_low_bound(value, factor=10):
 
     return new_value
 
-def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
+def _curve_fit_with_local_smax(f, xdata, ydata, p0, bounds, *, local_smax, **kwargs):
+    """Bounded, unweighted fit with explicit treatment of unresolved local capacities."""
+    # Edited with AI assistance. Use the same solver as bounded curve_fit so we
+    # can inspect the discarded directions of its final Jacobian without a refit.
+    if local_smax is None:
+        return curve_fit(f, xdata, ydata, p0=p0, bounds=bounds, **kwargs)
+
+    y = np.asarray_chkfinite(ydata, dtype=float)
+    if not y.size:
+        raise ValueError("ydata must not be empty")
+    jac = kwargs.pop("jac", "2-point")
+    result = least_squares(
+        lambda p: f(xdata, *p) - y, p0, bounds=bounds,
+        jac=(lambda p: jac(xdata, *p)) if callable(jac) else jac, **kwargs,
+    )
+    if not result.success:
+        raise RuntimeError("Optimal parameters not found: " + result.message)
+
+    # Match curve_fit's pseudoinverse cutoff and residual variance scaling.
+    m, n = result.jac.shape
+    eps = np.finfo(float).eps
+    _, s, vt = svd(result.jac, full_matrices=False)
+    rank = np.count_nonzero(s > eps * max(m, n) * s[0])
+    kept = vt[:rank]
+    cov = (kept.T / s[:rank]**2) @ kept
+    if m <= n or np.isnan(cov).any():
+        warnings.warn("Covariance of the parameters could not be estimated",
+                      OptimizeWarning, stacklevel=2)
+        return result.x, np.full((n, n), np.inf)
+    cov *= (2 * result.cost) / (m - n)
+
+    # A truncated pseudoinverse can give an unidentifiable Smax nearly zero
+    # variance. Ignore roundoff in the projection onto the discarded subspace.
+    if rank < n:
+        lost = np.sum(vt[rank:, local_smax]**2, axis=0) > eps
+        unresolved = np.arange(n)[local_smax][lost]
+        cov[unresolved, :] = np.nan
+        cov[:, unresolved] = np.nan
+    return result.x, cov
+
+
+def curve_fit_log_scale(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
     """
     curve_fit with the strictly positive parameters fitted on a log scale.
 
@@ -334,8 +378,11 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
         Initial parameters, within the bounds.
     bounds : tuple
         Lower and upper bounds, each a scalar or one value per parameter.
+    local_smax : slice, optional
+        Local Smax columns in a bounded, unweighted one-site fit. An unresolved
+        capacity retains its fitted value but has a NaN covariance row and column.
     **kwargs
-        Passed to scipy.optimize.curve_fit.
+        Passed to scipy.optimize.curve_fit or, for local Smax, least_squares.
 
     Returns
     -------
@@ -375,7 +422,9 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
         q0, q_low, q_high = p0.copy(), low.copy(), high.copy()
         q0[log], q_low[log], q_high[log] = np.log(p0[log]), np.log(low[log]), np.log(high[log])
 
-    q, cov_q = curve_fit(f_log, xdata, ydata, p0=q0, bounds=(q_low, q_high), **kwargs)
+    q, cov_q = _curve_fit_with_local_smax(
+        f_log, xdata, ydata, q0, (q_low, q_high), local_smax=local_smax, **kwargs,
+    )
 
     params = to_linear(q)
     scale = np.where(log, params, 1.0)
