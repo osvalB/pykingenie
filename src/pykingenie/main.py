@@ -13,6 +13,7 @@ from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_PO
 
 from .utils.processing import get_plotting_df
 from .utils.fitting_surface import _UnidentifiableAssociation
+from .utils.observations import observed_pairs
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
@@ -993,6 +994,8 @@ class KineticsAnalyzer:
             reasons = {}
             if (top['Equilibrium flag'] == 'not_evaluated').all():
                 reason = 'the highest concentration has too little association signal'
+                if all(len(observed_pairs(fit.time_assoc_lst[i], fit.assoc_lst[i])[0]) < 10 for i in top.index):
+                    reason = 'the highest concentration has fewer than 10 finite association observations'
                 reasons = {'steady_state': reason, 'kinetics': reason}
             else:
                 if fit.is_single_cycle:
@@ -1326,8 +1329,8 @@ class KineticsAnalyzer:
                 warnings.warn(f"{name}: {error}", stacklevel=2)
             except Exception as error:
                 failed_fits.append(kf)
-                if fitting_region == 'dissociation':
-                    warnings.warn(f"{name}: dissociation-only fit failed, {error}", stacklevel=2)
+                kind = 'dissociation-only' if fitting_region == 'dissociation' else 'kinetics'
+                warnings.warn(f"{name}: {kind} fit failed, {error}", stacklevel=2)
                 continue
             else:
                 successful_fits.append(kf)

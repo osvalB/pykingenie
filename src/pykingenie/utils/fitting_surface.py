@@ -3,6 +3,7 @@
 
 import numpy as np
 
+from .observations import time_mask
 from .processing import association_state_flags, concat_signal_lst
 
 from .signal_surface import (
@@ -153,8 +154,8 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
             t = t - t[0]
             if mask is not None:
                 y, t = y[mask], t[mask]
-            y = y[t < time_limit]
-            t = t[t < time_limit]
+            keep = (t < time_limit) & np.isfinite(t) & np.isfinite(y)
+            y, t = y[keep], t[keep]
 
             fit_params, _, _ = fit_single_exponential_fast(y,t)
 
@@ -291,17 +292,43 @@ def trim_masks(time_lst, trim_time):
     Returns
     -------
     list or None
-        Boolean array per step, True for the points to fit. None if trim_time is
-        0 or time_lst is None, meaning every point is fitted.
+        Boolean array per step, True for finite timestamps after trimming.
+        None for complete clocks without trimming or when time_lst is None.
     """
     # This function is AI generated.
-    if time_lst is None or not trim_time:
+    if time_lst is None:
+        return None
+    if any(t is not None and not np.isfinite(t).all() for t in time_lst):
+        return [time_mask(t, trim_time) if t is not None else np.empty(0, dtype=bool)
+                for t in time_lst]
+    if not trim_time:
         return None
     masks = []
     for t in time_lst:
         t = np.asarray(t, dtype=float)
         masks.append(t - t[:1] >= trim_time)
     return masks
+
+
+def _model_clocks(times, masks):
+    """Return finite integration grids and exclude every unknown timestamp from scoring."""
+    clocks = [np.asarray(t, dtype=float) for t in times]
+    for i, time in enumerate(clocks):
+        valid = np.isfinite(time)
+        if valid.all():
+            continue
+        if not valid.any():
+            raise ValueError(f"No finite timestamps for trace {i + 1}.")
+        # The model still needs one output slot per input row. Only fill the
+        # integration grid. Neither responses nor exported times are imputed.
+        if masks is None:
+            masks = [np.ones(len(t), dtype=bool) for t in times]
+        else:
+            masks = list(masks)
+        masks[i] = valid & masks[i]
+        clocks[i] = np.interp(np.arange(len(time)), np.flatnonzero(valid), time[valid])
+    return clocks, masks
+
 
 def _concat_masks(mask_lsts, signal_lsts):
     """
@@ -320,17 +347,21 @@ def _concat_masks(mask_lsts, signal_lsts):
     np.ndarray or None
         Boolean mask, or None if every point is fitted.
     """
-    # This function is AI generated.
-    if all(masks is None for masks in mask_lsts):
-        return None
     parts = []
-    for masks, signals in zip(mask_lsts, signal_lsts):
-        if masks is None:
-            parts.extend(np.ones(len(y), dtype=bool) for y in signals)
-        else:
-            if len(masks) != len(signals) or any(len(m) != len(y) for m, y in zip(masks, signals)):
-                raise ValueError("Each fit mask must have one value per data point.")
-            parts.extend(np.asarray(m, dtype=bool) for m in masks)
+    for masks, signals in zip(mask_lsts, signal_lsts, strict=True):
+        if masks is not None and len(masks) != len(signals):
+            raise ValueError("Each fit mask must have one value per data point.")
+        for i, y in enumerate(signals):
+            finite = np.isfinite(y)
+            if masks is not None:
+                if len(masks[i]) != len(y):
+                    raise ValueError("Each fit mask must have one value per data point.")
+                finite &= np.asarray(masks[i], dtype=bool)
+            if len(y) and not finite.any() and not np.isfinite(y).all():
+                raise ValueError(f"No finite observations remain for trace {i + 1} in the fit window.")
+            parts.append(finite)
+    if all(masks is None for masks in mask_lsts) and all(part.all() for part in parts):
+        return None
     mask = np.concatenate(parts)
     if not mask.any():
         raise ValueError("No data points are left to fit; reduce trim_time.")
@@ -1278,6 +1309,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     """
     all_signal = concat_signal_lst(signal_lst)
 
+    time_lst, mask_lst = _model_clocks(time_lst, mask_lst)
     # Reference each association to the same phase start as the joint fit.
     chained = [False] * len(time_lst)
     s0_guesses = [0.0] * len(time_lst)
@@ -1297,7 +1329,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                 s0_guesses[i] = 0.0
     tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst))
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
-    time_lst = [np.array(t) - np.min(t) + head for t, head in zip(time_lst, heads)]
+    time_lst = [t - np.min(t) + head for t, head in zip(time_lst, heads)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
     if cycle_id is not None:
@@ -1396,7 +1428,7 @@ def fit_one_site_dissociation(signal_lst, time_lst,
     """
     all_signal = concat_signal_lst(signal_lst)
 
-    time_lst = [np.array(t) for t in time_lst]
+    time_lst, mask_lst = _model_clocks(time_lst, mask_lst)
 
     # Start at time zero
     time_lst = [t - t[0] for t in time_lst]
@@ -1554,8 +1586,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
 
-    time_lst_assoc = [np.array(t) for t in assoc_time_lst]
-    time_lst_disso = [np.array(t) for t in disso_time_lst]
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
 
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
@@ -1851,8 +1883,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
 
-    time_lst_assoc = [np.array(t) for t in assoc_time_lst]
-    time_lst_disso = [np.array(t) for t in disso_time_lst]
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
     n_unq_smax = len(np.unique(smax_idx))
@@ -2217,8 +2249,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
 
-    time_lst_assoc = [np.array(t) for t in assoc_time_lst]
-    time_lst_disso = [np.array(t) for t in disso_time_lst]
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
     n_unq_smax = len(np.unique(smax_idx))
@@ -2491,8 +2523,9 @@ def fit_induced_fit_sites_assoc_and_disso(
         assoc_time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
 
     # Preprocess time
-    time_lst_assoc = [np.asarray(t) for t in assoc_time_lst]
-    time_lst_disso = [np.asarray(t) - t[0] for t in disso_time_lst]  # normalize
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
+    time_lst_disso = [t - t[0] for t in time_lst_disso]
 
     # Indexing logic
     start = 4 - sum([fixed_kon1, fixed_koff1, fixed_kon2, fixed_koff2]) + bool(fit_signal_ratio)
@@ -2697,8 +2730,8 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
 
-    time_lst_assoc = [np.array(t) for t in assoc_time_lst]
-    time_lst_disso = [np.array(t) for t in disso_time_lst]
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
 
 
     # Flag associations that follow directly after the previous dissociation
@@ -3646,8 +3679,8 @@ def fit_bivalent_analyte_assoc_and_disso(
     _, chained = association_state_flags(
         assoc_time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
 
-    time_lst_assoc = [np.array(t, dtype=float) for t in assoc_time_lst]
-    time_lst_disso = [np.array(t, dtype=float) for t in disso_time_lst]
+    time_lst_assoc, assoc_mask_lst = _model_clocks(assoc_time_lst, assoc_mask_lst)
+    time_lst_disso, disso_mask_lst = _model_clocks(disso_time_lst, disso_mask_lst)
 
     n_traces = len(time_lst_assoc)
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)

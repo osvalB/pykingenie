@@ -132,6 +132,21 @@ observed samples for which ``(t - t_first) / (t_last - t_first)`` is in the
 closed interval ``[0.75, 0.95]``. Sample-count rules count points regardless of
 sampling interval.
 
+Missing observations
+~~~~~~~~~~~~~~~~~~~~
+
+A reading contributes to a fit only when both the timestamp and response
+are finite. A blank response leaves the original phase clock intact.
+For example, if the first dissociation response is missing, the second
+response still occurs at its recorded elapsed time. The fitter does not
+interpolate missing responses. Raw exports retain the original readings.
+
+Pre-fit checks use the remaining finite pairs. The highest concentration
+needs at least ten such association readings for the equilibrium check.
+Kinetic fitting, leave-one-out refits, RSS profiles and residual statistics
+exclude missing pairs as well as any points excluded by time trimming.
+If fitting fails, the analyzer warns with the sample name and reason.
+
 Noise, association end, and points to half
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

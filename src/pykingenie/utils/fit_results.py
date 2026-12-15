@@ -4,6 +4,8 @@ import hashlib
 
 import numpy as np
 
+from .observations import observed_mask, within_time_limit
+
 
 def _hash_array(digest, value):
     array = np.ascontiguousarray(value, dtype='<f8')
@@ -22,6 +24,8 @@ def surface_seed_fingerprint(fitter):
         _hash_array(digest, values)
     for signal in fitter.assoc_lst:
         _hash_array(digest, signal)
+    for time in fitter.time_assoc_lst:
+        _hash_array(digest, np.isfinite(time))
     return digest.hexdigest()
 
 
@@ -103,7 +107,7 @@ def saved_fit_residuals(fitter, state):
             if phase == 'dissociation':
                 time_limit = state['fit_settings'].get('time_limit', 0)
                 if time_limit > 0 and time.size:
-                    mask = time < np.min(time) + time_limit
+                    mask = within_time_limit(time, time_limit)
                     observed, time = observed[mask], time[mask]
             if observed.shape != predicted.shape or time.shape != observed.shape:
                 raise ValueError(f'Saved {phase} predictions do not match the fitted time range.')
@@ -113,7 +117,7 @@ def saved_fit_residuals(fitter, state):
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if phase != 'steady_state':
                 trim_time = getattr(fitter, 'trim_time', 0)
-                keep = time - time[:1] >= trim_time
+                keep = observed_mask(time, observed, trim_time)
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if not (np.isfinite(observed).all() and np.isfinite(predicted).all() and
                     np.isfinite(time).all()):

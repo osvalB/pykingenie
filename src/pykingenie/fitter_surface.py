@@ -8,6 +8,7 @@ from functools import partial, wraps
 import numpy as np
 import pandas as pd
 
+from .utils.observations import observation_masks, observed_mask, observed_pairs, phase_origin, within_time_limit
 from .utils.fitting_surface import (
     fit_steady_state_one_site,
     fit_steady_state_two_site,
@@ -66,7 +67,12 @@ def _relative_standard_errors(fit, cov):
 
 def _dissociation_fit_start(signals):
     """Return the starting values and bounds for a shared rate and local responses."""
-    amplitudes = [np.max(signal) for signal in signals]
+    amplitudes = []
+    for i, signal in enumerate(signals):
+        values = np.asarray(signal)[np.isfinite(signal)]
+        if not values.size:
+            raise ValueError(f"No finite dissociation observations remain for trace {i + 1}.")
+        amplitudes.append(np.max(values))
     lower, upper = _DISSOCIATION_RATE_BOUNDS
     low_bounds = [lower] + [value / 5 for value in amplitudes]
     high_bounds = [upper] + [value * 5 for value in amplitudes]
@@ -100,7 +106,7 @@ def without_excluded_curves(method):
         if not self.steady_state_excluded:
             return method(self, *args, **kwargs)
 
-        names = ('assoc_lst', 'lig_conc_lst', 'smax_id')
+        names = ('time_assoc_lst', 'assoc_lst', 'lig_conc_lst', 'smax_id')
         all_curves = {name: getattr(self, name) for name in names}
         kept = [i for i in range(len(self.assoc_lst)) if i + 1 not in self.steady_state_excluded]
         try:
@@ -368,24 +374,16 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.Smax_upper_bound_factor = 1e2  # Normal values for lower than micromolar affinity
 
-    def _fit_masks(self, time_assoc_lst, time_disso_lst):
-        """
-        Masks of the points to fit, as keyword arguments of the fitting functions.
-
-        Parameters
-        ----------
-        time_assoc_lst, time_disso_lst : list
-            Time arrays of the association and dissociation traces being fitted.
-
-        Returns
-        -------
-        dict
-            assoc_mask_lst and disso_mask_lst, from trim_masks and trim_time.
-            Both are None (every point is fitted) if trim_time is 0.
-        """
-        # This function is AI generated.
-        return {'assoc_mask_lst': trim_masks(time_assoc_lst, self.trim_time),
-                'disso_mask_lst': trim_masks(time_disso_lst, self.trim_time)}
+    def _fit_masks(self, time_assoc_lst, time_disso_lst, *, omitted=None, signals=None):
+        """Mask missing observations and trimmed points on each original phase clock."""
+        if signals is None:
+            signals = self.assoc_lst, self.disso_lst
+            if omitted is not None:
+                signals = tuple(remove_at(group, omitted) for group in signals)
+        return {
+            'assoc_mask_lst': observation_masks(time_assoc_lst, signals[0], self.trim_time),
+            'disso_mask_lst': observation_masks(time_disso_lst, signals[1], self.trim_time),
+        }
 
     def _initial_state_options(self, parameter, omitted, restart):
         """Remap selected starting states and add any trace affected by LOO."""
@@ -440,9 +438,9 @@ class KineticsFitter(KineticsFitterGeneral):
         )
 
     def _joint_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *,
-                           state_parameter='fit_initial_state_at', restart=False):
+                           state_parameter='fit_initial_state_at', restart=False, signals=None):
         """Return the point masks, cycle IDs and starting-state setup for a joint refit."""
-        options = self._fit_masks(time_assoc_lst, time_disso_lst)
+        options = self._fit_masks(time_assoc_lst, time_disso_lst, omitted=omitted, signals=signals)
         options.update(self._cycle_fit_options(omitted))
         options.update(self._initial_state_options(state_parameter, omitted, restart))
         options.update(self._phase_switch_options(omitted))
@@ -469,7 +467,7 @@ class KineticsFitter(KineticsFitterGeneral):
                   disso_lst, fit_disso_lst, time_disso_lst):
         """Residual sum of squares over the points to fit (see trim_time)."""
         # This function is AI generated.
-        masks = self._fit_masks(time_assoc_lst, time_disso_lst)
+        masks = self._fit_masks(time_assoc_lst, time_disso_lst, signals=(assoc_lst, disso_lst))
         rss = 0.0
         for signals, fits, mask_lst in [(assoc_lst, fit_assoc_lst, masks['assoc_mask_lst']),
                                         (disso_lst, fit_disso_lst, masks['disso_mask_lst'])]:
@@ -576,7 +574,10 @@ class KineticsFitter(KineticsFitterGeneral):
         # dataset, before any temporary steady-state curve exclusions.
         if not self._fit_in_progress:
             self._refresh_seed_inputs()
-        signals_steady_state = [np.median(assoc[-10:]) for assoc in self.assoc_lst]
+        signals_steady_state = []
+        for time, signal in zip(self.time_assoc_lst, self.assoc_lst, strict=True):
+            _, observed = observed_pairs(time, signal)
+            signals_steady_state.append(np.median(observed[-10:]) if observed.size else np.nan)
 
         # Create a new list, that will contain one element per Smax ID
         # each element will be a list of steady-state signals
@@ -1168,7 +1169,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def _trimmed_seed_masks(self):
         """Return kinetic masks only when trimming affects a last-ten-point median."""
-        masks = trim_masks(self.time_assoc_lst, self.trim_time)
+        masks = observation_masks(self.time_assoc_lst, self.assoc_lst, self.trim_time)
         if masks and any(not mask[-10:].all() for mask in masks):
             return masks
         return None
@@ -1206,7 +1207,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 if wash_starts is not None and i in wash_starts:
                     retained[group].append(wash_starts[i])
                     continue
-                mask, = trim_masks([time], self.trim_time)
+                mask = observed_mask(time, signal, self.trim_time)
                 if mask.any():
                     retained[group].append(np.max(np.asarray(signal)[mask]))
 
@@ -1236,11 +1237,10 @@ class KineticsFitter(KineticsFitterGeneral):
             if time.ndim != 1 or signal.shape != time.shape or time.size < 2:
                 continue
 
-            first = time[0]
-            keep = np.isfinite(time) & np.isfinite(signal)
-            if self.trim_time:
-                (mask,) = trim_masks([time], self.trim_time)
-                keep &= mask
+            keep = observed_mask(time, signal, self.trim_time)
+            if not keep.any():
+                continue
+            first = phase_origin(time)
             time, signal = time[keep], signal[keep]
             if time.size < 2 or np.ptp(time) == 0 or np.ptp(signal) == 0 or np.max(signal) <= 0:
                 continue
@@ -1490,7 +1490,7 @@ class KineticsFitter(KineticsFitterGeneral):
         keep = [slice(None) if masks is None else masks[i] for i in indices]
         signals = [np.asarray(self.disso_lst_subset[i])[m] for i, m in zip(indices, keep)]
         retained = [np.asarray(times[i])[m] for i, m in zip(indices, keep)]
-        delays = np.array([t[0] - times[i][0] for i, t in zip(indices, retained)])
+        delays = np.array([t[0] - phase_origin(times[i]) for i, t in zip(indices, retained)])
         return indices, signals, retained, keep, delays
 
     def _dissociation_refit_parameters(self, delays):
@@ -1553,7 +1553,7 @@ class KineticsFitter(KineticsFitterGeneral):
             self.disso_lst_subset, self.time_disso_lst_subset = [], []
             for signal, time in zip(self.disso_lst, self.time_disso_lst):
                 time = np.asarray(time)
-                within_limit = time < time.min() + time_limit if time.size else slice(None)
+                within_limit = within_time_limit(time, time_limit)
                 self.disso_lst_subset.append(np.asarray(signal)[within_limit])
                 self.time_disso_lst_subset.append(time[within_limit])
 
@@ -1566,7 +1566,7 @@ class KineticsFitter(KineticsFitterGeneral):
             signals, times, self.p0, self.low_bounds, self.high_bounds,
         )
 
-        if self.trim_time:
+        if self.trim_time or any(len(t) != len(self.time_disso_lst_subset[i]) for i, t in zip(indices, times)):
             # S0 = A * exp(k_off * delay). Its uncertainty includes the
             # covariance between the retained response A and the shared rate.
             with np.errstate(over='ignore'):
@@ -1582,7 +1582,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 jac[1:, 0] = delays * fit[1:]
                 cov = jac @ cov @ jac.T
             full_times = [np.asarray(self.time_disso_lst_subset[i]) for i in indices]
-            predictions = [one_site_dissociation_analytical(t - t[0], s0, fit[0])
+            predictions = [one_site_dissociation_analytical(t - phase_origin(t), s0, fit[0])
                            for t, s0 in zip(full_times, fit[1:])]
 
         predicted_by_trace = dict(zip(indices, predictions))
@@ -1665,10 +1665,9 @@ class KineticsFitter(KineticsFitterGeneral):
                 y, t = np.asarray(y, dtype=float), np.asarray(t, dtype=float)
                 if t.ndim != 1 or y.shape != t.shape or t.size < 3:
                     continue
-                if self.trim_time:
-                    (mask,) = trim_masks([t], self.trim_time)
-                    y, t = y[mask], t[mask]
-                if np.unique(t).size < 3 or not (np.isfinite(y).all() and np.isfinite(t).all()):
+                mask = observed_mask(t, y, self.trim_time)
+                y, t = y[mask], t[mask]
+                if np.unique(t).size < 3:
                     continue
                 fit_params, _, _ = fit_single_exponential_fast(y, t)
             except (ArithmeticError, RuntimeError, TypeError, ValueError):
@@ -2424,7 +2423,8 @@ class KineticsFitter(KineticsFitterGeneral):
             'shared_smax': shared_smax,
             'smax_idx': self.smax_id,
             'fixed_t0': True,
-            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled),
+            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled,
+                                      signals=(assoc_lst_subsampled, disso_lst_subsampled)),
         }
 
         # Edited with AI assistance: the fraction of site 1 has the same lower bound
@@ -2821,7 +2821,8 @@ class KineticsFitter(KineticsFitterGeneral):
             # optimizer tolerance make it 2-4x faster
             'rtol': 1e-5,
             'coarse': True,
-            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled),
+            **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled,
+                                      signals=(assoc_lst_subsampled, disso_lst_subsampled)),
         }
 
         grid_rows = []
@@ -3323,7 +3324,8 @@ class KineticsFitter(KineticsFitterGeneral):
                     kon2_value=kc,
                     fixed_koff2 = True, # k_off2 refers here to the reverse rate constant of the induced fit
                     koff2_value=krev,
-                    **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled)
+                    **self._joint_fit_options(time_assoc_lst_subsampled, time_disso_lst_subsampled,
+                                              signals=(assoc_lst_subsampled, disso_lst_subsampled))
                 )
 
                 # Calculate the residuals for the signals - use the subsampled data

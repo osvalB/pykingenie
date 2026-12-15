@@ -519,7 +519,7 @@ RAMP_TIME = np.arange(100.0)
     ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 100)], True),
     ([[]], [RAMP_TIME], [np.linspace(0, 10, 100)], False),  # No association start time.
     ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 99)], False),  # Time and signal differ in length.
-    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], False),  # Missing value.
+    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], True),  # Enough finite observations remain.
     ([[0.0]], [np.arange(6.0)], [np.linspace(0, 10, 6)], False),  # Too few samples per window.
 ])
 def test_rising_dissociation_skips_unusable_curves(time_assoc, time_disso, disso, rises):
