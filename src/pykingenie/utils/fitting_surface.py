@@ -3596,12 +3596,13 @@ def fit_bivalent_analyte_assoc_and_disso(
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)
     free_kd2 = not fixed_kd2 and Kd2_value is None
     n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
-    rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
-
+    rmax_start = n_kinetic + n_t0s
     responses = smax_idx if shared_smax else range(n_traces)
+    rmax_indices = rmax_start + np.asarray(responses)
+
     initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
         initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
-        assoc_signal_lst, assoc_mask_lst, n_kinetic + n_t0s, responses, signal_scale=0.75)
+        assoc_signal_lst, assoc_mask_lst, rmax_start, responses, signal_scale=0.75)
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
         time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
@@ -3668,6 +3669,8 @@ def fit_bivalent_analyte_assoc_and_disso(
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
         x_scale='jac',
+        # Limit the covariance check to local capacities, before any initial states.
+        local_smax=None if shared_smax else slice(rmax_start, rmax_start + n_traces),
         **coarse_kwargs,
     )
 

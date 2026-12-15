@@ -2683,6 +2683,8 @@ class KineticsFitter(KineticsFitterGeneral):
         ----------
         shared_smax : bool, optional
             Whether to share Rmax across curves with the same Smax ID, default is True.
+            If the fit cannot resolve a local Rmax, its fitted value is retained
+            and its standard error and correlations are reported as NaN.
         fixed_t0 : bool, optional
             Whether to fix the time offset (t0) to zero, default is True.
         ka2_rmax_values : list, optional

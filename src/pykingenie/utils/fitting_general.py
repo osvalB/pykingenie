@@ -379,7 +379,7 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwarg
     bounds : tuple
         Lower and upper bounds, each a scalar or one value per parameter.
     local_smax : slice, optional
-        Local Smax columns in a bounded, unweighted one-site fit. An unresolved
+        Local Smax or Rmax columns in a bounded, unweighted fit. An unresolved
         capacity retains its fitted value but has a NaN covariance row and column.
     **kwargs
         Passed to scipy.optimize.curve_fit or, for local Smax, least_squares.
