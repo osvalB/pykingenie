@@ -104,6 +104,29 @@ def test_incomplete_parallel_series(tmp_path):
         KineticsAnalyzer().load(path)
 
 
+def test_missing_density_is_rejected_before_grouping(tmp_path):
+    path = tmp_path / 'missing_smax.csv'
+    df = simulation()
+    df.loc[0, 'Smax'] = np.nan
+    df.to_csv(path, index=False)
+    with pytest.raises(ValueError, match='Each simulated trace needs an Smax value'):
+        KineticsAnalyzer().load(path)
+
+
+@pytest.mark.parametrize('invalid', ['missing wash', 'multiple doses'])
+def test_invalid_injection_identifies_density_and_cycle(tmp_path, invalid):
+    path = tmp_path / 'invalid_injection.csv'
+    df = simulation()
+    injection = (df.Smax == 1.25) & (df.Cycle == 2)
+    if invalid == 'missing wash':
+        df = df.loc[~(injection & (df[CONCENTRATION] == 0))]
+    else:
+        df.loc[df.index[injection][0], CONCENTRATION] = 0.25
+    df.to_csv(path, index=False)
+    with pytest.raises(ValueError, match=r'Expected one association and wash for Smax 1\.25, cycle 2'):
+        KineticsAnalyzer().load(path)
+
+
 def test_parallel_and_single_density_files_share_rates_only(tmp_path):
     # Give the bundled simulation a second density, then also load the original
     # file. The two experiments must retain distinct capacities even at Smax 5.
