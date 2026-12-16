@@ -130,6 +130,16 @@ def test_single_cycle_loo_covers_true_parameters(case):
     assert coverage["flag"] == "pass" and coverage["omissions"].empty
     assert coverage["parameters"]["Parameter"].tolist() == qc.index.tolist()
     assert coverage["parameters"]["Coverage (%)"].eq(100).all()
+    influence = analyzer.check_loo_influence()[case]
+    assert influence["flag"] == "pass"
+    peaks = influence["parameters"].set_index("Parameter")
+    assert peaks.index.tolist() == qc.index.tolist()
+    for name, row in peaks.iterrows():
+        full = qc.loc[name, "Full fit"]
+        ratios = details[name] / full
+        folds = np.maximum(ratios, 1 / ratios)
+        assert row["Max fold change"] == pytest.approx(folds.max())
+        assert row["Trace"] == details.loc[folds.idxmax(), "Trace"]
 
     for label, truth in spec['expected'].items():
         fitted = float(fitted_parameters[label])

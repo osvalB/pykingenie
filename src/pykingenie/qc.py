@@ -328,6 +328,11 @@ class PostErrorQCConfig:
     loo_coverage_fail : float, optional
         Coverage below this percentage fails. Default 40. A parameter with
         fewer than two valid estimates from eligible omissions also fails.
+    loo_influence_warn : float, optional
+        Minimum symmetric fold change for an influence warning. Default 3.
+    loo_influence_fail : float, optional
+        A primary parameter fails strictly above this fold change. Default 6.
+        Secondary parameters can only warn or pass for influence.
     """
 
     loo_cv_warn: float = 30.0
@@ -336,6 +341,8 @@ class PostErrorQCConfig:
     rss_width_fail: float = 25.0
     loo_coverage_pass: float = 75.0
     loo_coverage_fail: float = 40.0
+    loo_influence_warn: float = 3.0
+    loo_influence_fail: float = 6.0
 
     def __post_init__(self):
         _validate_number('loo_cv_warn', self.loo_cv_warn, include_minimum=False)
@@ -343,6 +350,9 @@ class PostErrorQCConfig:
         _validate_number('loo_coverage_pass', self.loo_coverage_pass, maximum=100, include_maximum=False)
         _validate_number('loo_coverage_fail', self.loo_coverage_fail, maximum=self.loo_coverage_pass,
                          include_maximum=False)
+        _validate_number('loo_influence_warn', self.loo_influence_warn, minimum=1)
+        _validate_number('loo_influence_fail', self.loo_influence_fail, minimum=self.loo_influence_warn,
+                         include_minimum=False)
         _validate_number('rss_width_warn', self.rss_width_warn, minimum=1)
         _validate_number('rss_width_fail', self.rss_width_fail, minimum=self.rss_width_warn, include_minimum=False)
 

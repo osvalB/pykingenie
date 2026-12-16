@@ -34,11 +34,14 @@ def _posterror_result(parameters):
     return {'flag': overall, 'reasons': reasons, 'parameters': parameters}
 
 
+_LOO_TRACE_COLUMNS = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID']
+
+
 def loo_coverage(fit, config):
     """Score finite, informative estimates over eligible LOO omissions."""
     columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'Eligible refits',
                'Coverage (%)', 'Flag', 'Reason']
-    metadata = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID', 'Status', 'Reason']
+    metadata = [*_LOO_TRACE_COLUMNS, 'Status', 'Reason']
     empty = pd.DataFrame(columns=['Parameter', *metadata])
     details = getattr(fit, 'df_fit_loo_details', None)
     if details is None or details.empty:
@@ -89,6 +92,59 @@ def loo_robustness(fit, config):
                 reason = f'{role.capitalize()} parameter LOO CV is {cv:.4g}% ({flag}).'
         rows.append([label, role, value, count, mean, sd, cv, flag, reason])
     return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+def _influence_flag(fold, role, config):
+    """Keep both thresholds in the warning range despite ratio roundoff."""
+    warn, fail = config.loo_influence_warn, config.loo_influence_fail
+    if fold < warn and not isclose(fold, warn, rel_tol=1e-15):
+        return 'pass'
+    if role == 'primary' and fold > fail and not isclose(fold, fail, rel_tol=1e-15):
+        return 'fail'
+    return 'warn'
+
+
+def loo_influence(fit, config):
+    """Identify the largest symmetric fold change for each fitted rate or affinity."""
+    base = ['Parameter', 'Role', 'Full fit']
+    comparison = ['LOO estimate', *_LOO_TRACE_COLUMNS]
+    columns = [*base, 'Usable refits', 'Max fold change', *comparison, 'Flag', 'Reason']
+    omission_columns = [*base, 'Fold change', *comparison, 'Flag']
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns),
+                'omissions': pd.DataFrame(columns=omission_columns)}
+
+    rows, omissions = [], []
+    traces = details.reindex(columns=_LOO_TRACE_COLUMNS)
+    for label, role, value, valid in fit._loo_parameter_refits():
+        usable = valid & (details[label] > 0)
+        valid_full_fit = np.isfinite(value) and value > 0
+        if not valid_full_fit or not usable.any():
+            reason = ('No positive, finite, informative LOO estimates.' if valid_full_fit
+                      else 'Full fit must be positive and finite.')
+            rows.append([label, role, value, 0, np.nan, *([None] * len(comparison)), 'warn', reason])
+            continue
+
+        estimates = details.loc[usable, label].to_numpy(dtype=float)
+        with np.errstate(over='ignore'):
+            folds = np.maximum(estimates, value) / np.minimum(estimates, value)
+        metadata = traces.loc[usable].itertuples(index=False, name=None)
+        comparisons = [
+            [fold, estimate, *trace, _influence_flag(fold, role, config)]
+            for fold, estimate, trace in zip(folds, estimates, metadata)
+        ]
+        omissions.extend([label, role, value, *refit] for refit in comparisons)
+
+        # Report the first maximum in the summary and keep ties in the detail table.
+        fold, *refit, flag = comparisons[np.argmax(folds)]
+        reason = None if flag == 'pass' else f'Maximum LOO change is {fold:.4g}-fold ({flag}).'
+        rows.append([label, role, value, len(folds), fold, *refit, flag, reason])
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.DataFrame(omissions, columns=omission_columns)
+    return result
 
 
 def _rss_interval(estimate, lower, upper, lower_status, upper_status, config):
