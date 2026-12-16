@@ -330,10 +330,12 @@ class SurfaceBasedExperiment:
         - self.ligand_conc_df
         
         The reference is the mean of the finite responses among the last
-        ``npoints`` samples before each association cycle. If any reference
-        window is empty or has no finite samples, a warning identifies the
-        sensor and step. That sensor is left unchanged and no aligned copy
-        is added. Other selected sensors are still processed.
+        ``npoints`` samples of the baseline immediately before each cycle.
+        A cycle starting at the first step has no offset to subtract.
+        If a preceding step is not a baseline or its reference window has
+        no finite samples, a warning identifies the sensor and step.
+        That sensor is left unchanged and no aligned copy is added.
+        Other selected sensors are still processed.
         """
         if sensor_names is None:
             sensor_names = self.sensor_names
@@ -354,6 +356,15 @@ class SurfaceBasedExperiment:
             for i, step in enumerate(associations):
                 if step == 0:
                     continue
+                if types[step - 1] != 'BASELINE':
+                    warnings.warn(
+                        f"Skipping association alignment for {self.sensor_names[sensor]} "
+                        f"because the phase before step {step + 1} is not a baseline "
+                        f"({types[step - 1]}).",
+                        stacklevel=2,
+                    )
+                    offsets = None
+                    break
                 window = np.asarray(self.ys[sensor][step - 1][-npoints:])
                 finite = window[np.isfinite(window)]
                 if not finite.size:
