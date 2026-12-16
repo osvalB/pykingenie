@@ -12,6 +12,8 @@ from .utils.fitting_surface import (
     fit_steady_state_one_site,
     fit_steady_state_two_site,
     fit_steady_state_two_site_heterogeneous_ligand,
+    _UnidentifiableSteadyState,
+    _check_steady_state_doses,
     fit_two_site_assoc_and_disso,
     steady_state_one_site_asymmetric_ci95,
     _steady_state_asymmetric_ci95,
@@ -148,6 +150,8 @@ def without_excluded_curves(method):
         names = ('assoc_lst', 'lig_conc_lst', 'smax_id')
         all_curves = {name: getattr(self, name) for name in names}
         kept = [i for i in range(len(self.assoc_lst)) if i + 1 not in self.steady_state_excluded]
+        if {self.smax_id[i] for i in kept} != set(self.smax_id):
+            raise _UnidentifiableSteadyState("no retained curves in an Smax group")
         try:
             for name in names:
                 setattr(self, name, [all_curves[name][i] for i in kept])
@@ -758,6 +762,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         This function fits the steady state signal to a one-site binding model
         to estimate the equilibrium dissociation constant (Kd) and maximum signal (Smax).
+        At least one Smax group must retain two distinct positive doses.
         It also calculates the 95% confidence interval for Kd. An endpoint
         is NaN if the Kd bound or a persistent Smax bound prevents the crossing.
 
@@ -885,6 +890,7 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd1, Kd2, and fraction_site1 are shared across all Smax groups; each
         group has its own total Rmax. The fit and all RSS refits enforce
         Kd1 <= Kd2, so fraction_site1 refers to the higher-affinity site.
+        The fit requires three independent within-group dose comparisons.
         Profile-RSS 95% confidence limits for Kd1, Kd2, and fraction_site1
         use their final fit bounds.
 
@@ -1000,6 +1006,8 @@ class KineticsFitter(KineticsFitterGeneral):
         the singly bound state and ``Rmax_LPL`` is that of the doubly bound state.
 
         Optionally, a shared cooperativity factor (sigma) can be fitted.
+        Each group must retain at least two distinct positive doses, with at
+        least one extra dose across groups for Kd and one more for fitted sigma.
         Profile-RSS 95% confidence limits are reported for Kd and fitted sigma.
 
         Parameters
@@ -1129,12 +1137,33 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return None
 
+    def _steady_state_dose_error(self, excluded, amplitudes, shared):
+        """Return the pre-fit block reason for the doses retained after exclusions."""
+        doses = np.asarray(self.lig_conc_lst, dtype=float)
+        groups = np.asarray(self.smax_id)
+        retained = ~np.asarray(excluded, dtype=bool)
+        concentrations = [doses[retained & (groups == group)] for group in np.unique(groups)]
+        try:
+            _check_steady_state_doses(concentrations, amplitudes, shared)
+        except _UnidentifiableSteadyState as error:
+            return str(error)
+        return None
+
+    def _seed_steady_state_kd(self):
+        """Leave the kinetic initializer to use its dose median if Kd is undetermined."""
+        try:
+            self.fit_steady_state_one_site()
+        except _UnidentifiableSteadyState:
+            self.Kd_ss = None
+
     def estimate_steady_state_kd(self):
         """
         Estimate the starting Kd of the kinetic fits with a one-site steady-state fit.
 
         Use it for data that do not reach equilibrium. The estimate is not a result: the
         steady-state fit is neither kept as the active fit nor saved in fit_results.
+        If the dose design cannot identify Kd, leave Kd_ss unset for the
+        concentration-based kinetic initializer.
 
         Returns
         -------
@@ -1145,7 +1174,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
         self._fit_in_progress = True
         try:
-            self.fit_steady_state_one_site()
+            self._seed_steady_state_kd()
         finally:
             self._fit_in_progress = False
         self.clear_fittings()
@@ -2418,7 +2447,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
 
         if self.Kd_ss is None and not self.is_single_cycle:
-            self.fit_steady_state_one_site()
+            self._seed_steady_state_kd()
 
         if self.smax_guesses_unq is None or self.smax_guesses_shared is None:
             self.get_steady_state()
@@ -2818,7 +2847,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
 
         if self.Kd_ss is None and not self.is_single_cycle:
-            self.fit_steady_state_one_site()
+            self._seed_steady_state_kd()
 
         if self.smax_guesses_unq is None or self.smax_guesses_shared is None:
             self.get_steady_state()

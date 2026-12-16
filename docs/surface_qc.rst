@@ -184,14 +184,47 @@ After the shared association gate, apply these rules in order.
    flagged ``not_evaluated`` is ignored by the dataset saturation rule.
    Block if at least one group is ``saturated`` and every other group is
    ``saturated`` or ``not_evaluated``.
-4. Otherwise, report ``steady_state_possible`` and use ``excluded_curves`` to
+4. Check that the retained doses can distinguish the model's shared parameters
+   from its group amplitudes using the rules below. Block if they cannot.
+5. Otherwise, report ``steady_state_possible`` and use ``excluded_curves`` to
    leave the marked curves out of the steady-state fit only.
 
-A directly constructed one-curve MCK fitter with ``Equilibrium flag = pass``
-therefore gets ``steady_state_possible``. Its saturation check is unevaluable.
-A one-curve MCK fitter with ``Equilibrium flag = warn`` is blocked by rule 2.
-``steady_state_possible`` indicates eligibility only. The optimizer still needs
-sufficient observations for the requested model.
+``classify_fittings()`` checks the 1:1 steady-state model by default.
+Choose ``steady_state_model`` and ``fit_sigma`` to evaluate another model.
+``submit_steady_state_fitting()`` checks the model requested for that fit.
+Only distinct, finite, positive concentrations count within each ``Smax_ID``
+group. Replicates at a dose add no new concentration. The design check
+counts concentrations that differ only by floating-point roundoff as one
+dose, including across groups. It uses the same relative tolerance as the
+association check (eight times machine epsilon). The solver still uses
+every observation and its original concentration.
+
+* **1:1.** Each group needs one concentration to determine its amplitude.
+  At least one group needs two distinct concentrations to determine the
+  shared Kd. A single MCK curve therefore cannot yield a steady-state Kd.
+  Neither can several groups with only one concentration per group.
+* **2:1.** Each group needs at least two concentrations for its two response
+  amplitudes. Sum the remaining concentration counts across groups. Require
+  at least one extra concentration for Kd, or two for Kd and fitted sigma.
+  For example, two groups with three concentrations each supply two extras.
+* **Heterogeneous ligand.** Each group needs at least one concentration.
+  Groups that share a dose measure the same relative response curve. Merge
+  overlapping dose sets until the sets are disjoint. Each set with N doses
+  supplies N − 1 independent comparisons. Require at least three comparisons
+  in total for Kd1, Kd2 and the site-1 fraction. Two groups measured at the
+  same three doses supply only two comparisons.
+
+The steady-state solvers enforce this minimum even with ``force=True`` or
+pre-fit QC disabled. A parameter held fixed during a profile refit needs no
+comparison. These are minimum sampling requirements. They do not ensure
+precision or a unique solution. For example, with two independent sites
+and two free response amplitudes, two different Kd values can reproduce
+the same three dose responses exactly. Measurements at additional doses
+can distinguish such solutions.
+
+Kinetic fitting remains available when the steady-state Kd is blocked.
+When a starting Kd cannot be estimated, kinetic initialization uses the
+median positive concentration.
 
 Kinetic fit decision
 ~~~~~~~~~~~~~~~~~~~~
