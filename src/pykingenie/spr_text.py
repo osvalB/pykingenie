@@ -86,6 +86,7 @@ def curve_columns(header):
 
 
 def _paired_columns(file, decimal, encoding):
+    """Read the measured X/Y column pairs and return the traces and decimal mark."""
     lines = text_lines(file, encoding)
     start, delimiter, header = find_header(
         lines,
@@ -113,6 +114,7 @@ class SprTextExperiment(SensorgramTextExperiment):
     """
 
     def __init__(self, name="spr_text"):
+        """Initialize an empty experiment for a paired-column SPR text export."""
         super().__init__(name, "spr_text")
 
     def read_file(

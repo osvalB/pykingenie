@@ -264,6 +264,7 @@ def _phase_grid(time, head, tail):
 
 
 def _phase_evaluation_times(assoc_times, disso_times, cycle_transitions, phase_switches):
+    """Build both phase grids across sampling gaps and return slices for the measured points."""
     disso_tails, assoc_heads = _sck_sampling_gaps(cycle_transitions, len(assoc_times))
     assoc_tails, disso_heads = _association_switch_gaps(assoc_times, phase_switches)
     assoc_grid, assoc_points = zip(*[
@@ -363,6 +364,7 @@ def _fit_points(fit_fx, all_signal, mask):
         return fit_fx, all_signal
 
     def fit_fx_points(x, *args):
+        """Select model predictions at the observations retained by the fit mask."""
         return fit_fx(x, *args)[mask]
 
     return fit_fx_points, all_signal[mask]
@@ -389,6 +391,7 @@ def _jac_points(jac_fx, mask):
         return jac_fx
 
     def jac_fx_points(x, *args):
+        """Select the Jacobian rows corresponding to the retained observations."""
         return jac_fx(x, *args)[mask]
 
     return jac_fx_points
@@ -930,18 +933,22 @@ class _ProfileDiagnostic:
     """Record why either side of a single RSS profile did or did not resolve."""
 
     def __init__(self):
+        """Start with no bound retries and mark both profile limits as unresolved."""
         self.factors = []
         self.both('invalid_reference', 'The profile needs more observations than fitted parameters.')
 
     def both(self, status, reason):
+        """Assign the same status and explanation to both confidence limits."""
         self.status = [status, status]
         self.reason = [reason, reason]
 
     def side(self, side, status, reason=None):
+        """Update the status and optional explanation for one confidence limit."""
         self.status[side] = status
         self.reason[side] = reason
 
     def stop_kinetic_search(self, side, nuisance):
+        """Record which bound stopped the search and invalidate the other endpoint."""
         # A bound invalidates the whole attempt, including an earlier crossing.
         if nuisance:
             self.side(side, 'nuisance_bound', 'A nuisance parameter reached a bound during the search.')
@@ -1942,11 +1949,10 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     but each trace uses two amplitudes: Rmax_PL and Rmax_LPL.
     Optional cooperativity can be fitted through a shared sigma.
 
-    Parameter order when fitting:
-    - fixed_Kd=False, fixed_koff=False, fit_sigma=False:
-      [Kd, koff, (t0...), (Rmax_PL, Rmax_LPL)...]
-    - fixed_Kd=False, fixed_koff=False, fit_sigma=True:
-      [Kd, koff, sigma, (t0...), (Rmax_PL, Rmax_LPL)...]
+    With both kinetic parameters free, the parameter order depends on cooperativity.
+
+    - With ``fit_sigma=False``, use ``[Kd, koff, (t0...), (Rmax_PL, Rmax_LPL)...]``.
+    - With ``fit_sigma=True``, use ``[Kd, koff, sigma, (t0...), (Rmax_PL, Rmax_LPL)...]``.
 
     Omit any fixed parameter from the input vector and its bounds.
 
@@ -2212,6 +2218,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
         raise ValueError("The saved bounds cannot satisfy Kd1 <= Kd2.")
 
     def optimize(evaluate):
+        """Optimize the free coordinates within the ordered affinity bounds."""
         start = np.clip(initial, lower, upper)
         free = lower < upper
         if free.all():
@@ -2219,6 +2226,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
 
         # A fixed profile value can force the other Kd to a single feasible value.
         def evaluate_free(x, *args):
+            """Reinsert coordinates fixed by coincident bounds before evaluating the model."""
             params = start.copy()
             params[free] = args
             return evaluate(x, *params)
@@ -2240,9 +2248,11 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
     log_upper_second = np.log(upper[second])
 
     def log_floor(kd1):
+        """Return the logarithm of the smallest feasible second affinity for this Kd1."""
         return np.log(max(kd1, min_second, np.finfo(float).tiny))
 
     def physical(params):
+        """Convert the fractional log-range coordinate into an ordered Kd2 value."""
         values = np.asarray(params).copy()
         log_lower = log_floor(values[first])
         log_span = log_upper_second - log_lower
@@ -2253,6 +2263,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
         return values
 
     def ordered_model(x, *params):
+        """Evaluate the model with the optimizer coordinates converted to ordered affinities."""
         return model(x, *physical(params))
 
     physical_upper_second = upper[second]
@@ -2308,12 +2319,11 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     interactions. Each trace has one Rmax value, optionally shared through
     ``smax_idx``.
 
-    Parameter order when fitting:
-    - default:
-      [Kd1, koff1, Kd2, koff2, fraction_site1, (t0...), Rmax_1, Rmax_2, ...]
-    - remove any fixed kinetic/fraction parameter from the vector when its
-      corresponding fixed_* flag is True
-    - remove t0 values when fixed_t0=True
+    The default parameter order is
+    ``[Kd1, koff1, Kd2, koff2, fraction_site1, (t0...), Rmax_1, Rmax_2, ...]``.
+
+    - Omit each kinetic parameter or site fraction whose ``fixed_*`` flag is true.
+    - Omit the time offsets when ``fixed_t0=True``.
 
     Parameters
     ----------
@@ -3084,6 +3094,7 @@ class _KineticProfileBoundHit(Exception):
     """Stop this profile attempt when a reference fit or trial touches a bound."""
 
     def __init__(self, *, retry):
+        """Record whether the profile search may retry with wider bounds."""
         self.retry = retry
 
 
@@ -3463,10 +3474,12 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         reference_start[3] /= reference_start[2]
 
     def adapt_ratio_model(factor):
+        """Build a second-arm ratio refit and bound check for this expansion factor."""
         lo = expand_low_bound(kd2_lower, factor)
         hi = expand_high_bound(kd2_upper, factor)
 
         def fit_ratio(initial_parameters, low_bounds, high_bounds, *, fixed_Kd2=False, Kd2_value=None):
+            """Refit with a fixed or free second-arm Kd2 while enforcing the native rate bounds."""
             # Coordinate 3 is the derived ratio in the profiler and kd2 in the full fit.
             start, lower, upper = (
                 np.array(values, dtype=float, copy=True) for values in (initial_parameters, low_bounds, high_bounds)
@@ -3484,6 +3497,7 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
             return fit_model(np.clip(start, lower, upper), lower, upper, Kd2_value=Kd2_value)
 
         def native_kd2_at_bound(parameters):
+            """Reconstruct the second-arm off-rate and check it against its current bounds."""
             return _kinetic_bound_touched(parameters[2] * parameters[3], lo, hi)
 
         return fit_ratio, native_kd2_at_bound
@@ -3502,9 +3516,11 @@ def _kinetic_ci95_fixed_threshold(fit_fixed, estimate, target, start, low_bounds
         lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor)
 
         def refit(value, initial):
+            """Refit the nuisance parameters at a fixed trial value using the current bounds."""
             return fit_fixed(value, initial, lower, upper)
 
         def at_bound(value, nuisance):
+            """Check whether a nuisance parameter reached either bound during the refit."""
             return _kinetic_bound_touched(nuisance, lower, upper)
 
         limits, blocked = _profile_kinetic_ci95(

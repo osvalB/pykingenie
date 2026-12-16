@@ -657,6 +657,7 @@ class KineticsAnalyzer:
                     cycle_indices.setdefault(cycle, len(cycle_indices))
 
             def sort_key(row):
+                """Order traces by cycle and then by the first association time within each cycle."""
                 cycle = cycles_all[row]
                 return cycle_indices.get(cycle, len(cycle_indices)), time_assoc_all[row][0]
 

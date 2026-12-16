@@ -188,6 +188,7 @@ class GatorExperiment(SurfaceBasedExperiment):
         return None
 
     def _recorded_dissociation_start(self, sensor, step):
+        """Compute the step start from the assay clock and preceding step durations."""
         # Use the assay clock and configured step durations used to segment the trace.
         assay = self.df_steps.at[step, 'AssayNumber']
         preceding = self.df_steps.loc[:step]

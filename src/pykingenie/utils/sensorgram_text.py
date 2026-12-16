@@ -49,12 +49,14 @@ _CONCENTRATION = re.compile(
 
 @dataclass
 class Trace:
+    """A named sensorgram with matching time and response arrays in the export units."""
     name: str
     time: np.ndarray
     response: np.ndarray
 
 
 def text_lines(file, encoding):
+    """Read a plain or gzip-compressed export into lines without line terminators."""
     opener = gzip.open if str(file).lower().endswith(".gz") else open
     with opener(file, "rt", encoding=encoding, newline="") as stream:
         return stream.read().splitlines()
@@ -89,6 +91,7 @@ def detect_decimal(cells, decimal=None):
 
 
 def _number(value, decimal, name):
+    """Parse a finite measurement using the curve's decimal mark and report errors by name."""
     try:
         result = float(value.strip().replace(decimal, "."))
     except ValueError as error:
@@ -101,6 +104,30 @@ def _number(value, decimal, name):
 
 
 def parse_trace(name, points, decimal):
+    """Build a sensorgram from time and response fields in the export units.
+
+    Skip pairs of blank cells. Each remaining pair must contain two finite
+    numbers, and the curve must have at least two strictly increasing times.
+
+    Parameters
+    ----------
+    name : str
+        Curve label used in the result and in validation errors.
+    points : iterable of pairs of str
+        Time and response fields in measurement order.
+    decimal : str
+        Decimal mark used in the input fields.
+
+    Returns
+    -------
+    Trace
+        Parsed times and responses with their original curve label.
+
+    Raises
+    ------
+    ValueError
+        If a pair is incomplete, a value is invalid or the time series is unusable.
+    """
     numeric = []
     for x, y in points:
         if not x.strip() and not y.strip():
@@ -117,6 +144,12 @@ def parse_trace(name, points, decimal):
 
 
 def find_header(lines, predicate):
+    """Find the first delimited header accepted by the field predicate.
+
+    Try each supported delimiter, strip the fields and discard trailing
+    empty fields. Return the zero-based line index, delimiter and field list.
+    Raise ValueError if no line matches.
+    """
     for i, line in enumerate(lines):
         for delimiter in DELIMITERS:
             fields = [
@@ -133,6 +166,11 @@ def find_header(lines, predicate):
 
 
 def data_rows(lines, start, delimiter, width):
+    """Yield nonblank records from a delimited export starting at line index ``start``.
+
+    Pad short records with empty fields to match the header width. Reject
+    records that contain nonblank measurements beyond the header.
+    """
     for row in csv.reader(lines[start:], delimiter=delimiter, skipinitialspace=True):
         if not any(field.strip() for field in row):
             continue
@@ -147,6 +185,7 @@ def is_per_curve(value):
 
 
 def _seconds_per_curve(value, names, label):
+    """Return a one-dimensional array of times in seconds, one entry per curve."""
     if is_per_curve(value):
         value = values_per_curve(value, names, label)
     else:
@@ -180,6 +219,13 @@ def _injection_seconds(value, names, label):
 
 
 def values_per_curve(value, names, label):
+    """Return one setting per curve in the order of the exported names.
+
+    Match dictionaries and pandas Series by curve name. Repeat a single
+    string for every curve and read other sequences in positional order.
+    Raise ValueError if the names or number of values do not match, using
+    ``label`` to identify the setting.
+    """
     # A Series is matched by its index, never by position, so a reordered one
     # cannot silently assign values to the wrong curves.
     if isinstance(value, pd.Series):
@@ -218,6 +264,7 @@ def _by_curve(seconds):
 
 
 def _shared(seconds):
+    """Return the common timing for identical curves, or None when their timings differ."""
     return _by_curve(seconds)[0] if np.all(seconds == seconds[0]) else None
 
 
@@ -289,6 +336,7 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         dilution=None,
         single_cycle=False,
     ):
+        """Read the export, validate per-curve settings and populate the experiment's phase data."""
         if time_unit not in _TIME_UNITS:
             raise ValueError("time_unit must be 's' or 'min'.")
         if (
@@ -479,6 +527,7 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         self.traces_loaded = True
 
     def _phase_start_time(self, sensor, step):
+        """Look up the sensor-specific phase boundary before falling back to the shared step time."""
         # Unlike the aggregate steps table, the import metadata also retains
         # each curve's boundaries when the sensor clocks differ.
         edge = "end" if self.df_steps.at[step, "Type"] == "DISASSOC" else "start"

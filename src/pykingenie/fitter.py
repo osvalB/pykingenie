@@ -25,6 +25,7 @@ def _same_fit_argument(left, right):
 
 
 def _matching_fit_settings(settings, arguments):
+    """Check that every requested argument matches the corresponding saved setting."""
     return all(name in settings and _same_fit_argument(settings[name], value)
                for name, value in arguments.items())
 
@@ -36,10 +37,12 @@ def store_fit_result(model, **variants):
     options are recorded in the snapshot's ``fit_settings`` dictionary.
     """
     def decorate(method):
+        """Bind the fit method signature so snapshots include default argument values."""
         method_signature = signature(method)
 
         @wraps(method)
         def wrapped(self, *args, **kwargs):
+            """Archive a successful top-level fit and restore the previous state on failure."""
             if self._fit_in_progress:
                 return method(self, *args, **kwargs)
 
@@ -83,6 +86,7 @@ def update_fit_result(method):
     """Keep the active snapshot current after optional diagnostics are added."""
     @wraps(method)
     def wrapped(self, *args, **kwargs):
+        """Validate the active fit before computing diagnostics and save the updated result."""
         if not self._fit_in_progress and self.active_fit_result is not None:
             self.validate_fit_result()
         value = method(self, *args, **kwargs)
@@ -193,21 +197,25 @@ class KineticsFitterGeneral:
         self._fit_in_progress = False
 
     def _capture_fit_state(self):
+        """Copy the available fit outputs and their input context into an independent snapshot."""
         attributes = self._fit_output_attributes + self._fit_context_attributes
         return copy.deepcopy({name: getattr(self, name) for name in attributes
                               if hasattr(self, name)})
 
     def _restore_fit_state(self, state):
+        """Replace current outputs and context with a private copy of the saved state."""
         for name in self._fit_output_attributes + self._fit_context_attributes:
             self.__dict__.pop(name, None)
         self.__dict__.update(copy.deepcopy(state))
 
     def _clear_active_fit_state(self):
+        """Reset fit outputs before fitting a new model while retaining its input context."""
         for name in self._fit_output_attributes:
             self.__dict__.pop(name, None)
         self.clear_fittings()
 
     def _save_active_fit_result(self):
+        """Refresh the active snapshot only if its inputs still match the fitted data."""
         if self.active_fit_result is None:
             return
         try:
@@ -238,8 +246,8 @@ class KineticsFitterGeneral:
         live in memory on this fitter; this does not write a file.
 
         Each distinct argument combination is retained in fit_result_history.
-        Use restore_fit_result(model, **fit_arguments) to select a configuration
-        or restore_fit_result(name) to load an explicitly named version.
+        Use ``restore_fit_result(model, **fit_arguments)`` to select a configuration
+        or ``restore_fit_result(name)`` to load an explicitly named version.
         """
         if self.active_fit_result is None:
             raise ValueError('No active fit result to save. Run a fit first.')
@@ -264,6 +272,7 @@ class KineticsFitterGeneral:
 
     @staticmethod
     def _validate_fit_arguments(settings, arguments):
+        """Reject unknown arguments and values that differ from the saved fit settings."""
         for name, value in arguments.items():
             if name not in settings:
                 raise TypeError(f'Unknown fit argument: {name!r}')
@@ -296,6 +305,7 @@ class KineticsFitterGeneral:
         return state
 
     def _validate_fit_data(self, state, current_fingerprint=None):
+        """Raise ValueError if the saved fingerprint is absent or differs from the current data."""
         fingerprint = state.get('fit_data_fingerprint')
         if fingerprint is None:
             raise _StaleFitError('Saved fit has no data fingerprint. Run the fit again before using it.')

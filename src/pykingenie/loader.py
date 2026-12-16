@@ -36,6 +36,7 @@ _WITH_OPTIONS = {"spr_text", "carterra_csv", "surface_csv"}
 
 
 def _format_of(file):
+    """Recognize Octet plate layouts by suffix and detect other formats by content."""
     # Octet plate layouts (.fmf) are not content-detected; they only make sense
     # next to .frd files, which is checked below.
     if file.suffix.casefold() == ".fmf":
@@ -44,6 +45,7 @@ def _format_of(file):
 
 
 def _describe(files, formats):
+    """Pair file names with their detected formats for import diagnostics."""
     return "; ".join(f"{file.name}: {kind}" for file, kind in zip(files, formats))
 
 
@@ -75,6 +77,7 @@ def load_experiment(files, name=None, taken=(), **options):
         )
 
     def of(kind):
+        """Return the input paths that match the requested format, in input order."""
         return [str(file) for file, k in zip(files, formats) if k == kind]
 
     if kinds <= {"octet_frd", "octet_fmf"} and "octet_frd" in kinds:

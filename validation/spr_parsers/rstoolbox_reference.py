@@ -13,6 +13,7 @@ from rstoolbox.io import read_SPR
 
 
 def main():
+    """Write measured SPR curves and counts of incomplete pairs to a JSON reference file."""
     frame = read_SPR(sys.argv[1])
     curves = []
     incomplete = {}
