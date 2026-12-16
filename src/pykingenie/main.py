@@ -1145,8 +1145,10 @@ class KineticsAnalyzer:
         estimated, but no steady-state results are kept. In the other fittings, the curves
         that did not reach equilibrium are left out of the fit, with a warning.
 
-        If a fit fails, a warning names the fitting and the others are still fitted. The
-        fitting that failed keeps the results it had before.
+        A skipped or failed submission deactivates the previous steady-state
+        result for that sample. Saved fits remain available through
+        ``restore_fit_result()``. If a fit fails, a warning names the sample
+        and the other samples are still fitted.
 
         Parameters
         ----------
@@ -1174,6 +1176,10 @@ class KineticsAnalyzer:
             steady_state_model=fitting_model, fit_sigma=fit_sigma)
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         for name, kf in self.fittings.items():
+            # Archive the previous steady-state result before this batch can
+            # skip the sample or restore stale predictions on solver failure.
+            if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
+                kf.clear_fittings()
             if not kf.is_single_cycle:
                 kf.steady_state_excluded = []
                 try:
@@ -1195,6 +1201,9 @@ class KineticsAnalyzer:
 
                     kf.create_fitting_bounds_table()
                 except Exception as error:
+                    # The fit may have completed before bounds reporting failed.
+                    if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
+                        kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
             else:
                 kf.Smax_upper_bound_factor = 1e2 # Normal values for lower than micromolar affinity
