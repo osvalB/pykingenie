@@ -185,7 +185,11 @@ After the shared association gate, apply these rules in order.
 Choose ``steady_state_model`` and ``fit_sigma`` to evaluate another model.
 ``submit_steady_state_fitting()`` checks the model requested for that fit.
 Only distinct, finite, positive concentrations count within each ``Smax_ID``
-group. Replicates at a dose add no new concentration.
+group. Replicates at a dose add no new concentration. The design check
+counts concentrations that differ only by floating-point roundoff as one
+dose, including across groups. It uses the same relative tolerance as the
+association check (eight times machine epsilon). The solver still uses
+every observation and its original concentration.
 
 * **1:1.** Each group needs one concentration to determine its amplitude.
   At least one group needs two distinct concentrations to determine the
@@ -204,9 +208,15 @@ group. Replicates at a dose add no new concentration.
 
 The steady-state solvers enforce this minimum even with ``force=True`` or
 pre-fit QC disabled. A parameter held fixed during a profile refit needs no
-comparison. These counts cannot guarantee precise estimates. A blocked
-steady-state Kd does not block kinetics. When a starting Kd cannot be
-estimated, kinetic initialization uses the median positive concentration.
+comparison. These are minimum sampling requirements. They do not ensure
+precision or a unique solution. For example, with two independent sites
+and two free response amplitudes, two different Kd values can reproduce
+the same three dose responses exactly. Measurements at additional doses
+can distinguish such solutions.
+
+Kinetic fitting remains available when the steady-state Kd is blocked.
+When a starting Kd cannot be estimated, kinetic initialization uses the
+median positive concentration.
 
 Kinetic fit decision
 ~~~~~~~~~~~~~~~~~~~~

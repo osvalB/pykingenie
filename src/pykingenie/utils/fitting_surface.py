@@ -481,10 +481,19 @@ def _check_steady_state_doses(ligand_lst, amplitudes, shared):
     Each group is sampled once per distinct positive dose, regardless of the
     number of replicate measurements. This is a necessary design check only.
     """
+    # Pool dose labels across groups for the design check only. Keep the
+    # original concentrations and all observations in the fitted model.
+    raw = [np.asarray(c, dtype=float) for c in ligand_lst]
+    valid = [v[np.isfinite(v) & (v > 0)] for v in raw]
+    labels = {}
+    representative = None
+    for value in sorted({dose for doses in valid for dose in doses}):
+        if representative is None or _has_distinct_doses((representative, value)):
+            representative = value
+        labels[value] = representative
     groups = []
-    for concentrations in ligand_lst:
-        values = np.asarray(concentrations, dtype=float)
-        doses = set(values[np.isfinite(values) & (values > 0)])
+    for values in valid:
+        doses = {labels[value] for value in values}
         if len(doses) < amplitudes:
             raise _UnidentifiableSteadyState(
                 "too few distinct positive concentrations in an Smax group "
