@@ -578,7 +578,31 @@ class KineticsAnalyzer:
 
         return None
 
-    def generate_fittings(self, df, trim_time=0):
+    def _set_surface_fittings(self, generated, *, append):
+        """Publish a complete selection and retain QC only for unchanged fittings."""
+        retained = {
+            name: fit for name, fit in self.fittings.items()
+            if name not in generated and (append or not isinstance(fit, KineticsFitter))
+        }
+        # The table refresh validates retained results only when a table exists.
+        if not hasattr(self, 'fit_params_kinetics_all'):
+            for name in retained:
+                self._validate_surface_result(name)
+        previous = self.fittings, self.fittings_names
+        self.fittings = {**retained, **generated}
+        self.fittings_names = list(self.fittings)
+        try:
+            self._refresh_kinetic_table()
+        except Exception:
+            # A retained fit may have changed since its last submission.
+            self.fittings, self.fittings_names = previous
+            raise
+        self._postfit_qc_results = {
+            name: verdict for name, verdict in self.postfit_qc_results.items()
+            if name in retained
+        }
+
+    def generate_fittings(self, df, trim_time=0, *, append=False):
         """
         Generate fitting objects for surface-based experiments from a DataFrame.
 
@@ -598,6 +622,13 @@ class KineticsAnalyzer:
             spike. The points are kept and plotted, and the models still start
             at the beginning of each step, so the fitted rates are not shifted.
             Default is 0 (every point is fitted).
+        append : bool, optional
+            By default, replace all stored surface fittings with this selection.
+            An empty selection clears them. Pass True to keep fittings for other
+            samples. Each newly generated name replaces any fitting with that
+            name. Solution fittings with distinct names are retained in both modes.
+            Retained active results are checked before replacing any fittings,
+            even when no combined results table has been requested.
 
         Returns
         -------
@@ -648,6 +679,18 @@ class KineticsAnalyzer:
             if '[Analyte]' in column:
                 df = df.rename(columns={column: 'Concentration_micromolar'})
 
+        # An excluded injection can still determine the initial state of a selected
+        # one. Keep its sensor history and any explicitly linked cross-sensor cycle.
+        eligible = df['Select'] & (df['Concentration_micromolar'] > 0)
+        keys = [df['SampleID']]
+        if have_exp_column:
+            keys.append(df['Experiment'])
+        keep = eligible.groupby(keys + [df['Sensor']], sort=False, dropna=False).transform('any')
+        if 'Cycle_ID' in df:
+            linked = eligible.groupby(keys + [df['Cycle_ID']], sort=False, dropna=False).transform('any')
+            keep |= df['Cycle_ID'].notna() & linked
+        df = df.loc[keep].reset_index(drop=True)
+
         for row in range(len(df)):
             if have_exp_column:
                 exp = df.loc[row, 'Experiment']
@@ -691,7 +734,8 @@ class KineticsAnalyzer:
         # Find same samples with different experiment IDs
         unique_sample = df['SampleID'].unique()
 
-        # Group by sample
+        # Build the whole selection before changing the active fittings.
+        generated = {}
         for unq in unique_sample:
 
             sample_rows = df[df['SampleID'] == unq]
@@ -781,9 +825,9 @@ class KineticsAnalyzer:
             )
 
             fit.get_steady_state()
+            generated[unq] = fit
 
-            self.add_fitting(fit, unq)
-
+        self._set_surface_fittings(generated, append=append)
         return messages
 
     def generate_fittings_solution(self, df):

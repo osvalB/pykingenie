@@ -37,8 +37,8 @@ Quickstart
    figure.write_image('test_bli_traces.png')
 
    pyKinetics.merge_ligand_conc_df()
-   pyKinetics.init_fittings()
 
+   # Each call replaces the surface selection. Use append=True to keep other samples.
    pyKinetics.generate_fittings(pyKinetics.combined_ligand_conc_df)
 
    fig = plot_association_dissociation(pyKinetics,split_by_smax_id=True)
