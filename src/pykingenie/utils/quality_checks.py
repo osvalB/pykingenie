@@ -220,6 +220,18 @@ def rss_precision(fit, config):
         else:
             lower, upper, left, right = np.nan, np.nan, 'not_evaluated', 'not_evaluated'
         width, flag, reason = _rss_interval(value, lower, upper, left, right, config)
+        if label in profiles.index and flag != 'fail':
+            profile = profiles.loc[label]
+            regions = profile.get('95% CI regions')
+            error = profile.get('Region error')
+            if isinstance(error, str):
+                flag, reason = 'warn', f'Unresolved RSS regions. {error}'
+            elif isinstance(regions, tuple) and len(regions) > 1:
+                if not any(lo * (1 - 1e-6) <= value <= hi * (1 + 1e-6) for lo, hi in regions):
+                    flag, reason = 'fail', 'The 95% RSS regions exclude the saved estimate.'
+                else:
+                    flag = 'warn'
+                    reason = f'The 95% RSS profile has {len(regions)} disconnected regions.'
         rows.append([label, role, value, lower, upper, left, right, width, flag, reason])
     return _posterror_result(pd.DataFrame(rows, columns=columns))
 
