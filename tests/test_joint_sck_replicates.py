@@ -698,3 +698,20 @@ def test_sck_transition_timing_for_derived_sensor_and_unavailable_boundary(tmp_p
     # A reset between trace clocks gives no defensible elapsed time.
     experiment.xs[-1][3] = experiment.xs[-1][3] - 20
     assert experiment._sck_transition(derived, 3) == (0.0, 0.0)
+
+
+def test_sensor_copies_keep_curve_specific_switches_without_sharing_clocks(tmp_path):
+    analyzer = _experiment(tmp_path, "one_to_one", sparse=True, clock_offsets=(0, 4, 8))
+    exp = analyzer.experiments["replicates"]
+    exp.align_association([SENSORS[1]], inplace=False)
+    first = exp.sensor_names[-1]
+    exp.align_association([first], new_names=True)
+    exp.align_association([exp.sensor_names[-1]], inplace=False)
+    second = exp.sensor_names[-1]
+    assert exp._sck_transition(second, 3) == (6.0, 4.0)
+    assert exp._association_dissociation_switch(second, 0, 1, 1) == (T_ASSOC, 4.0)
+    assert exp.exp_info["curve_labels"] == list(SENSORS)
+    exp.xs[-1][3][0] += 1.
+    assert exp._sck_transition(second, 3) == (6.0, 5.0)
+    assert exp._sck_transition(exp.sensor_names[-2], 3) == (6.0, 4.0)
+    assert exp._sck_transition(SENSORS[1], 3) == (6.0, 4.0)

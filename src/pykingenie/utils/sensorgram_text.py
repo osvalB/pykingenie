@@ -522,9 +522,15 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
             self.exp_info.update(single_cycle=True, injection_count=injections)
         if info_record is not None:
             self.exp_info["info_sheet"] = dict(info_record)
+        self._clock_labels = names.copy()
         self.fns = [str(file)]
         self.create_unique_sensor_names()
         self.traces_loaded = True
+
+    def _append_sensor_clock(self, sensor):
+        """Keep the imported phase boundaries through renames and successive copies."""
+        super()._append_sensor_clock(sensor)
+        self._clock_labels.append(self._clock_labels[sensor])
 
     def _phase_start_time(self, sensor, step):
         """Look up the sensor-specific phase boundary before falling back to the shared step time."""
@@ -532,11 +538,7 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         # each curve's boundaries when the sensor clocks differ.
         edge = "end" if self.df_steps.at[step, "Type"] == "DISASSOC" else "start"
         per_curve = self.exp_info.get(f"association_{edge}_seconds_by_curve", {})
-        times = per_curve.get(self.sensor_names[sensor])
-        if times is None and per_curve:
-            source_labels = self.exp_info["curve_labels"]
-            times = next((per_curve[name] for name, clock in zip(source_labels, self.xs)
-                          if clock is self.xs[sensor] and name in per_curve), None)
+        times = per_curve.get(self._clock_labels[sensor])
         if times is not None:
             return times[(step - 1) // 2] if isinstance(times, list) else times
         return super()._phase_start_time(sensor, step)
