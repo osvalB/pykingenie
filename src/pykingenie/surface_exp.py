@@ -121,9 +121,16 @@ class SurfaceBasedExperiment:
     def subtraction_one_to_one(self, sensor_name1, sensor_name2, inplace=True):
         """Subtract the signal of one sensor from another.
 
-        Each step must have matching time and response lengths and finite
-        sampling times that agree within 1e-8 seconds. No interpolation is
-        performed. Incompatible sensors are left unchanged.
+        The target keeps its time grid. Times matching within 1e-8 seconds
+        use direct subtraction. Otherwise the reference is linearly interpolated
+        within each step, using finite, strictly increasing clocks and at least
+        two samples per sensor. No interpolation crosses a phase boundary.
+
+        At most one target point per end may use the nearest reference segment
+        extended by up to half the smaller median sampling interval. For unequal
+        counts, a staggered endpoint may extend by less than one such interval.
+        Reference gaps longer than two median intervals prevent interpolation.
+        Incompatible sensors are left unchanged.
         
         Parameters
         ----------
@@ -151,15 +158,44 @@ class SurfaceBasedExperiment:
         Raises
         ------
         ValueError
-            If the target or reference sensor name is unknown.
+            If a sensor is unknown or an in-place target is its own reference.
         RuntimeError
             If no traces are loaded or if sensors are incompatible.
         """
 
         self._subtract_sensor_pairs([(sensor_name1, sensor_name2)], inplace)
 
+    @staticmethod
+    def _interpolate_reference(x, ref_x, ref_y, location):
+        """Evaluate one reference phase at the target times with bounded edge extension."""
+        error = f"Incompatible sampling times for {location}"
+        if min(len(x), len(ref_x)) < 2:
+            raise RuntimeError(error + " (insufficient samples for interpolation)")
+        dt, ref_dt = np.diff(x), np.diff(ref_x)
+        if np.any(dt <= 0) or np.any(ref_dt <= 0) or not np.isfinite(ref_y).all():
+            raise RuntimeError(error + " (interpolation requires increasing times and finite reference data)")
+
+        ref_interval = np.median(ref_dt)
+        interval = min(np.median(dt), ref_interval)
+        overhang = max(ref_x[0] - x[0], x[-1] - ref_x[-1])
+        # Account for roundoff in timestamp differences at the scale of the clock.
+        # The full-interval limit is exclusive. Half a step and a double gap are allowed.
+        clock = max(abs(x[0]), abs(x[-1]), abs(ref_x[0]), abs(ref_x[-1]))
+        tol = min(1e-8, 8 * np.spacing(max(clock, interval)))
+        if (overhang >= interval - tol
+                or (len(x) == len(ref_x) and overhang > interval / 2 + tol)
+                or x[1] < ref_x[0] - tol or x[-2] > ref_x[-1] + tol):
+            raise RuntimeError(error + " (insufficient overlap)")
+        if np.any(ref_dt > 2 * ref_interval + tol):
+            raise RuntimeError(error + " (gap in reference data)")
+
+        # Clipping the segment index extends only the first or last segment.
+        left = np.clip(np.searchsorted(ref_x, x) - 1, 0, len(ref_x) - 2)
+        weight = (x - ref_x[left]) / ref_dt[left]
+        return ref_y[left] + weight * (ref_y[left + 1] - ref_y[left])
+
     def _sensor_difference(self, target, reference):
-        """Compute a difference only on matching one-dimensional acquisition grids."""
+        """Validate each phase and subtract the reference on the target time grid."""
         name = self.sensor_names[target]
         ref_name = self.sensor_names[reference]
         times, ref_times = self.xs[target], self.xs[reference]
@@ -170,12 +206,14 @@ class SurfaceBasedExperiment:
         differences = []
         for step, (x, ref_x, y, ref_y) in enumerate(zip(times, ref_times, signals, ref_signals), 1):
             location = f"{name} and {ref_name} at step {step}"
-            if np.ndim(x) != 1 or not (np.shape(x) == np.shape(ref_x) == np.shape(y) == np.shape(ref_y)):
+            x, ref_x = np.asarray(x, dtype=float), np.asarray(ref_x, dtype=float)
+            if x.ndim != 1 or ref_x.ndim != 1 or x.shape != np.shape(y) or ref_x.shape != np.shape(ref_y):
                 raise RuntimeError(f"Sensors have different number of points or invalid shapes for {location}")
-            # Relative tolerance would permit larger shifts late in a long run.
-            if not (np.isfinite(x).all() and np.isfinite(ref_x).all()
-                    and np.allclose(x, ref_x, rtol=0, atol=1e-8)):
+            if not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
                 raise RuntimeError(f"Incompatible sampling times for {location}")
+            # Relative tolerance would permit larger shifts late in a long run.
+            if x.shape != ref_x.shape or not np.allclose(x, ref_x, rtol=0, atol=1e-8):
+                ref_y = self._interpolate_reference(x, ref_x, np.asarray(ref_y, dtype=float), location)
             differences.append(np.subtract(y, ref_y))
         return differences
 
@@ -192,9 +230,15 @@ class SurfaceBasedExperiment:
             raise RuntimeError("No traces loaded. Cannot perform subtraction.")
 
         pending = []
+        seen = set()
         for name, ref_name in pairs:
             target = self._subtraction_sensor_index(name)
             reference = self._subtraction_sensor_index(ref_name)
+            if inplace and target == reference:
+                raise ValueError(f"Cannot subtract {name!r} from itself in place.")
+            if inplace and target in seen:
+                raise ValueError(f"Repeated in-place subtraction target {name!r}.")
+            seen.add(target)
             signals = self._sensor_difference(target, reference)
             pending.append((target, name, ref_name, signals))
 
@@ -220,7 +264,8 @@ class SurfaceBasedExperiment:
 
         All pairs must meet the sampling requirements of
         :meth:`subtraction_one_to_one`. If any pair is incompatible, all
-        selected sensors are left unchanged.
+        selected sensors are left unchanged. In-place subtraction requires
+        distinct targets and excludes the reference from the target list.
         
         Parameters
         ----------
@@ -653,7 +698,8 @@ class SurfaceBasedExperiment:
         Raises
         ------
         ValueError
-            If a target row has a missing or ambiguous reference well.
+            If a reference is missing or ambiguous, or if an in-place
+            request would subtract a column from itself.
         RuntimeError
             If no traces are loaded or if a pair has incompatible sampling.
         """
