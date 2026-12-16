@@ -84,6 +84,8 @@ Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
+For bivalent analytes, `Kd1` is in µM. The reported `Kd2 = k_d2 / k_a2` and its 95% confidence interval are in signal units (RU for SPR or nm for BLI). Either arm can detach from a doubly bound analyte, so the model uses `2 * k_d2` for that transition. The reported ratio uses the per-arm rate `k_d2`.
+
 ### Configure surface QC
 
 Both QC stages run by default. Pre-fit QC checks eligibility before surface fitting. Each successful kinetic fit gets a separate verdict and reasons in `analysis.postfit_qc_results`, keyed by fitting name. A fit that converges stays in the successful-fit list even if its QC verdict is `fail`.

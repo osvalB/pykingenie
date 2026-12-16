@@ -3058,7 +3058,8 @@ class KineticsFitter(KineticsFitterGeneral):
         The model is a weighted sum of two independent 1:1 interactions. A grid
         search over fixed Kd1/Kd2 pairs is used to find initial parameters before
         the full model is fitted. Only pairs where Kd1 < Kd2 are evaluated, so
-        Kd1 represents the higher-affinity site.
+        Kd1 represents the higher-affinity site. The final ordered fit tries
+        both assignments of the initial off-rates and their fractions.
 
         Parameters
         ----------
@@ -3428,9 +3429,16 @@ class KineticsFitter(KineticsFitterGeneral):
         See ode_bivalent_analyte in utils.signal_surface for the rate equations.
 
         Both bound states give the same signal per analyte (signal = AL + AL2), and
-        Rmax is the signal with one analyte on every ligand. k_a2 and Kd2 are in the
-        units of the data (signal: RU for SPR, nm for BLI), so they depend on the
-        ligand density and are not comparable between instruments.
+        Rmax is the signal with one analyte on every ligand. Kd1 is in µM.
+        The second arm binds a surface ligand, so k_a2 has units of
+        1/(signal·s) and the reported ``Kd2 = k_d2 / k_a2`` has signal units
+        (RU for SPR or nm for BLI). Both depend on the signal scale.
+        Consider ligand density and calibration when comparing surfaces.
+
+        The model uses the per-arm dissociation rate k_d2. Either arm can
+        detach from AL2, so the rate constant for AL2 to AL is ``2 * k_d2``.
+        At equilibrium for this step, ``AL * free_ligand / AL2 = 2 * Kd2``,
+        where ``free_ligand = Rmax - AL - 2 * AL2`` in signal units.
 
         Avidity slows the observed dissociation, so the one-to-one fit underestimates
         k_off1, but its association rate approximates 2 * k_on1. A grid search on
@@ -3737,8 +3745,10 @@ class KineticsFitter(KineticsFitterGeneral):
             Mass-transport fits report one Ktr interval per Smax group in group
             order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
             when fitted. Bivalent-analyte fits report the four fitted kinetic
-            parameters and the derived second-arm Kd2. Unresolved endpoints are
-            NaN. Unsupported fits get an empty table. For each profiled parameter,
+            parameters and the derived per-arm ratio ``Kd2 = k_d2 / k_a2`` in
+            signal units. Each trial fixes this ratio by enforcing
+            ``k_d2 = Kd2 * k_a2`` within both rate bounds. Unresolved endpoints
+            are NaN. Unsupported fits get an empty table. For each profiled parameter,
             ``df_fit_ci95_details`` reports the status and reason for each limit
             and the bound expansion factors attempted.
 
@@ -3761,8 +3771,10 @@ class KineticsFitter(KineticsFitterGeneral):
         bounds by factors of 5, 50, and 1000 within physical limits and refit
         the RSS reference. Joint 1:1, mass transport and 2:1 fits keep
         their t0 bounds on retry. The induced-fit signal ratio also keeps its
-        original bounds during rate profiles. Heterogeneous-ligand profiles use site labels
-        ordered by Kd, with an ordered reference refit for older unordered fits.
+        original bounds during rate profiles.
+        Heterogeneous-ligand profiles use an affinity-ordered reference.
+        The reported intervals follow the saved site labels, even when
+        a legacy fit has Kd1 > Kd2.
         """
         model = getattr(self, 'model', None)
         fit_settings = {'shared_smax': getattr(self, 'shared_smax', None),
@@ -3798,6 +3810,7 @@ class KineticsFitter(KineticsFitterGeneral):
         profile_params = self.params
         reference_error = None
         profile_lower, profile_upper = self.low_bounds, self.high_bounds
+        reversed_sites = False
         if model == 'one_site_dissociation':
             indices, signal, time, keep, delays = self._dissociation_fit_data()
             profile_params, profile_lower, profile_upper = self._dissociation_refit_parameters(delays)
@@ -3912,6 +3925,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     and self.params[0] > self.params[2]
                     and not _kinetic_bound_touched(self.params, self.low_bounds, self.high_bounds)):
                 # Keep each off-rate with its site when relabeling a legacy reference.
+                reversed_sites = True
                 ordered = _swap_heterogeneous_sites(self.params)
                 try:
                     profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
@@ -3934,6 +3948,17 @@ class KineticsFitter(KineticsFitterGeneral):
                 self.params, self.low_bounds, self.high_bounds,
                 reference_start=reference_start, high_limits=high_limits, diagnostics=diagnostics,
             )
+        if reversed_sites:
+            intervals['Kd1'], intervals['Kd2'] = intervals['Kd2'], intervals['Kd1']
+            intervals['koff1'], intervals['koff2'] = intervals['koff2'], intervals['koff1']
+            # Complementing a fraction reverses the sides, including missing limits.
+            lower, upper = intervals['fraction_site1']
+            intervals['fraction_site1'] = (1 - upper, 1 - lower)
+            for first, second in (('Kd1', 'Kd2'), ('koff1', 'koff2')):
+                diagnostics[first], diagnostics[second] = diagnostics[second], diagnostics[first]
+            fraction = diagnostics['fraction_site1']
+            fraction.status.reverse()
+            fraction.reason.reverse()
         if reference_error is not None:
             for diagnostic in diagnostics.values():
                 diagnostic.both('optimization_failed', reference_error)
