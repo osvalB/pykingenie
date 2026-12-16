@@ -94,3 +94,28 @@ def test_switching_from_single_cycle_drops_the_old_dose_median():
     fitter.lig_conc_lst = [2 * c for c in fitter.lig_conc_lst]
     start, _, _ = fitter.get_k_off_initial_guess()
     assert start[0] == np.median(fitter.lig_conc_lst)
+
+
+@pytest.mark.parametrize("kd", [0.01, 0.30])
+def test_restored_bound_limited_seed_uses_median_and_still_refreshes_after_edits(kd):
+    from .test_fit_classification import _short_middle_dose
+
+    fit = _short_middle_dose(kd)
+    fit.fit_steady_state_one_site()
+    fit.save_fit_result("bounded")
+    estimate = fit.Kd_ss
+    fit.Kd_ss = 0.8
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.p0[0] == 0.8
+
+    fit.restore_fit_result("bounded")
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.Kd_ss == estimate
+    assert fit.p0[0] == pytest.approx(0.35)
+    np.testing.assert_allclose(fit.params, [kd, 0.02, 5.0], rtol=1e-5)
+
+    # Restoring the bound flag must also restore the original seed provenance.
+    fit.lig_conc_lst = [2 * c for c in fit.lig_conc_lst]
+    start, _, _ = fit.get_k_off_initial_guess()
+    assert fit.Kd_ss is None
+    assert start[0] == pytest.approx(0.70)

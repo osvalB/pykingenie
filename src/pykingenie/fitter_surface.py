@@ -302,11 +302,10 @@ class KineticsFitter(KineticsFitterGeneral):
         Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
 
-    _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + ('_kd_ss_at_bound',)
     _kd_ss_at_bound = False
     steady_state_excluded = ()
     _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + (
-        '_seed_fingerprint', '_steady_state_seed',
+        '_kd_ss_at_bound', '_seed_fingerprint', '_steady_state_seed',
     )
     cycle_id = None
     initial_state_traces = ()
