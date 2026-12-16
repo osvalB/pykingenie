@@ -234,7 +234,8 @@ class KineticsAnalyzer:
 
         The combined table keeps an Experiment column when multiple runs
         are registered, even if only one contributes rows. The source
-        tables retain their original names.
+        tables retain their original names. Keep the injection identifiers
+        needed to find the same steps after filtering a source table.
 
         Returns
         -------
@@ -270,11 +271,23 @@ class KineticsAnalyzer:
         # Rename the column 'Concentration_micromolar' to '[Analyte] (μM)'
         df = df.rename(columns={'Concentration_micromolar': '[Analyte] (μM)'})
 
-        # Delete columns if they have only one unique value
-        for col in ['Experiment', 'Replicate', 'Analyte_location', 'Loading_location']:
-            if col == 'Experiment' and len(self.experiments) > 1:
+        # A constant column in a filtered table may still select a later
+        # injection. Only omit locations that cannot distinguish steps.
+        if len(self.experiments) == 1:
+            df = df.drop(columns=['Experiment'])
+        if (df['Replicate'] == 1).all():
+            df = df.drop(columns=['Replicate'])
+        for col, field in [('Analyte_location', 'Column_location'),
+                           ('Loading_location', 'Loading_location')]:
+            if df[col].nunique() != 1:
                 continue
-            if col in df.columns and df[col].nunique() == 1:
+            for exp in self.experiments.values():
+                steps = getattr(exp, 'df_steps', None)
+                if steps is None or 'Type' not in steps or field not in steps:
+                    break
+                if steps.loc[steps['Type'] == 'ASSOC', field].nunique(dropna=False) > 1:
+                    break
+            else:
                 df = df.drop(columns=[col])
 
         self.combined_ligand_conc_df = df.copy()

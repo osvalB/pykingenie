@@ -57,3 +57,42 @@ def test_compact_single_run_table_becomes_ambiguous_after_adding_a_run():
     analyzer.add_experiment(load(concentrations=concs), "second")
     with pytest.raises(ValueError, match="Experiment"):
         analyzer.generate_fittings(table)
+
+
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_prefiltered_later_dose_keeps_both_phases(empty_first):
+    """A single surviving dose must not be paired with the first injection."""
+    analyzer = KineticsAnalyzer()
+    if empty_first:
+        empty = load(concentrations=concs)
+        empty.ligand_conc_df = empty.ligand_conc_df.iloc[:0]
+        analyzer.add_experiment(empty, "empty")
+    run = load(concentrations=concs)
+    run.ligand_conc_df = run.ligand_conc_df.iloc[[4]].copy()
+    analyzer.add_experiment(run, "last")
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    fit = analyzer.fittings["sample"]
+    assert fit.lig_conc_lst == [concs[-1]]
+    np.testing.assert_array_equal(fit.assoc_lst[0], run.ys[0][11])
+    np.testing.assert_array_equal(fit.disso_lst[0], run.ys[0][12])
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_prefiltered_later_loading_or_replicate_keeps_injection(repeated):
+    """Select the second injection by loading location or replicate number."""
+    from .test_surface_csv import load_mck
+
+    run = load_mck()
+    run.ligand_conc_df = run.ligand_conc_df.iloc[[1]].copy()
+    if repeated:
+        run.df_steps.loc[9, "Loading_location"] = "2"
+        run.ligand_conc_df["Loading_location"] = "2"
+        run.ligand_conc_df["Replicate"] = 2
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(run, "one")
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    fit, = analyzer.fittings.values()
+    np.testing.assert_array_equal(fit.assoc_lst[0], run.ys[0][9])
+    np.testing.assert_array_equal(fit.disso_lst[0], run.ys[0][10])
