@@ -247,6 +247,16 @@ def test_induced_fit_signal_ratio_warning(ratio, expected):
         assert str(ratio) in verdict['reasons'][0]
 
 
+@pytest.mark.parametrize('threshold, lower, upper', [(17.1, 0.829, 1.171), (17.4, 0.826, 1.174)])
+def test_signal_ratio_warns_only_beyond_decimal_endpoints(threshold, lower, upper):
+    config = PostFitQCConfig(signal_ratio_warn_threshold_percent=threshold)
+    for ratio, expected in [(lower, 'pass'), (upper, 'pass'),
+                            (np.nextafter(lower, -np.inf), 'warn'),
+                            (np.nextafter(upper, np.inf), 'warn')]:
+        analyzer = with_fit(fitted_example([0], signal_ratio=ratio), postfit_qc=config)
+        assert analyzer.classify_kinetics_fits()['sample']['flag'] == expected
+
+
 @pytest.mark.parametrize('ratio, threshold', [(1.1, 10), (0.82, 18)])
 def test_signal_ratio_custom_threshold_and_failure_priority(ratio, threshold):
     fit = fitted_example([0], kd=1, signal_ratio=ratio)

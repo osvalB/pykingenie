@@ -1,6 +1,7 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
 from dataclasses import replace
+from fractions import Fraction
 from typing import Literal
 import warnings
 
@@ -1989,8 +1990,10 @@ class KineticsAnalyzer:
             if not ratios.empty:
                 ratio = ratios.iloc[0]
                 threshold = config.signal_ratio_warn_threshold_percent
-                # Form the endpoints in percent first so e.g. 0.82 passes at 18%.
-                if ratio < (100.0 - threshold) / 100 or ratio > (100.0 + threshold) / 100:
+                # Form both endpoints exactly from the entered percentage
+                # before rounding to float, so e.g. 0.829 passes at 17.1%.
+                delta = Fraction(str(threshold)) / 100
+                if ratio < float(1 - delta) or ratio > float(1 + delta):
                     warn.append(f'the fitted signal ratio (AL/ALint = {ratio:g}) implies a signal amplitude '
                                 f'difference of more than {threshold:g}% between the induced and intermediate complexes')
 

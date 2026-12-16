@@ -3178,8 +3178,9 @@ class KineticsFitter(KineticsFitterGeneral):
         This method first fits a simple one-site model to get initial parameter estimates,
         then explores different values of the conformational change rate constants (kc and krev)
         to find good initial guesses for the induced fit model. Finally, it fits the full
-        induced fit model with these initial guesses. If that fit fails, it starts again
-        from the next-best guesses (up to three) and raises the error only if all fail.
+        induced fit model from up to three starting points. By default it stops
+        at the first successful fit. When the fitted signal ratio bounds exclude
+        1, it keeps the successful fit with the lowest residual sum of squares.
         
         Parameters
         ----------
@@ -3288,9 +3289,13 @@ class KineticsFitter(KineticsFitterGeneral):
         grid_results.sort(key=lambda result: result[0])
 
         factor        = 1e3  # Factor to scale the bounds for kc and krev
-        n_starts      = 3    # Grid points tried, best first, until one fit succeeds
+        n_starts      = 3
         best          = None
         last_error    = None
+        # With unequal signals enforced, the first start can converge at
+        # the ratio bound with poor rates even when another start fits well.
+        compare_starts = fit_signal_ratio and not signal_ratio_bounds[0] <= 1 <= signal_ratio_bounds[1]
+        best_rss = np.inf
 
         for _, best_kc, best_krev, best_params in grid_results[:n_starts]:
 
@@ -3346,8 +3351,15 @@ class KineticsFitter(KineticsFitterGeneral):
                 last_error = error
                 continue
 
-            best = (result, start, start_low, start_high)
-            break
+            if not compare_starts:
+                best = (result, start, start_low, start_high)
+                break
+
+            rss = self._grid_rss(self.assoc_lst, result[2], self.time_assoc_lst,
+                                 self.disso_lst, result[3], self.time_disso_lst)
+            if rss < best_rss:
+                best_rss = rss
+                best = (result, start, start_low, start_high)
 
         if best is None:
             raise last_error if last_error is not None else RuntimeError(

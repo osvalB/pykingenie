@@ -347,6 +347,19 @@ def test_single_cycle_fitter_recovers_signal_ratio(ratio, seed):
     assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
 
 
+@pytest.mark.parametrize("seed", [0, 14, 40])
+def test_single_cycle_fit_with_ratio_bounds_excluding_one(seed):
+    """The first converged start can pin the ratio and overestimate k_rev."""
+    fitter = _single_cycle_fitter(1.8, seed)
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=True,
+                                          signal_ratio_bounds=(1.6, 2.0))
+
+    assert (fitter.low_bounds[4], fitter.high_bounds[4]) == (1.6, 2.0)
+    assert fitter.signal_ratio == pytest.approx(1.8, rel=0.02)
+    np.testing.assert_allclose(fitter.params[:4], RATES, rtol=0.05)
+    assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
+
+
 def test_single_cycle_fitter_exact_without_noise():
     fitter = _single_cycle_fitter(2.0, seed=0, noise=0.0)
     fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=True)
