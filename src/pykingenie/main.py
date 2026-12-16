@@ -1,5 +1,6 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
+from copy import copy
 from dataclasses import replace
 from typing import Literal
 import warnings
@@ -356,14 +357,32 @@ class KineticsAnalyzer:
         None
             Stores the fitting under the supplied name and clears any verdict for
             a fitting replaced under that name.
+
+        Raises
+        ------
+        ValueError
+            If an existing results table cannot be refreshed because a fit
+            is stale. The registered fits, table and QC verdicts stay intact.
         """
+        table = None
+        if hasattr(self, 'fit_params_kinetics_all'):
+            # Validate the proposed registry once, without copying the fit data
+            # or discarding the previous result if table construction fails.
+            proposed = copy(self)
+            proposed.fittings = self.fittings.copy()
+            proposed.fittings[fitting_name] = fitting
+            proposed.fittings_names = [n for n in self.fittings_names if n != fitting_name]
+            proposed.fittings_names.append(fitting_name)
+            table = proposed.get_fitting_results()
+
         if fitting_name in self.fittings_names:
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
             self.postfit_qc_results.pop(fitting_name, None)
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
-        self._refresh_kinetic_table()
+        if table is not None:
+            self.fit_params_kinetics_all = table
         return None
 
     def get_experiment_properties(self, variable, fittings=False):
@@ -488,6 +507,10 @@ class KineticsAnalyzer:
             name: fit for name, fit in self.fittings.items()
             if name not in generated and (append or not isinstance(fit, KineticsFitter))
         }
+        # The table refresh validates retained results only when a table exists.
+        if not hasattr(self, 'fit_params_kinetics_all'):
+            for name in retained:
+                self._validate_surface_result(name)
         previous = self.fittings, self.fittings_names
         self.fittings = {**retained, **generated}
         self.fittings_names = list(self.fittings)
@@ -527,6 +550,8 @@ class KineticsAnalyzer:
             An empty selection clears them. Pass True to keep fittings for other
             samples. Each newly generated name replaces any fitting with that
             name. Solution fittings with distinct names are retained in both modes.
+            Retained active results are checked before replacing any fittings,
+            even when no combined results table has been requested.
 
         Returns
         -------
@@ -572,6 +597,18 @@ class KineticsAnalyzer:
         for column in df.columns:
             if '[Analyte]' in column:
                 df = df.rename(columns={column: 'Concentration_micromolar'})
+
+        # An excluded injection can still determine the initial state of a selected
+        # one. Keep its sensor history and any explicitly linked cross-sensor cycle.
+        eligible = df['Select'] & (df['Concentration_micromolar'] > 0)
+        keys = [df['SampleID']]
+        if have_exp_column:
+            keys.append(df['Experiment'])
+        keep = eligible.groupby(keys + [df['Sensor']], sort=False, dropna=False).transform('any')
+        if 'Cycle_ID' in df:
+            linked = eligible.groupby(keys + [df['Cycle_ID']], sort=False, dropna=False).transform('any')
+            keep |= df['Cycle_ID'].notna() & linked
+        df = df.loc[keep].reset_index(drop=True)
 
         for row in range(len(df)):
             if have_exp_column:

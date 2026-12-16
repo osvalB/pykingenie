@@ -120,3 +120,48 @@ def test_append_rolls_back_if_retained_results_are_stale(fitted_panel):
     # A full replacement can discard the stale sample without reading its result.
     analyzer.generate_fittings(df[df.SampleID == A])
     assert analyzer.fittings_names == [A]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_unselected_renamed_sensor_is_not_read(fitted_panel, empty):
+    analyzer, df = fitted_panel
+    exp, = analyzer.experiments.values()
+    name = df.Sensor.iloc[0]
+    df.loc[df.Sensor == name, "Select"] = False
+    if empty:
+        df["Select"] = False
+    exp.align_association([name], inplace=True, new_names=True)
+    analyzer.generate_fittings(df)
+    assert list(analyzer.fittings) == ([] if empty else [A, B])
+    assert analyzer.get_fitting_results().empty
+    assert not analyzer.postfit_qc_results
+
+
+def test_uncached_append_rejects_stale_retained_fit_before_replacing_anything():
+    exp = load_mck()
+    exp.subtraction(mck_sensors[:-1], "H1")
+    exp.align_association()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(exp, exp.name)
+    analyzer.merge_ligand_conc_df()
+    df = analyzer.combined_ligand_conc_df
+    analyzer.generate_fittings(df)
+    for fit in analyzer.fittings.values():
+        fit.fit_one_site_assoc_and_disso()
+    assert not hasattr(analyzer, "fit_params_kinetics_all")
+    previous = analyzer.fittings.copy()
+    analyzer.fittings[B].lig_conc_lst[0] *= 2
+    with pytest.raises(ValueError, match="Fitting data have changed"):
+        analyzer.generate_fittings(df[df.SampleID == A], append=True)
+    assert analyzer.fittings == previous
+    assert analyzer.fittings_names == list(previous)
+    assert not hasattr(analyzer, "fit_params_kinetics_all")
+
+
+def test_explicit_cycle_keeps_excluded_predecessor_on_other_sensor(fitted_panel):
+    analyzer, df = fitted_panel
+    pair = df[df.SampleID == A].iloc[:2].copy()
+    pair["Cycle_ID"] = 9
+    pair.loc[pair.index[0], "Select"] = False
+    analyzer.generate_fittings(pair)
+    assert tuple(analyzer.fittings[A].initial_state_traces) == (0,)
