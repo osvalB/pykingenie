@@ -645,13 +645,25 @@ Dissociation fraction and parameter bounds
 * **Parameter bounds.** For each fitted parameter and each bound, the
   parameter is near that bound when ``abs(value - bound) <= 0.01 *
   abs(bound)``. A zero bound requires an exact zero. The lower bound is
-  used if both match. Parameters whose names begin with ``Kd``, ``k_``,
-  or ``sigma`` fail at a bound. Other parameters at a bound, such as a
-  fitted Smax or t0, warn. When the original highest-dose diagnostic warns
-  and the fit predicts dissociation, a parameter beginning with ``Kd`` or
-  ``k_off`` near its **lower** bound contributes
-  a warning instead of a failure. Upper bounds and other binding
-  parameters still fail.
+  used if both match. Apply the following rules for the active model.
+
+  * **Bivalent analyte.** Only ``Kd1`` and ``k_off1`` fail at either bound.
+    The second-arm rates ``k_a2`` and ``k_d2``, Rmax and fitted t0 warn.
+  * **Induced fit.** Only ``k_on`` and ``k_off`` fail at either bound.
+    The conformational rates ``k_c`` and ``k_rev``, Smax and the fitted
+    signal ratio warn. This rule also applies when the ratio is fixed.
+  * **Other kinetic models.** Parameters whose names begin with ``Kd``,
+    ``k_`` or ``sigma`` fail at a bound. Other parameters warn. With the
+    upper-limit warning above, a parameter beginning with ``Kd`` or
+    ``k_off`` near its **lower** bound only warns.
+
+  For bivalent analyte and induced fit, the upper-limit warning never
+  reduces a primary interaction failure. For example, when the highest
+  dose loses 5% and both ``k_off1`` and ``k_d2`` reach their lower bounds,
+  the bivalent fit fails on ``k_off1`` and warns on ``k_d2`` and low decay.
+  The standalone ``check_parameter_bounds()`` reports ``error`` for a bound
+  failure. Its ``Binding`` column still identifies all four secondary rates
+  as binding parameters.
 
 The final verdict is ``fail`` if any check contributes a failure. Otherwise
 it is ``warn`` if any check contributes a warning. With neither it is
