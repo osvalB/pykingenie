@@ -172,7 +172,10 @@ def test_gator_delimiters_preserve_every_phase(tmp_path, delimiter):
         )
         experiments.append(exp)
     assert_surface_equal(experiments[1], experiments[0])
-    assert any(len(phase) for sensor in experiments[1].ys for phase in sensor)
+    experiment = experiments[1]
+    assert any(len(phase) for sensor in experiment.ys for phase in sensor)
+    sensor = experiment.sensor_names[0]
+    assert experiment._association_dissociation_switch(sensor, 0, 0, 1) == (300.0, 0.0)
     assert detect_file_format(converted) == "gator_csv"
 
 

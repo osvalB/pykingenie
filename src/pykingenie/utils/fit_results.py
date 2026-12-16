@@ -11,6 +11,13 @@ def _hash_array(digest, value):
     digest.update(array.tobytes())
 
 
+def _cycle_label(value):
+    """Keep composite labels intact and compare NumPy scalars by their Python values."""
+    if isinstance(value, tuple):
+        return tuple(_cycle_label(part) for part in value)
+    return value.item() if isinstance(value, np.generic) else value
+
+
 def fitting_data_fingerprint(fitter):
     """Identify numeric inputs, including trace order, Smax grouping and trimming.
 
@@ -32,7 +39,34 @@ def fitting_data_fingerprint(fitter):
                 _hash_array(digest, trace)
         else:
             _hash_array(digest, value)
+    # Preserve the original fingerprint format for inputs without explicit cycles.
+    cycle_id = getattr(fitter, 'cycle_id', None)
+    if cycle_id is not None:
+        digest.update(b'cycle_id')
+        digest.update(repr(_cycle_label(tuple(cycle_id))).encode('utf-8'))
+    cycle_transitions = getattr(fitter, 'cycle_transitions', None)
+    if cycle_transitions is not None:
+        digest.update(b'cycle_transitions')
+        digest.update(repr(cycle_transitions).encode('utf-8'))
+    phase_switches = getattr(fitter, 'phase_switches', None)
+    if phase_switches is not None:
+        digest.update(b'phase_switches')
+        digest.update(repr(phase_switches).encode('utf-8'))
+    initial_state_traces = getattr(fitter, 'initial_state_traces', ())
+    if len(initial_state_traces):
+        digest.update(b'initial_state_traces')
+        _hash_array(digest, initial_state_traces)
     return digest.hexdigest()
+
+
+def dissociation_window(signal, time, time_limit):
+    """Select each trace's fitted time range before the initial trim."""
+    time = np.asarray(time)
+    signal = np.asarray(signal)
+    if time_limit > 0 and time.size:
+        keep = time < time.min() + time_limit
+        return signal[keep], time[keep]
+    return signal, time
 
 
 def saved_fit_residuals(fitter, state):
@@ -71,9 +105,7 @@ def saved_fit_residuals(fitter, state):
             predicted = np.asarray(predicted, dtype=float)
             if phase == 'dissociation':
                 time_limit = state['fit_settings'].get('time_limit', 0)
-                if time_limit > 0:
-                    mask = time < np.min(time) + time_limit
-                    observed, time = observed[mask], time[mask]
+                observed, time = dissociation_window(observed, time, time_limit)
             if observed.shape != predicted.shape or time.shape != observed.shape:
                 raise ValueError(f'Saved {phase} predictions do not match the fitted time range.')
             if phase == 'steady_state':
@@ -82,7 +114,7 @@ def saved_fit_residuals(fitter, state):
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if phase != 'steady_state':
                 trim_time = getattr(fitter, 'trim_time', 0)
-                keep = time - time[0] >= trim_time
+                keep = time - time[:1] >= trim_time
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if not (np.isfinite(observed).all() and np.isfinite(predicted).all() and
                     np.isfinite(time).all()):

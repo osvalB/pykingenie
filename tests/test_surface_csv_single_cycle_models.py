@@ -143,7 +143,7 @@ CASES = {
 DEFAULT_RTOL = 0.1
 
 
-def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE_SD):
+def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE_SD, *, missing_step=None):
     """Simulate a single-cycle titration and write it as steps + traces files."""
 
     steps = [('Baseline', 60, 'Baseline', 'p1A1', ''),
@@ -161,19 +161,23 @@ def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE
             f.write(f'{name}\t{t}\t{typ}\t{loc}\t{conc}\n')
 
     signal = []
+    measured = []
     for name, dur, typ, loc, conc in steps:
         t = np.arange(0, dur, DT)
         if typ == 'Loading':
             y = LOAD_LEVEL * (1 - np.exp(-0.05 * t)) / (1 - np.exp(-0.05 * dur))
         elif typ == 'Association':
-            b, state = assoc(t, conc, state)
-            y = LOAD_LEVEL + b
+            b, state = assoc(np.r_[t, dur], conc, state)
+            y = LOAD_LEVEL + b[:-1]
         elif typ == 'Dissociation':
-            b, state = disso(t, state)
-            y = LOAD_LEVEL + b
+            # Carry the state at the protocol boundary, one sample after the
+            # last recorded dissociation point.
+            b, state = disso(np.r_[t, dur], state)
+            y = LOAD_LEVEL + b[:-1]
         else:
             y = np.full(t.size, 0.0 if name == 'Baseline' else LOAD_LEVEL)
         signal.append(y)
+        measured.append(np.full(t.size, name != missing_step))
 
     signal = np.concatenate(signal)
     signal = signal + np.random.default_rng(seed).normal(0, noise_sd, signal.size)
@@ -183,7 +187,8 @@ def write_single_cycle_files(folder, assoc, disso, state, seed=0, noise_sd=NOISE
     with open(traces_file, 'w') as f:
         f.write(' Data Alignment: None,\n')
         f.write('X Values, A1\n')
-        for t, y in zip(time, signal):
+        keep = np.concatenate(measured)
+        for t, y in zip(time[keep], signal[keep]):
             f.write(f'{t:g},{y:.6f}\n')
 
     return str(steps_file), str(traces_file)

@@ -892,6 +892,57 @@ class SurfaceBasedExperiment:
             selected &= self.df_steps['Loading_location'] == str(location_loading)
         return self.df_steps.index[selected][replicate - 1]
 
+    def _association_cycle_start(self, location_loading, location_sample, replicate):
+        """Return the first step index of a series of consecutive injections.
+
+        An association without adjacent association/dissociation pairs is
+        independent and has no single-cycle ID.
+        """
+        types = self.df_steps['Type'].to_numpy()
+        step = self._association_step_index(location_loading, location_sample, replicate)
+        start = step
+        while start >= 2 and list(types[start - 2:start]) == ['ASSOC', 'DISASSOC']:
+            start -= 2
+        if start != step or list(types[step + 1:step + 4]) == ['DISASSOC', 'ASSOC', 'DISASSOC']:
+            return start
+        return None
+
+    def _phase_start_time(self, sensor, step):
+        """Return the recorded phase boundary on the sensor's acquisition clock."""
+        if 'Start' in self.df_steps:
+            return self.df_steps.at[step, 'Start']
+        return None
+
+    def _recorded_dissociation_start(self, sensor, step):
+        return self._phase_start_time(sensor, step)
+
+    def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):
+        """Return the recorded association duration and delay to the first dissociation sample."""
+        step = self._association_step_index(loading, sample, replicate)
+        sensor = self.sensor_names.index(sensor_name)
+        if self.df_steps['Type'].iloc[step + 1:step + 2].tolist() != ['DISASSOC']:
+            return None
+        assoc, disso = self.xs[sensor][step:step + 2]
+        boundary = self._recorded_dissociation_start(sensor, step + 1)
+        if len(assoc) and len(disso) and pd.notna(boundary) and assoc[-1] <= boundary <= disso[0]:
+            return float(boundary - assoc[0]), float(disso[0] - boundary)
+        return None
+
+    def _sck_transition(self, sensor_name, step):
+        """Return the SCK sampling gaps in seconds, or None when either phase is empty."""
+        sensor = self.sensor_names.index(sensor_name)
+        disso, assoc = self.xs[sensor][step - 1:step + 1]
+        if not len(disso) or not len(assoc):
+            return None
+        before, after = disso[-1], assoc[0]
+        boundary = self._phase_start_time(sensor, step)
+        if before > after:
+            # The injection order is known, but these timestamps cannot time the gap.
+            return 0.0, 0.0
+        if boundary is None or not before <= boundary <= after:
+            boundary = after
+        return float(boundary - before), float(after - boundary)
+
     def get_dissociation_baseline(self, sensor_name, location_loading, location_sample, replicate):
         """Return (reference response, recorded) for the final dissociation of a cycle.
 
