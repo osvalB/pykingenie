@@ -28,7 +28,9 @@ from .signal_surface import (
 
 from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
+from .fitting_general import (
+    _curve_fit_with_local_smax, curve_fit_log_scale, expand_high_bound, expand_low_bound,
+)
 
 from .math import single_exponential
 
@@ -129,7 +131,8 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     assoc_signal_lst : list
         List of association signal arrays.
     time_limit : float, optional
-        Time limit to consider for the fit, default is 30 seconds.
+        Duration from the first retained sample, default is 30 seconds.
+        The starting response still refers to the original phase boundary.
     mask_lst : list, optional
         Boolean array per trace, True for the points to use (see trim_masks).
         The exponential is still extrapolated to the first time point. Default
@@ -146,26 +149,38 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     if mask_lst is None:
         mask_lst = [None] * len(assoc_time_lst)
 
-    for t,y,mask in zip(assoc_time_lst,assoc_signal_lst,mask_lst):
+    for t, y, mask in zip(assoc_time_lst, assoc_signal_lst, mask_lst):
+        t = np.asarray(t)
+        t = t - t[:1]
+        y = np.asarray(y)
+        if mask is not None:
+            y, t = y[mask], t[mask]
+        if not len(t):
+            # A fully masked step has no measured start. A later restart
+            # can still supply the next observed response during LOO.
+            s0s.append(np.nan)
+            continue
+
+        # The fit window starts at the first usable reading. Keep elapsed
+        # time relative to the original switch for extrapolation below.
+        window = t < t[0] + time_limit
+        y, t = y[window], t[window]
+        if not len(t):
+            raise ValueError("The starting response needs a positive time window.")
+        if np.unique(t).size < 3:
+            if t[0] > 0:
+                raise ValueError("Extrapolating the starting response requires three distinct "
+                                 "retained times in the initial fit window. Reduce trim_time.")
+            s0s.append(y[0])
+            continue
 
         try:
-
-            t = t - t[0]
-            if mask is not None:
-                y, t = y[mask], t[mask]
-            y = y[t < time_limit]
-            t = t[t < time_limit]
-
-            fit_params, _, _ = fit_single_exponential_fast(y,t)
-
-            a0, a1, kobs = fit_params
-
-            # fit_single_exponential_fast starts the time at the first point it is given.
-            # Extrapolate back to the start of the step if the first points were left
-            # out (t[0] > 0); otherwise this is a0 + a1.
+            (a0, a1, kobs), _, _ = fit_single_exponential_fast(y, t)
+            # The exponential fitter sets time zero at the first supplied point.
             s0s.append(a0 + a1 * np.exp(kobs * t[0]))
-
-        except:
+        except (RuntimeError, ValueError, FloatingPointError) as error:
+            if t[0] > 0:
+                raise ValueError("Cannot extrapolate the starting response from the retained data.") from error
 
             s0s.append(y[0])
 
@@ -1298,7 +1313,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                 s0_guesses[i] = 0.0
     tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst))
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
-    time_lst = [np.array(t) - np.min(t) + head for t, head in zip(time_lst, heads)]
+    # A restart estimates S0 at the first sample. Only a propagated state
+    # needs to advance from the physical switch to that sample.
+    time_lst = [np.array(t) - np.min(t) + (head if linked else 0.)
+                for t, head, linked in zip(time_lst, heads, chained, strict=True)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
     if disso_time_lst is not None:
@@ -1341,9 +1359,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
-    global_fit_params, cov = curve_fit(fit_fx_points, 1, signal_points,
-                                       p0=initial_parameters,
-                                       bounds=(low_bounds, high_bounds))
+    global_fit_params, cov = _curve_fit_with_local_smax(
+        fit_fx_points, 1, signal_points, initial_parameters, (low_bounds, high_bounds),
+        local_smax=None if shared_smax else slice(start, start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -1724,10 +1743,12 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                                 p0=initial_parameters,
-                                                 bounds=(low_bounds, high_bounds),
-                                                 jac=_jac_points(jac_fx, mask))
+    smax_start = start + n_t0s
+    global_fit_params, cov = curve_fit_log_scale(
+        fit_fx_points, 1, signal_points, p0=initial_parameters, bounds=(low_bounds, high_bounds),
+        jac=_jac_points(jac_fx, mask),
+        local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -2815,10 +2836,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             # Kd, koff, Ktr and Smax differ by orders of magnitude. Without scaling
             # by the Jacobian, the trust region can stop on xtol far from the minimum.
             # Edited with AI assistance: fitting them on a log scale also needs fewer evaluations.
-            fit = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                      p0=p0,
-                                      bounds=(low_bounds, high_bounds),
-                                      x_scale="jac")
+            fit = curve_fit_log_scale(
+                fit_fx_points, 1, signal_points, p0=p0, bounds=(low_bounds, high_bounds),
+                x_scale="jac",
+                local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+            )
         except RuntimeError as error:
             last_error = error
             continue
@@ -3654,12 +3676,13 @@ def fit_bivalent_analyte_assoc_and_disso(
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)
     free_kd2 = not fixed_kd2 and Kd2_value is None
     n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
-    rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
-
+    rmax_start = n_kinetic + n_t0s
     responses = smax_idx if shared_smax else range(n_traces)
+    rmax_indices = rmax_start + np.asarray(responses)
+
     initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
         initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
-        assoc_signal_lst, assoc_mask_lst, n_kinetic + n_t0s, responses, signal_scale=0.75)
+        assoc_signal_lst, assoc_mask_lst, rmax_start, responses, signal_scale=0.75)
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
         time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
@@ -3726,6 +3749,8 @@ def fit_bivalent_analyte_assoc_and_disso(
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
         x_scale='jac',
+        # Limit the covariance check to local capacities, before any initial states.
+        local_smax=None if shared_smax else slice(rmax_start, rmax_start + n_traces),
         **coarse_kwargs,
     )
 

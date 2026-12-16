@@ -94,7 +94,11 @@ The washes determine how much response carries over to each following
 injection. Only association responses enter the fit, its RSS profiles and
 leave-one-out refits. If one wash has no timestamps, the next starting
 signal is estimated from its association. Without any dissociation
-timeline each association starts from zero.
+timeline each independent association starts from zero by default.
+The fitter estimates the starting signal from the retained association
+for traces marked by ``initial_state_traces`` and for later injections
+in the same explicit cycle. The fit, RSS profiles and leave-one-out refits
+use the same rule.
 
 .. _surface-prefit-qc:
 
@@ -448,8 +452,15 @@ the analyzer checks the inputs against those used for the active fit. For
 example, editing a concentration from 0.05 to 0.005 µM raises a
 ``ValueError`` when exporting predictions. The error identifies the affected
 sample. Restore the original inputs or refit the edited data. This check
-also covers signals, time points, trimming, Smax groups, cycle assignments
-and recorded phase transitions. Display names can change freely.
+also covers signals, time points, trimming, Smax groups, cycle assignments,
+recorded phase transitions and the traces with an estimated initial state.
+Trace index zero identifies the first curve. Equivalent NumPy arrays of
+trace indices or cycle labels are accepted. Display names can change freely.
+
+For a dissociation-only fit, the stored signals and times must match the
+original observations within the fitted time limit. If those stored arrays
+are edited, restore the intact saved fit or refit before reporting results.
+Switching models leaves the original snapshot available for recovery.
 
 Raw exports and pre-fit QC use the current data. Previously computed
 ``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
@@ -536,21 +547,28 @@ Dissociation fraction and parameter bounds
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and
-  ``start > 0``. This uses the measured step, including measurements after
-  a time-limited fit's prediction ends. At the highest concentration
+  ``start > 0``. For an active dissociation-only fit, the calculation also
+  excludes samples at or beyond its time limit. At the highest concentration
   in either mode, one replicate strictly above **5%** makes the diagnostic
   ``pass``. If at least one fraction is available and none exceeds 5%,
   it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
   classifier adds an upper-limit warning for ``k_off`` and KD only when
   the fraction diagnostic warns **and** the active fit includes a
   dissociation prediction. A missing fraction adds no reason by itself.
+* **Skipped highest dose.** When every replicate at the highest concentration
+  falls outside the dissociation-only fit window, the fraction diagnostic
+  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
+  with fitted points. If at least one fraction there is available and none
+  exceeds the configured threshold, QC warns that ``k_off`` may only be an
+  upper limit. This additional warning leaves bound failures intact.
 * **Parameter bounds.** For each fitted parameter and each bound, the
   parameter is near that bound when ``abs(value - bound) <= 0.01 *
   abs(bound)``. A zero bound requires an exact zero. The lower bound is
   used if both match. Parameters whose names begin with ``Kd``, ``k_``,
   or ``sigma`` fail at a bound. Other parameters at a bound, such as a
-  fitted Smax or t0, warn. With the upper-limit warning above, a parameter
-  beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
+  fitted Smax or t0, warn. When the original highest-dose diagnostic warns
+  and the fit predicts dissociation, a parameter beginning with ``Kd`` or
+  ``k_off`` near its **lower** bound contributes
   a warning instead of a failure. Upper bounds and other binding
   parameters still fail.
 
