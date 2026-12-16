@@ -171,23 +171,8 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
 
     return s0s
 
-def association_start_modes(assoc_times, disso_times, smax_idx):
-    """Identify fresh starts, carry-over and gaps in each independent series."""
-    continuous = detect_time_list_continuos(assoc_times, disso_times, groups=smax_idx)
-    modes = []
-    for i, time in enumerate(assoc_times):
-        first = i == 0 or (smax_idx is not None and smax_idx[i] != smax_idx[i - 1])
-        if not continuous[i]:
-            modes.append('gap')
-        elif first or time[0] < 2:
-            modes.append('zero')
-        else:
-            modes.append('carry')
-    return modes
-
-
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                        assoc_mask_lst=None, smax_idx=None):
+                                        assoc_mask_lst=None):
     """
     Guess the initial signal only for the association traces that need it.
 
@@ -207,8 +192,6 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
     assoc_mask_lst : list, optional
         Boolean array per association trace, True for the points to use (see
         trim_masks). Default uses every point.
-    smax_idx : sequence, optional
-        Response group per injection, in acquisition order within each group.
 
     Returns
     -------
@@ -216,8 +199,8 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         Initial signal guess for each association trace, None where it is not used.
     """
     # This function is AI generated.
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
-    needed = [i for i, mode in enumerate(start_modes) if mode == 'gap']
+    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
+    needed = [i for i, continuos in enumerate(continuos_time) if not continuos]
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -1029,6 +1012,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
     """
+    # Set a flag for the association that was done after a dissociation step
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
+
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
 
@@ -1041,14 +1027,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
 
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
+    continuos_time = detect_time_list_continuos(time_lst_assoc,disso_time_lst)
 
     # Edited with AI assistance: the guess is used only for traces that are not
     # continuous in time, and can be passed in when the same data is refitted many
     # times (the confidence intervals refit it about a hundred times).
     if s0_guesses is None:
         s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                         assoc_mask_lst=assoc_mask_lst, smax_idx=smax_idx)
+                                                         assoc_mask_lst=assoc_mask_lst)
     s0s = s0_guesses
 
     # Pre-compute slice boundaries for output array
@@ -1097,12 +1083,12 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if start_modes[i] == 'gap':
-                s0, chained = s0s[i], False
-            elif start_modes[i] == 'zero':
+            if np.logical_or(i == 0, initial_signal_at_zero[i]) and continuos_time[i]:
                 s0, chained = 0, False
-            else:
+            elif continuos_time[i]:
                 s0, chained = prev_disso_end, True
+            else:
+                s0, chained = s0s[i], False
 
             # Same arithmetic as one_site_association_analytical and
             # one_site_dissociation_analytical
@@ -1273,9 +1259,11 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     """
     # Edited with AI assistance and reviewed by a human in PR #16: t0 is passed to the solver instead of being cancelled.
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
+
+    # Set a flag for associations that start from near-zero time.
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1297,6 +1285,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             assoc_signal_lst, assoc_mask_lst, trace, (rmax_pl + rmax_lpl) / 2)
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, 0.5)
+
+    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
 
     # Pre-compute slice boundaries for output array
     _a_lengths = [len(t) for t in time_lst_assoc]
@@ -1363,7 +1353,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                 occupied, double_fraction = args[-2:]
                 fpl0 = occupied * (1 - double_fraction)
                 flpl0 = occupied * double_fraction
-            elif start_modes[i] == 'carry':
+            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
                 fpl0, flpl0 = prev_fpl_end, prev_flpl_end
             else:
                 fpl0, flpl0 = 0.0, 0.0
@@ -1541,9 +1531,10 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
     """
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
+
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
 
     all_signal_assoc = concat_signal_lst(assoc_signal_lst)
     all_signal_disso = concat_signal_lst(disso_signal_lst)
@@ -1564,6 +1555,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         occupied = _initial_occupancy_guess(assoc_signal_lst, assoc_mask_lst, trace, rmax)
         initial_parameters, low_bounds, high_bounds = _append_initial_state_parameters(
             initial_parameters, low_bounds, high_bounds, occupied, occupied)
+
+    continuos_time = detect_time_list_continuos(time_lst_assoc, disso_time_lst)
 
     _a_lengths = [len(t) for t in time_lst_assoc]
     _d_lengths = [len(t) for t in time_lst_disso]
@@ -1633,7 +1626,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
                 occupied1, occupied2 = args[-2:]
                 s1_0 = occupied1 * Rmax * fraction_site1
                 s2_0 = occupied2 * Rmax * (1 - fraction_site1)
-            elif start_modes[i] == 'carry':
+            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
                 s1_0, s2_0 = prev_s1_end, prev_s2_end
             else:
                 s1_0, s2_0 = 0.0, 0.0
@@ -1792,7 +1785,11 @@ def fit_induced_fit_sites_assoc_and_disso(
     """
     # Edited with AI assistance and reviewed by a human in PR #16: carry-over only for single-cycle steps, and t0 is passed to the model.
     # Edited with AI assistance: optional global signal ratio between the induced (ES) and intermediate (E·S) complex.
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
+    # Set a flag for the association that was done after a dissociation step
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
+
+    # Flag associations that follow directly after the previous dissociation
+    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
 
     # Preprocess time
     time_lst_assoc = [np.asarray(t) for t in assoc_time_lst]
@@ -1860,7 +1857,7 @@ def fit_induced_fit_sites_assoc_and_disso(
                 occupied, induced_fraction = args[-2:]
                 sP1L = smax * occupied * (1 - induced_fraction)
                 sP2l = smax * occupied * induced_fraction
-            elif start_modes[i] == 'carry':
+            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
                 _, sP1L, sP2l = last
             else:
                 sP1L, sP2l = 0, 0
@@ -1986,7 +1983,10 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     time_lst_assoc = [np.array(t) for t in assoc_time_lst]
     time_lst_disso = [np.array(t) for t in disso_time_lst]
 
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
+
+    # Flag associations that follow directly after the previous dissociation
+    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
 
     time_lst_disso = [t - t[0] for t in time_lst_disso]
 
@@ -2043,7 +2043,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             # Single-cycle: continue from the previous dissociation. Otherwise start empty.
             if i == fit_initial_state_at:
                 s0 = s_max * args[-1]
-            elif start_modes[i] == 'carry':
+            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
                 s0 = prev_disso_end
             else:
                 s0 = 0.0
@@ -2263,7 +2263,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst, smax_idx=smax_idx)
+                                                     assoc_mask_lst=assoc_mask_lst)
 
     def fit_fixed_kd(Kd, start):
         """Refit with Kd fixed, starting at start; return the RSS and the parameters."""
@@ -2349,7 +2349,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
 
     # Guess the initial signals once for all the refits
     s0_guesses = initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
-                                                     assoc_mask_lst=assoc_mask_lst, smax_idx=smax_idx)
+                                                     assoc_mask_lst=assoc_mask_lst)
 
     def fit_fixed_koff(Koff, start):
         """Refit with koff fixed, starting at start; return the RSS and the parameters."""
@@ -2461,9 +2461,13 @@ def fit_bivalent_analyte_assoc_and_disso(
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
     """
     # This function is AI generated.
-    start_modes = association_start_modes(assoc_time_lst, disso_time_lst, smax_idx)
     if smax_idx is None:
         smax_idx = list(range(len(assoc_signal_lst)))
+
+    # An association that starts after a dissociation of the same cycle (single
+    # cycle kinetics) continues from the complexes left at its end
+    initial_signal_at_zero = [time[0] < 2 for time in assoc_time_lst]
+    continuos_time = detect_time_list_continuos(assoc_time_lst, disso_time_lst)
 
     time_lst_assoc = [np.array(t, dtype=float) for t in assoc_time_lst]
     time_lst_disso = [np.array(t, dtype=float) for t in disso_time_lst]
@@ -2508,7 +2512,7 @@ def fit_bivalent_analyte_assoc_and_disso(
                 occupied = Rmax * occupied_fraction
                 x1_0 = occupied * (1 - double_fraction)
                 x2_0 = occupied * double_fraction / 2
-            elif start_modes[i] == 'carry':
+            elif continuos_time[i] and not (i == 0 or initial_signal_at_zero[i]):
                 x1_0, x2_0 = previous_end
             else:
                 x1_0, x2_0 = 0.0, 0.0

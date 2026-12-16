@@ -250,12 +250,11 @@ class KineticsAnalyzer:
         columns_to_convert     = ["Analyte_location", "Loading_location", "Replicate"]
         df[columns_to_convert] = df[columns_to_convert].apply(lambda col: col.astype(int))
 
-        # Parallel simulations have one response capacity per density. Replicate
-        # still indexes repeated steps on a sensor, independent of density.
-        group_columns = ['SampleID', 'Experiment', 'Replicate']
-        if 'Smax' in df:
-            group_columns.append('Smax')
-        df['Smax_ID'] = df.groupby(group_columns, sort=False, dropna=False).ngroup()
+        # For each combination of SampleID, Experiment, and Replicate, create a unique ID
+        df['Smax_ID'] = (df['SampleID'].astype(str) +
+                         df['Experiment'].astype(str) +
+                         df['Replicate'].astype(str))
+        df['Smax_ID'] = pd.factorize(df['Smax_ID'])[0].astype(int)
 
         # Move specified columns to the end
         columns_to_move = ['Analyte_location', 'Loading_location', 'Replicate', 'Experiment']
@@ -438,9 +437,6 @@ class KineticsAnalyzer:
                     messages.append("Creating a new fitting object for sample: " + unq)
                     message_for_sample = True
 
-                # Keep each density's injections together so the response carries
-                # over from its own preceding dissociation.
-                ids.sort(key=lambda i: time_assoc_all[i][0])
                 assoc_sel = [assoc_all[i] for i in ids]
                 diss_sel  = [diss_all[i]  for i in ids]
 
@@ -461,6 +457,20 @@ class KineticsAnalyzer:
             if len(assoc_lst) == 0:
                 continue
 
+            # Find initial times of the association signal
+            time_inits = [t[0] for t in time_assoc_lst]
+
+            # Find the index that sorts them
+            sorted_indices = [index for index, _ in sorted(enumerate(time_inits), key=lambda x: x[1])]
+
+            # Sort them
+            time_assoc_lst = [time_assoc_lst[i] for i in sorted_indices]
+            assoc_lst      = [assoc_lst[i]      for i in sorted_indices]
+            time_diss_lst  = [time_diss_lst[i]  for i in sorted_indices]
+            diss_lst       = [diss_lst[i]       for i in sorted_indices]
+            lig_conc_vec   = [lig_conc_vec[i]   for i in sorted_indices]
+            smax_id_vec    = [smax_id_vec[i]    for i in sorted_indices]
+
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
                 association_signal_lst=assoc_lst,
@@ -471,7 +481,7 @@ class KineticsAnalyzer:
                 name_lst=[f"{unq}_id_{smax}" for smax in unq_smax_id],
                 is_single_cycle=any([t[0] > 1 for t in time_assoc_lst]) or len(time_assoc_lst) == 1,
                 trim_time=trim_time,
-                dissociation_baselines=baseline_lst,
+                dissociation_baselines=[baseline_lst[i] for i in sorted_indices],
             )
 
             fit.get_steady_state()

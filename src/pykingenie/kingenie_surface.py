@@ -6,23 +6,6 @@ import numpy  as np
 from .surface_exp import SurfaceBasedExperiment
 from .utils.text_io import read_delimited_table
 
-
-_CONCENTRATION = 'Analyte_concentration_micromolar_constant'
-
-
-def _injections(series, single_cycle):
-    """Yield each injection with the wash that follows it at this density."""
-    if single_cycle:
-        yield from series.groupby('Cycle', sort=True)
-    else:
-        # Without cycle numbers, a positive concentration starts an injection.
-        dose = series[_CONCENTRATION]
-        starts = (dose > 0) & dose.ne(dose.shift())
-        for number, injection in series.groupby(starts.cumsum(), sort=False):
-            if number:
-                yield number, injection
-
-
 class KinGenieCsv(SurfaceBasedExperiment):
     """
     A class used to represent a KinGenie surface-based simulation.
@@ -104,79 +87,169 @@ class KinGenieCsv(SurfaceBasedExperiment):
         - self.df_steps: DataFrame with step information
         
         The method handles both multi-cycle and single-cycle kinetics data.
-        Each Smax identifies a separate sensor for single-cycle kinetics or
-        a set of independent sensors for multi-cycle kinetics. All densities
-        belong to the same simulated interaction.
         Comma, semicolon and tab separators are detected automatically, with
         standard CSV quoting and decimal-point numeric values.
         """
 
         df = read_delimited_table(file)
 
-        if df.empty or df['Smax'].isna().any():
-            raise ValueError("Each simulated trace needs an Smax value.")
+        # Read only the first Smax value
+        smax_unq = df['Smax'].unique()
+        df       = df[df['Smax'] == smax_unq[0]]
 
-        n_cycles = df['Cycle'].nunique() if 'Cycle' in df else 0
-        single_cycle = n_cycles > 1
-        loading = '1' if single_cycle else '2'
-        xs, ys, sensors, rows = [], [], [], []
-        starts, locations = [], []
+        # Detect if we have the column cycle
+        is_single_cycle = 'Cycle' in df.columns and len(df['Cycle'].unique()) > 1
 
-        # KinGenie interleaves densities within each cycle.
-        densities = df.groupby('Smax', sort=False)
-        for smax, series in densities:
-            if not (series[_CONCENTRATION] > 0).any():
-                raise ValueError(f"Smax {smax} has no association data.")
-            if single_cycle and (series['Cycle'].isna().any() or series['Cycle'].nunique() != n_cycles):
-                raise ValueError(f"Smax {smax} must include every cycle in the simulation.")
+        # Generate one 'fake' sensor per ligand concentration, if it's not a single cycle
+        ligand_conc = df['Analyte_concentration_micromolar_constant'].unique()
 
-            for i, (number, injection) in enumerate(_injections(series, single_cycle)):
-                if not single_cycle or i == 0:
-                    sensors.append(f'sim. sensor {len(sensors) + 1}')
-                    xs.append([])
-                    ys.append([])
+        # Remove zero concentration
+        ligand_conc = ligand_conc[ligand_conc != 0]
 
-                dose = injection[_CONCENTRATION]
-                assoc = injection[dose > 0]
-                diss = injection[dose == 0]
-                if assoc[_CONCENTRATION].nunique() != 1 or diss.empty:
-                    raise ValueError(f"Expected one association and wash for Smax {smax}, cycle {number}.")
+        if is_single_cycle:
+            self.no_sensors = 1
+        else:
+            self.no_sensors = len(ligand_conc)
 
-                location = str(int(number) + 1) if single_cycle else '1'
-                for phase in (assoc, diss):
-                    xs[-1].append(phase['Time'].to_numpy())
-                    ys[-1].append(phase['Signal'].to_numpy())
+        # Use fake names
+        self.sensor_names = ['sim. sensor ' + str(i+1) for i in range(self.no_sensors)]
 
-                # Sensors share the step table but retain their own time arrays.
-                if len(sensors) == 1:
-                    starts.extend([assoc['Time'].iloc[0], assoc['Time'].iloc[-1]])
-                    locations.extend([location, '999' if single_cycle else '3'])
+        # Initiate self.xs and self.ys, one empty list per sensor
+        self.xs = [[] for _ in range(self.no_sensors)]
+        self.ys = [[] for _ in range(self.no_sensors)]
 
-                rows.append({
-                    'Sensor': sensors[-1],
-                    'Analyte_location': location,
-                    'Concentration_micromolar': assoc[_CONCENTRATION].iloc[0],
-                    'SampleID': 'simulation',
-                    'Replicate': 1,
-                    'Loading_location': loading,
-                    'Experiment': self.name,
-                })
-                if densities.ngroups > 1:
-                    rows[-1]['Smax'] = smax
+        steps_start = []
 
-        self.xs, self.ys = xs, ys
-        self.sensor_names = sensors
-        self.no_sensors = len(sensors)
-        self.ligand_conc_df = pd.DataFrame(rows)
-        self.no_steps = len(starts)
-        pairs = self.no_steps // 2
-        self.df_steps = pd.DataFrame({
-            '#Step': np.arange(1, self.no_steps + 1),
-            'Name': ['Association', 'Dissociation'] * pairs,
-            'Type': ['ASSOC', 'DISASSOC'] * pairs,
-            'Start': starts,
-            'Column_location': locations,
-            'Loading_location': [loading, 'NA'] * pairs,
-        })
+        if not is_single_cycle:
+
+            # Now populate, for each sensor self.xs and self.ys
+            for i in range(self.no_sensors):
+
+                # Find the start index of the association phase
+                start_idx = df[df['Analyte_concentration_micromolar_constant'] == ligand_conc[i]].index[0]
+
+                if i == self.no_sensors - 1:
+                    end_idx = df.shape[0]
+                else:
+                    end_idx   = df[df['Analyte_concentration_micromolar_constant'] == ligand_conc[i+1]].index[0]
+
+                df_temp = df.iloc[start_idx:end_idx]
+
+                # Extract the association phase and dissociation phase
+                df_temp_asso  = df_temp[df_temp['Analyte_concentration_micromolar_constant'] > 0]
+                df_temp_disso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] == 0]
+
+                # Extract the time values of the association/dissociation phase
+                time_asso = df_temp_asso['Time'].to_numpy()
+                time_diss = df_temp_disso['Time'].to_numpy()
+
+                if i == 1:
+
+                    steps_start.append(0)
+                    steps_start.append(time_asso[-1])
+
+                # Populate self.xs
+                self.xs[i].append(time_asso)
+                self.xs[i].append(time_diss)
+
+                # Extract the signal values
+                signal_asso = df_temp_asso['Signal'].to_numpy()
+                signal_diss = df_temp_disso['Signal'].to_numpy()
+
+                # Populate self.ys
+                self.ys[i].append(signal_asso)
+                self.ys[i].append(signal_diss)
+
+            # Now generate a fake ligand concentration df
+            df_sensor = pd.DataFrame({'Sensor':self.sensor_names,
+                                      'Analyte_location':'1',
+                                      'Concentration_micromolar':ligand_conc,
+                                      'SampleID':'simulation',
+                                      'Replicate':1,
+                                      'Loading_location': '2',
+                                      'Experiment':self.name})
+
+            self.ligand_conc_df = df_sensor
+
+            # Generate a fake steps df
+            steps_names = ['Association','Dissociation']
+            steps_types = ['ASSOC','DISASSOC']
+            steps_loc   = ['1','3']
+            steps_load  = ['2', 'NA']
+
+            self.df_steps = pd.DataFrame({'#Step':np.arange(len(steps_names))+1,
+                                          'Name':steps_names,
+                                          'Type':steps_types,
+                                          'Start':steps_start,
+                                          'Column_location':steps_loc,
+                                          'Loading_location':steps_load})
+
+        else:
+
+            cycles = df['Cycle'].unique()
+            cycles.sort()
+
+            n_cycles = len(cycles)
+
+            analyte_location = []
+            steps_loc        = []
+
+            for cycle in cycles:
+
+                analyte_location.append(str(cycle+1))
+                steps_loc.append(str(cycle+1))
+                steps_loc.append(str(999))
+
+                df_temp = df[df['Cycle'] == cycle]
+
+                # Extract the association phase and dissociation phase
+                df_temp_asso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] > 0]
+                df_temp_disso = df_temp[df_temp['Analyte_concentration_micromolar_constant'] == 0]
+
+                # Extract the time values of the association/dissociation phase
+                time_asso = df_temp_asso['Time'].to_numpy()
+                time_diss = df_temp_disso['Time'].to_numpy()
+
+                steps_start.append(time_asso[0])
+                steps_start.append(time_asso[-1])
+
+                # Populate self.xs
+                self.xs[0].append(time_asso)
+                self.xs[0].append(time_diss)
+
+                # Extract the signal values
+                signal_asso = df_temp_asso['Signal'].to_numpy()
+                signal_diss = df_temp_disso['Signal'].to_numpy()
+
+                # Populate self.ys
+                self.ys[0].append(signal_asso)
+                self.ys[0].append(signal_diss)
+
+            # Now generate a fake ligand concentration df
+            df_sensor = pd.DataFrame({'Sensor': self.sensor_names*n_cycles,
+                                      'Analyte_location': analyte_location,
+                                      'Concentration_micromolar': ligand_conc,
+                                      'SampleID': 'simulation',
+                                      'Replicate': 1,
+                                      'Loading_location': '1',
+                                      'Experiment': self.name})
+
+            self.ligand_conc_df = df_sensor
+
+            # Generate a fake steps df
+            steps_names = ['Association', 'Dissociation'] * n_cycles
+            steps_types = ['ASSOC', 'DISASSOC']           * n_cycles
+            steps_load  = ['1', 'NA']                     * n_cycles
+
+            self.df_steps = pd.DataFrame({'#Step': np.arange(len(steps_names)) + 1,
+                                          'Name': steps_names,
+                                          'Type': steps_types,
+                                          'Start': steps_start,
+                                          'Column_location': steps_loc,
+                                          'Loading_location': steps_load})
+
         self.create_unique_sensor_names()
+
         self.traces_loaded = True
+
+        return None
