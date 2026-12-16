@@ -218,6 +218,42 @@ def test_get_step_xy_single_cycle():
     assert len(y_assoc) == 240
 
 
+@pytest.mark.parametrize("following", ["Regeneration", "Baseline", None])
+def test_missing_final_dissociation_keeps_association_fit(tmp_path, following):
+    steps = pd.read_csv(steps_file, sep="\t")
+    steps.columns = steps.columns.str.strip()
+    traces = traces_file
+    if following is None:
+        steps = steps.iloc[:-1]
+        data = read_traces_file(traces_file)
+        traces = tmp_path / "traces.csv"
+        data[data["X Values"] < steps["Step Time"].sum()].to_csv(traces, index=False)
+    else:
+        steps.loc[steps.index[-1], "Step Type Name"] = following
+    path = tmp_path / "steps.txt"
+    steps.to_csv(path, sep="\t", index=False)
+
+    exp = SurfaceCsvExperiment()
+    exp.read_files(path, traces, concentrations=concs)
+    exp.subtraction(["A1"], "B1", inplace=True)
+    exp.align_association(exp.sensor_names, inplace=True)
+
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(exp, exp.name)
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df.query("Sensor == 'A1 - B1'"))
+    fit = analyzer.fittings["sample"]
+    assert [len(y) for y in fit.assoc_lst] == [240] * 5
+    assert [len(y) for y in fit.disso_lst] == [120] * 4 + [0]
+    assert [len(t) for t in fit.time_disso_lst] == [120] * 4 + [0]
+
+    with pytest.raises(ValueError, match="dissociation times and responses for trace 5"):
+        fit.fit_one_site_assoc_and_disso()
+    fit.fit_one_site_association()
+    assert fit.Kd == pytest.approx(kd_true, rel=0.15)
+    assert fit.k_off == pytest.approx(koff_true, rel=0.15)
+
+
 def test_kinetics_fit_recovers_parameters():
 
     exp = load(concentrations=concs)
@@ -443,6 +479,14 @@ def test_mck_get_step_xy_uses_loading_location():
     y1 = exp.get_step_xy('A1', 2, 4, 'ASSOC', 1, 'y')
     y2 = exp.get_step_xy('A1', 5, 4, 'ASSOC', 1, 'y')
     assert not np.allclose(y1, y2)
+
+
+def test_missing_mck_dissociation_does_not_borrow_the_next_cycle():
+    exp = load_mck()
+    exp.df_steps.loc[4, "Type"] = "KREGENERATION"
+    for axis in ("x", "y"):
+        assert exp.get_step_xy("A1", 2, 4, "DISASSOC", type=axis).size == 0
+        assert exp.get_step_xy("A1", 5, 4, "DISASSOC", type=axis).size == 300
 
 
 def test_single_loading_id_is_not_appended(tmp_path):

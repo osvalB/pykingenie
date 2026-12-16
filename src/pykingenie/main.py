@@ -493,8 +493,9 @@ class KineticsAnalyzer:
             steps = getattr(experiment, 'df_steps', None)
             if steps is not None and 'Type' in steps:
                 types = steps['Type'].tolist()
-                if any(types[i:i + 4] == ['ASSOC', 'DISASSOC', 'ASSOC', 'DISASSOC']
-                       for i in range(len(types) - 3)):
+                # A final wash is optional. The preceding wash links the injections.
+                if any(types[i:i + 3] == ['ASSOC', 'DISASSOC', 'ASSOC']
+                       for i in range(len(types) - 2)):
                     rows = df['Experiment'] == name
                     sck_sensor.loc[rows] = df.loc[rows, 'Sensor']
         groups = pd.MultiIndex.from_arrays(
