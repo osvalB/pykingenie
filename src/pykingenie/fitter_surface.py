@@ -215,6 +215,26 @@ _LOO_COLUMNS = {
 }
 
 
+def _ci95_details(diagnostics, intervals, labels=None):
+    """Pair endpoint outcomes with the limits already returned by the profiler."""
+    rows = []
+    for name, diagnostic in diagnostics.items():
+        if labels is None:
+            # Steady-state results repeat the same interval for every response group.
+            label = f'{name} [µM]' if name.startswith('Kd') else name
+            lower, upper = intervals[f'{name}_min95'], intervals[f'{name}_max95']
+        else:
+            label = labels[name]
+            lower, upper = intervals[name]
+        rows.append({
+            'Parameter': label, '95% CI lower': lower, '95% CI upper': upper,
+            'Lower status': diagnostic.status[0], 'Upper status': diagnostic.status[1],
+            'Lower reason': diagnostic.reason[0], 'Upper reason': diagnostic.reason[1],
+            'Bound factors': tuple(diagnostic.factors),
+        })
+    return pd.DataFrame(rows)
+
+
 def _ktr_column(group):
     return f'Ktr [signal/(µM·s)] - Replicate {group}'
 
@@ -930,10 +950,12 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.signal_ss_fit = fit_vals
 
+        diagnostics = {}
         minKd, maxKd = steady_state_one_site_asymmetric_ci95(
             self.Kd_ss, self.signal_ss, self.lig_conc_lst_per_id, fit[1:],
             low_bounds[1:], high_bounds[1:],
-            kd_bounds=(low_bounds[0], high_bounds[0]))
+            kd_bounds=(low_bounds[0], high_bounds[0]), diagnostics=diagnostics)
+        self.df_fit_ci95_details = _ci95_details(diagnostics, {'Kd_min95': minKd, 'Kd_max95': maxKd})
 
         # Create a dataframe with the fitted parameters
         df_fit = pd.DataFrame({'Kd [µM]': self.Kd_ss,
@@ -1074,11 +1096,13 @@ class KineticsFitter(KineticsFitterGeneral):
         else:
             names = [self.names[0] for _ in range(n_groups)]
 
+        diagnostics = {}
         intervals = _steady_state_asymmetric_ci95(
             fit_model, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, ('Kd1', 'Kd2', 'fraction_site1'), amplitude_start=3,
-            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
+            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups, diagnostics=diagnostics,
         )
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals)
         self.fit_params_ss = pd.DataFrame(
             {
                 'Kd1 [µM]': [self.Kd1_ss] * n_groups,
@@ -1227,10 +1251,13 @@ class KineticsFitter(KineticsFitterGeneral):
             df_fit['sigma'] = [self.sigma_ss] * n_groups
 
         profile_names = ('Kd', 'sigma') if fit_sigma else ('Kd',)
+        diagnostics = {}
         intervals = _steady_state_asymmetric_ci95(
             fit_steady_state_two_site, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, profile_names, amplitude_start=idx, fit_sigma=fit_sigma,
+            diagnostics=diagnostics,
         )
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals)
         self.fit_params_ss = df_fit.assign(**intervals)
         self._record_steady_state_seed()
 
@@ -3172,7 +3199,9 @@ class KineticsFitter(KineticsFitterGeneral):
             order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
             when fitted. Bivalent-analyte fits report the four fitted kinetic
             parameters and the derived second-arm Kd2. Unresolved endpoints are
-            NaN. Unsupported fits get an empty table.
+            NaN. Unsupported fits get an empty table. For each profiled parameter,
+            ``df_fit_ci95_details`` reports the status and reason for each limit
+            and the bound expansion factors attempted.
 
         Raises
         ------
@@ -3227,6 +3256,7 @@ class KineticsFitter(KineticsFitterGeneral):
         high_limits = np.inf
         preserve_bounds = None
         profile_params = self.params
+        reference_error = None
         profile_lower, profile_upper = self.low_bounds, self.high_bounds
         if model == 'one_site_dissociation':
             indices, signal, time, keep, delays = self._dissociation_fit_data()
@@ -3348,22 +3378,28 @@ class KineticsFitter(KineticsFitterGeneral):
                 try:
                     profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
                     fitted_groups = (assoc, disso)
-                except (RuntimeError, ValueError):
+                except (RuntimeError, ValueError) as error:
                     profile_params = None
+                    reference_error = str(error)
 
+        diagnostics = {}
         intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
             profile_params, profile_lower, profile_upper, profile_indices,
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start, high_limits=high_limits,
-            preserve_bounds=preserve_bounds,
+            preserve_bounds=preserve_bounds, diagnostics=diagnostics,
         )
         if model == 'bivalent_analyte_association_and_dissociation':
             intervals['Kd2'] = _bivalent_kd2_ci95(
                 fit_model, signal_groups, fitted_groups, mask_groups,
                 self.params, self.low_bounds, self.high_bounds,
-                reference_start=reference_start, high_limits=high_limits,
+                reference_start=reference_start, high_limits=high_limits, diagnostics=diagnostics,
             )
+        if reference_error is not None:
+            for diagnostic in diagnostics.values():
+                diagnostic.both('optimization_failed', reference_error)
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals, labels)
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],

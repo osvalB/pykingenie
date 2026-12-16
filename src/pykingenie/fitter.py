@@ -113,7 +113,7 @@ class KineticsFitterGeneral:
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
-        'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
+        'fit_params_kinetics_error', 'fit_params_kinetics_ci95', 'df_fit_ci95_details',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
         'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev', 'k_a2', 'k_d2',
         'Smax', 'fraction_site1', 'signal_ratio', 'shared_smax', 'fixed_t0',
@@ -445,6 +445,7 @@ class KineticsFitterGeneral:
         self.fit_params_ss_bounds = None
         self.fit_params_kinetics_error = None
         self.fit_params_kinetics_ci95 = None
+        self.__dict__.pop('df_fit_ci95_details', None)
         self.fitted_params_boundaries = None
         self.params = None
         self.low_bounds = None

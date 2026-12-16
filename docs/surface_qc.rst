@@ -529,6 +529,45 @@ The summary applies the following rules.
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
+RSS profile diagnostics
+-----------------------
+
+Steady-state fits calculate their intervals during fitting. For kinetic
+fits, call ``fitter.calculate_ci95()`` or the analyzer's
+``calculate_asymmetric_error()``. Then inspect ``fitter.df_fit_ci95_details``.
+The table has one row per profiled parameter, including each fitted Ktr
+group and the derived second-arm Kd2 for a bivalent analyte. Shared
+steady-state parameters appear once across response groups.
+
+The columns ``95% CI lower`` and ``95% CI upper`` repeat the reported limits.
+Check ``Lower status``, ``Upper status`` and the corresponding reason columns
+to interpret a missing limit.
+
+* ``resolved`` means the profile crossed the RSS threshold.
+* ``target_not_reached`` means the search reached the allowed range without
+  a usable threshold crossing.
+* ``fit_at_bound`` means the saved kinetic fit or a widened reference fit
+  touched a bound that prevents profiling.
+* ``nuisance_bound`` means a parameter being refitted reached its bound.
+* ``optimization_failed`` describes a failed refit or root search.
+* ``invalid_reference`` indicates an unusable reference or threshold,
+  including too few observations for residual degrees of freedom.
+* ``discarded`` marks an earlier kinetic crossing invalidated by a bound
+  on the other side. ``not_evaluated`` means the search stopped before
+  reaching that side.
+
+For example, a steady-state Kd can have a resolved lower limit and an
+upper limit marked ``target_not_reached``. A bound that stops a kinetic
+profile invalidates both limits for that attempt.
+
+``Bound factors`` lists the factors tried in order. Kinetic profiles start
+with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance
+parameters. Steady-state profiles start at 5 and can expand response
+amplitude bounds to 50 and 1000. Physical limits still apply. An empty
+tuple means no attempt started. Status and reason describe the reported
+endpoints after retries. The diagnostics are saved with the fit and do
+not change its QC verdict.
+
 .. _surface-postfit-qc:
 
 Post-fit QC for kinetics

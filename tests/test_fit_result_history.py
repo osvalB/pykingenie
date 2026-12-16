@@ -157,10 +157,13 @@ def test_steady_state_results_survive_kinetics_fit(fitter):
     fitter.fit_steady_state()
     expected = fitter.fit_params_ss.copy(deep=True)
     expected_signals = copy.deepcopy(fitter.signal_ss_fit)
+    details = fitter.df_fit_ci95_details.copy()
     fitter.fit_one_site_assoc_and_disso()
+    assert not hasattr(fitter, 'df_fit_ci95_details')
     assert set(fitter.fit_results) == {'steady_state_one_site', ONE_SITE}
     fitter.restore_fit_result('steady_state_one_site')
     pd.testing.assert_frame_equal(fitter.fit_params_ss, expected)
+    pd.testing.assert_frame_equal(fitter.df_fit_ci95_details, details)
     np.testing.assert_array_equal(fitter.signal_ss_fit, expected_signals)
     assert fitter.signal_assoc_fit is None
     assert fitter.fit_params_kinetics is None
@@ -198,10 +201,14 @@ def test_diagnostics_are_saved_and_do_not_leak_to_next_model(fitter):
     fitter.fit_one_site_dissociation()
     assert 'df_fit_loo' not in fitter.fit_results['one_site_dissociation']
     assert not hasattr(fitter, 'df_fit_loo_details')
+    assert not hasattr(fitter, 'df_fit_ci95_details')
     assert fitter.fit_params_kinetics_ci95 is None
     fitter.restore_fit_result(ONE_SITE)
     pd.testing.assert_frame_equal(fitter.df_fit_loo, saved['df_fit_loo'])
     pd.testing.assert_frame_equal(fitter.df_fit_loo_details, saved['df_fit_loo_details'])
+    pd.testing.assert_frame_equal(fitter.df_fit_ci95_details, saved['df_fit_ci95_details'])
+    fitter.df_fit_ci95_details.at[0, 'Lower status'] = 'edited'
+    assert fitter.fit_results[ONE_SITE]['df_fit_ci95_details'].at[0, 'Lower status'] == 'resolved'
     fitter.df_fit_loo_details.at[0, 'Trace'] = 99
     assert fitter.fit_results[ONE_SITE]['df_fit_loo_details'].at[0, 'Trace'] == 1
 

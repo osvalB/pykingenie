@@ -907,7 +907,34 @@ def _steady_state_log_bounds(estimate, bounds):
     return np.log([lower if lower > 0 else positive_floor, upper])
 
 
-def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
+class _ProfileDiagnostic:
+    """Record why either side of a single RSS profile did or did not resolve."""
+
+    def __init__(self):
+        self.factors = []
+        self.both('invalid_reference', 'The profile needs more observations than fitted parameters.')
+
+    def both(self, status, reason):
+        self.status = [status, status]
+        self.reason = [reason, reason]
+
+    def side(self, side, status, reason=None):
+        self.status[side] = status
+        self.reason[side] = reason
+
+    def stop_kinetic_search(self, side, nuisance):
+        # A bound invalidates the whole attempt, including an earlier crossing.
+        if nuisance:
+            self.side(side, 'nuisance_bound', 'A nuisance parameter reached a bound during the search.')
+        else:
+            self.side(side, 'target_not_reached', 'No RSS crossing inside the profile bound.')
+        if side == 0:
+            self.side(1, 'not_evaluated', 'The lower search stopped this attempt.')
+        elif self.status[0] == 'resolved':
+            self.side(0, 'discarded', 'The upper search invalidated this crossing.')
+
+
+def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, diagnostic=None):
     """Find the first usable RSS threshold crossing on each side.
 
     Parameters
@@ -930,6 +957,8 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
         Whether a response amplitude bound prevented a usable crossing or
         restricted the reference fit.
     """
+    diagnostic = diagnostic or _ProfileDiagnostic()
+    diagnostic.both('invalid_reference', 'The RSS threshold must be positive and finite.')
     limits = np.full(2, np.nan)
     if not np.isfinite(rss_desired) or rss_desired <= 0:
         return limits, False
@@ -957,12 +986,15 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
 
     best_excess, reference_at_bound = trial(log_estimate)
     if not np.isfinite(best_excess) or best_excess > 0:
+        diagnostic.both('invalid_reference', 'The reference RSS is non-finite or exceeds the threshold.')
         return limits, False
     if reference_at_bound:
+        diagnostic.both('nuisance_bound', 'A reference amplitude reached a bound.')
         return limits, True
 
     amplitude_blocked = False
     for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
+        diagnostic.side(side, 'target_not_reached', 'No RSS crossing within the profile bounds.')
         inner = log_estimate
         # Step outward by at most a factor of two before refining the crossing.
         n_steps = int(np.ceil(abs(bound - log_estimate) / np.log(2)))
@@ -976,13 +1008,16 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
                     _, amplitude_at_bound = trial(root)
                     if not amplitude_at_bound:
                         limits[side] = np.clip(np.exp(root), *bounds)
-                    amplitude_blocked |= amplitude_at_bound
-                    break
+                        diagnostic.side(side, 'resolved')
+                        break
                 if amplitude_at_bound:
+                    diagnostic.side(side, 'nuisance_bound', 'A response amplitude reached a bound.')
                     amplitude_blocked = True
                     break
-            except (RuntimeError, ValueError):
-                # Failed constrained refits cannot establish a confidence limit.
+                if not np.isfinite(excess):
+                    diagnostic.side(side, 'optimization_failed', 'The constrained refit returned non-finite RSS.')
+            except (RuntimeError, ValueError) as error:
+                diagnostic.side(side, 'optimization_failed', str(error))
                 break
             inner = outer
 
@@ -990,7 +1025,8 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired):
 
 
 def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, initial_parameters,
-                                          low_bounds, high_bounds, rss_desired=None, *, kd_bounds=None):
+                                          low_bounds, high_bounds, rss_desired=None, *, kd_bounds=None,
+                                          diagnostics=None):
     """
     Calculate a profile-RSS 95% confidence interval for one-site steady-state Kd.
 
@@ -1015,6 +1051,8 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
         Final fit bounds for Kd. The lower bound can be zero and the upper
         bound must be finite. If omitted, use the historical search range
         from kd_estimated / 50000 to kd_estimated * 50000.
+    diagnostics : dict, optional
+        If given, record the Kd endpoint outcomes and attempted amplitude factors.
 
     Returns
     -------
@@ -1032,10 +1070,14 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
               for signal, conc in zip(signal_lst, ligand_lst, strict=True)]
     n_points = sum(map(len, signal_lst))
     n_params = 1 + len(groups)
+    diagnostic = _ProfileDiagnostic()
+    if diagnostics is not None:
+        diagnostics['Kd'] = diagnostic
     if rss_desired is None and n_points <= n_params:
         return np.full(2, np.nan)
 
     for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+        diagnostic.factors.append(amplitude_factor)
         lower, upper = _relaxed_steady_state_bounds(
             low_bounds, high_bounds, amplitude_start=0, amplitude_factor=amplitude_factor,
         )
@@ -1098,7 +1140,7 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
             rss_target = rss_p(rss_at(kd_estimated), n_points, n_params, 0.05)
 
         limits, amplitude_blocked = _steady_state_profile_limits(
-            profile_at, kd_estimated, kd_bounds, rss_target,
+            profile_at, kd_estimated, kd_bounds, rss_target, diagnostic=diagnostic,
         )
         if not amplitude_blocked:
             break
@@ -1108,7 +1150,7 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
 
 def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
                                   profile_names, *, amplitude_start, high_limits=np.inf,
-                                  **fit_options):
+                                  diagnostics=None, **fit_options):
     """Compute 95% RSS-profile intervals with relaxed nuisance bounds.
 
     Parameters
@@ -1141,6 +1183,9 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
     intervals = {}
 
     for index, name in enumerate(profile_names):
+        diagnostic = _ProfileDiagnostic()
+        if diagnostics is not None:
+            diagnostics[name] = diagnostic
         limits = np.full(2, np.nan)
         if observed.size > len(params):
             bounds = (low_bounds[index], high_bounds[index])
@@ -1149,6 +1194,7 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
             amplitudes = slice(amplitude_start - 1, None)
             start = params
             for amplitude_factor in _STEADY_STATE_AMPLITUDE_FACTORS:
+                diagnostic.factors.append(amplitude_factor)
                 lower, upper = _relaxed_steady_state_bounds(
                     low_bounds, high_bounds, amplitude_start=amplitude_start,
                     amplitude_factor=amplitude_factor, high_limits=high_limits,
@@ -1158,8 +1204,10 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                 try:
                     best, _, fitted = fit_model(initial_parameters=np.clip(start, lower, upper),
                                                 low_bounds=lower, high_bounds=upper, **kwargs)
-                except (RuntimeError, ValueError):
-                    # An optional reference refit must not discard the fit.
+                except (RuntimeError, ValueError) as error:
+                    # An earlier attempt may still supply one usable endpoint.
+                    for side in np.flatnonzero(~np.isfinite(limits)):
+                        diagnostic.side(side, 'optimization_failed', str(error))
                     break
 
                 rss_best = get_rss(observed, concat_signal_lst(fitted))
@@ -1198,7 +1246,9 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                     at_upper = np.isclose(response, free_upper[amplitudes], rtol=1e-6, atol=1e-12)
                     return rss, bool(np.any(at_lower | at_upper))
 
-                limits, amplitude_blocked = _steady_state_profile_limits(profile_at, best[index], bounds, target)
+                limits, amplitude_blocked = _steady_state_profile_limits(
+                    profile_at, best[index], bounds, target, diagnostic=diagnostic,
+                )
                 if not amplitude_blocked:
                     break
                 start = best
@@ -3039,7 +3089,7 @@ def _kinetic_retry_bounds(lower, upper, factor, high_limits=np.inf):
 
 
 def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, test_factors,
-                          *, bounds=None, best_rss=None, at_bound=None, linear=False):
+                          *, bounds=None, best_rss=None, at_bound=None, linear=False, diagnostic=None):
     """Find RSS threshold crossings around a fitted parameter.
 
     Refits start from the nuisance parameters of the nearest evaluated
@@ -3082,6 +3132,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         A hit on the profiled parameter invalidates both endpoints and ends
         the search because its bounds remain fixed.
     """
+    diagnostic = diagnostic or _ProfileDiagnostic()
+    diagnostic.both('invalid_reference', 'Invalid estimate, search bounds or RSS threshold.')
     limits = (np.nan, np.nan)
     if not (np.isfinite(estimate) and np.isfinite(rss_desired) and rss_desired > 0):
         return limits, False
@@ -3139,10 +3191,14 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     try:
         center = excess(estimate)
         if not np.isfinite(center) or center > 0:
+            diagnostic.both('invalid_reference', 'The reference RSS is non-finite or exceeds the threshold.')
             return limits, False
     except _KineticProfileBoundHit as hit:
+        diagnostic.both('nuisance_bound' if hit.retry else 'fit_at_bound',
+                        'A parameter in the profile reference reached a bound.')
         return limits, hit.retry
-    except (RuntimeError, ValueError):
+    except (RuntimeError, ValueError) as error:
+        diagnostic.both('optimization_failed', str(error))
         return limits, False
 
     if not linear:
@@ -3150,7 +3206,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
         log_steps = np.log(test_factors)
     xtol = 1e-12 * (max(1.0, abs(estimate)) if linear else estimate)
     endpoints = []
-    for direction, bound in ((-1, lower), (1, upper)):
+    for side, (direction, bound) in enumerate(((-1, lower), (1, upper))):
+        diagnostic.side(side, 'target_not_reached', 'No RSS crossing within the profile bounds.')
         inner = estimate
         limit = np.nan
         if check_profile_bound:
@@ -3181,16 +3238,19 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
                     root = brentq(excess, *sorted((inner, outer)), xtol=xtol, rtol=1e-8)
                     excess(root)
                     limit = root
+                    diagnostic.side(side, 'resolved')
                     break
             except _KineticProfileBoundHit as hit:
+                diagnostic.stop_kinetic_search(side, hit.retry)
                 return limits, hit.retry
-            except (RuntimeError, ValueError):
-                # An unsuccessful refit cannot establish a crossing on this side.
+            except (RuntimeError, ValueError) as error:
+                diagnostic.side(side, 'optimization_failed', str(error))
                 break
             inner = outer
         else:
             if check_profile_bound:
                 # Keep the bound-limited result if there is no interior bracket.
+                diagnostic.stop_kinetic_search(side, nuisance=False)
                 return limits, False
         endpoints.append(limit)
 
@@ -3200,7 +3260,7 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                   params, low_bounds, high_bounds, profile_indices, *,
                   fixed_options=None, linear_profiles=(), reference_start=None,
-                  high_limits=np.inf, adapt_model=None, preserve_bounds=None):
+                  high_limits=np.inf, adapt_model=None, preserve_bounds=None, diagnostics=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -3246,7 +3306,15 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         profile endpoints. Unresolved endpoints are NaN.
     """
     intervals = dict.fromkeys(profile_indices, (np.nan, np.nan))
+    profiles = {name: _ProfileDiagnostic() for name in profile_indices}
+    if diagnostics is not None:
+        diagnostics.update(profiles)
     if params is None or _kinetic_bound_touched(params, low_bounds, high_bounds):
+        for diagnostic in profiles.values():
+            if params is None:
+                diagnostic.both('invalid_reference', 'No usable reference fit was available.')
+            else:
+                diagnostic.both('fit_at_bound', 'A parameter in the saved kinetic fit touched a bound.')
         return intervals
 
     mask = _concat_masks(mask_groups, signal_groups)
@@ -3279,6 +3347,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     original_rss = get_rss(observed, vector(fitted_groups))
     fixed_options = fixed_options or {}
     for name, index in profile_indices.items():
+        diagnostic = profiles[name]
         free = np.arange(len(params)) != index
         bounds = (low_bounds[index], high_bounds[index])
         reference = params
@@ -3286,6 +3355,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
 
         for factor in _KINETIC_BOUND_FACTORS:
+            diagnostic.factors.append(factor)
             lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
             lower[index], upper[index] = bounds
             if preserve_bounds is not None:
@@ -3296,13 +3366,15 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
             if factor != 1:
                 starts = (reference,) if reference_start is None else (reference, reference_start)
                 retry_rss = np.inf
+                diagnostic.both('invalid_reference', 'No widened reference refit produced a finite RSS.')
                 for start in starts:
                     try:
                         candidate, _, *predictions = fit(
                             initial_parameters=np.clip(start, lower, upper),
                             low_bounds=lower, high_bounds=upper,
                         )
-                    except (RuntimeError, ValueError):
+                    except (RuntimeError, ValueError) as error:
+                        diagnostic.both('optimization_failed', str(error))
                         continue
                     candidate_rss = get_rss(observed, vector(predictions))
                     if candidate_rss < retry_rss:
@@ -3332,14 +3404,16 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                 )
 
             if bound_hit(reference[index], reference[free]):
+                diagnostic.both('nuisance_bound', 'A nuisance parameter reached a reference bound.')
                 continue
             if _kinetic_bound_touched(reference[index], *bounds):
+                diagnostic.both('fit_at_bound', 'The widened reference reached the profile bound.')
                 break
             rss_target = rss_p(best_rss, observed.size, len(params), 0.05)
             limits, blocked = _profile_kinetic_ci95(
                 fit_fixed, reference[index], rss_target, reference[free], factors,
                 bounds=bounds, best_rss=best_rss, at_bound=bound_hit,
-                linear=name in linear_profiles,
+                linear=name in linear_profiles, diagnostic=diagnostic,
             )
             if not blocked:
                 intervals[name] = limits
@@ -3349,9 +3423,13 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
 
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
-                      params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf):
+                      params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf,
+                      diagnostics=None):
     """Profile the derived second-arm Kd2 while respecting both rate bounds."""
     if _kinetic_bound_touched(params, low_bounds, high_bounds):
+        if diagnostics is not None:
+            diagnostics['Kd2'] = _ProfileDiagnostic()
+            diagnostics['Kd2'].both('fit_at_bound', 'A parameter in the saved kinetic fit touched a bound.')
         return np.nan, np.nan
 
     ratio_params, ratio_lower, ratio_upper = (
@@ -3395,6 +3473,7 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         fit_model, signal_groups, fitted_groups, mask_groups,
         ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
         reference_start=reference_start, high_limits=high_limits, adapt_model=adapt_ratio_model,
+        diagnostics=diagnostics,
     )['Kd2']
 
 
