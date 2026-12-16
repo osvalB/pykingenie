@@ -1599,8 +1599,9 @@ class KineticsFitter(KineticsFitterGeneral):
     def fit_single_exponentials(self):
         """Estimate one observed rate per association trace using its retained points.
 
-        Stores a list in ``k_obs`` in trace order. A trace with fewer than three
-        distinct retained times or an unsuccessful exponential fit has a NaN rate.
+        Stores a list in ``k_obs`` in trace order. A trace has a NaN rate if
+        its retained signal is constant, it has fewer than three distinct
+        retained times, or its exponential fit fails.
         """
         k_obs = [np.nan] * len(self.assoc_lst)
         for i, (y, t) in enumerate(zip(self.assoc_lst, self.time_assoc_lst)):
@@ -1612,6 +1613,9 @@ class KineticsFitter(KineticsFitterGeneral):
                     (mask,) = trim_masks([t], self.trim_time)
                     y, t = y[mask], t[mask]
                 if np.unique(t).size < 3 or not (np.isfinite(y).all() and np.isfinite(t).all()):
+                    continue
+                # With zero exponential amplitude every rate fits equally well.
+                if np.all(y == y[0]):
                     continue
                 fit_params, _, _ = fit_single_exponential_fast(y, t)
             except (ArithmeticError, RuntimeError, TypeError, ValueError):

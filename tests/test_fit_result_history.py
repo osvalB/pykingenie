@@ -273,11 +273,12 @@ def test_analyzer_can_skip_kobs(fitter):
 
 
 @pytest.mark.parametrize("region", ["association", "association_dissociation"])
-def test_analyzer_keeps_fit_and_runs_postfit_qc_when_one_kobs_is_unavailable(region):
+@pytest.mark.parametrize("blank", [False, True], ids=["short", "flat"])
+def test_analyzer_keeps_fit_and_runs_postfit_qc_when_one_kobs_is_unavailable(region, blank):
     kd, koff, smax = 0.30, 0.02, 5.0
-    concentrations = [0.10, 0.35, 1.40]
+    concentrations = [0.0 if blank else 0.10, 0.35, 1.40]
     long_assoc = np.arange(0.0, 50.0, 2.0)
-    assoc_time = [np.array([0.0, 2.0]), long_assoc, long_assoc]
+    assoc_time = [long_assoc if blank else np.array([0.0, 2.0]), long_assoc, long_assoc]
     disso_time = np.arange(0.0, 80.0, 2.0)
     assoc = [one_site_association_analytical(t, 0, smax, koff, kd, c)
              for t, c in zip(assoc_time, concentrations, strict=True)]
