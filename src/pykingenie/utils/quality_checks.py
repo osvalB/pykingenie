@@ -171,8 +171,8 @@ def loo_influence(fit, config):
     return result
 
 
-def _rss_interval(lower, upper, lower_status, upper_status, config):
-    """Classify endpoint outcomes before computing a positive fold width."""
+def _rss_interval(estimate, lower, upper, lower_status, upper_status, config):
+    """Check endpoint status, containment of the saved estimate and fold width."""
     statuses = {'lower': lower_status, 'upper': upper_status}
     for status, flag, reason in (
         ('target_not_reached', 'fail', 'RSS target not reached'),
@@ -189,6 +189,13 @@ def _rss_interval(lower, upper, lower_status, upper_status, config):
         return np.nan, 'warn', 'Width requires positive, finite, ordered limits.'
 
     width = upper / lower
+    if not np.isfinite(estimate) or estimate <= 0:
+        return width, 'fail', 'The saved estimate must be positive and finite.'
+    # Independent optimizations can differ by roundoff at either endpoint.
+    if ((estimate < lower and not isclose(estimate, lower, rel_tol=1e-6))
+            or (estimate > upper and not isclose(estimate, upper, rel_tol=1e-6))):
+        return width, 'fail', 'The 95% RSS interval excludes the saved estimate.'
+
     flag = _variability_flag(width, config.rss_width_warn, config.rss_width_fail)
     reason = None if flag == 'pass' else f'95% interval spans {width:.4g}-fold ({flag}).'
     return width, flag, reason
@@ -211,7 +218,7 @@ def rss_precision(fit, config):
             lower, upper, left, right = profiles.loc[label, endpoints]
         else:
             lower, upper, left, right = np.nan, np.nan, 'not_evaluated', 'not_evaluated'
-        width, flag, reason = _rss_interval(lower, upper, left, right, config)
+        width, flag, reason = _rss_interval(value, lower, upper, left, right, config)
         rows.append([label, role, value, lower, upper, left, right, width, flag, reason])
     return _posterror_result(pd.DataFrame(rows, columns=columns))
 
@@ -255,14 +262,21 @@ def posterror_summary(fit, config):
     columns = list(_POSTERROR_COLUMNS.values())
     for key, check in checks.items():
         column = _POSTERROR_COLUMNS[key]
-        aliases = fit._rss_to_loo_labels() if key == 'rss_precision' and has_loo else {}
         table = check['parameters']
         if table.empty:
             reasons.extend(f'{column}: {reason}' for reason in check['reasons'])
             continue
         fields = table[['Parameter', 'Role', 'Full fit', 'Flag', 'Reason']]
+        if key == 'rss_precision':
+            aliases = fit._rss_summary_labels(has_loo=has_loo)
+            if aliases:
+                # Keep the raw profile in affinity order. Only relabel the summary.
+                fields = fields.assign(Parameter=fields['Parameter'].replace(aliases))
+                if not rows:
+                    # No LOO rows established the order, even for some older saves.
+                    order = [label for label, _, _ in fit._posterror_parameters()]
+                    fields = fields.set_index('Parameter', drop=False).loc[order]
         for label, role, value, flag, reason in fields.itertuples(index=False, name=None):
-            label = aliases.get(label, label)
             if label not in rows:
                 rows[label] = {'Parameter': label, 'Role': role, 'Full fit': value,
                                **dict.fromkeys(columns, 'not_evaluated')}

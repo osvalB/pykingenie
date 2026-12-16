@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import pykingenie.fitter_surface as surface
+import pykingenie.utils.fitting_surface as fitting
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _ProfileDiagnostic,
@@ -42,6 +43,57 @@ def fit_titration(concentrations, signal, *, smax_id=None, excluded=(), **option
     fitter.steady_state_excluded = list(excluded)
     fitter.fit_steady_state(**options)
     return fitter
+
+
+@pytest.mark.parametrize("scale", [1e-4, 1e-5, 1e-6])
+def test_small_one_site_response_recovers_the_same_kd_and_profile(scale):
+    doses = np.geomspace(.05, 10., 12)
+    signal = steady_state_one_site(doses, 5., .15) + np.random.default_rng(0).normal(0, .01, len(doses))
+    reference = fit_titration(doses, signal)
+    small = fit_titration(doses, signal * scale)
+    row = small.fit_params_ss.iloc[0]
+    assert row["Kd_min95"] <= small.Kd_ss <= row["Kd_max95"]
+    np.testing.assert_allclose(small.params, reference.params * [1., scale], rtol=1e-6, atol=0)
+    np.testing.assert_allclose(small.signal_ss_fit[0], reference.signal_ss_fit[0] * scale, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("peak, scaled", [
+    (0., False), (np.nextafter(.0005, 0.), True), (.0005, False),
+    (np.nextafter(.0005, 1.), False), (.1, False),
+])
+def test_one_site_scaling_uses_strict_absolute_peak_across_groups(monkeypatch, peak, scaled):
+    doses = np.array([.1, .3, 1.])
+    signals = [np.array([0., .1, .2]) * peak, np.array([-1., .3, .9]) * peak]
+
+    def check_inputs(model, x, y, p0, bounds):
+        expected = np.concatenate(signals) / (peak if scaled else 1.)
+        np.testing.assert_array_equal(y, expected)
+        return np.asarray(p0), np.eye(len(p0))
+
+    monkeypatch.setattr(fitting, "curve_fit", check_inputs)
+    fit_steady_state_one_site(signals, [doses, doses], [.2, .1, .4], [0.] * 3, [1.] * 3)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_small_one_site_groups_restore_amplitudes_and_covariance(titration, fixed):
+    doses, signal = titration
+    start = int(fixed)
+    signals = [signal, 2. * signal]
+
+    def solve(scale):
+        return fit_steady_state_one_site(
+            [s * scale for s in signals], [doses, doses], [.4, 4. * scale, 8. * scale][start:],
+            [.01, scale, scale][start:], [10., 20. * scale, 20. * scale][start:],
+            fixed_Kd=fixed, Kd_value=.5,
+        )
+
+    scale = 1e-6
+    units = np.array([1., scale, scale])[start:]
+    reference, cov, predictions = solve(1.)
+    small, small_cov, small_predictions = solve(scale)
+    np.testing.assert_allclose(small / units, reference, rtol=1e-6)
+    np.testing.assert_allclose(small_cov / np.outer(units, units), cov, rtol=1e-5, atol=1e-12)
+    np.testing.assert_allclose(np.array(small_predictions) / scale, predictions, rtol=1e-6)
 
 
 @pytest.mark.parametrize("scale", [1.0, 1e-4], ids=["well-resolved", "low-kd"])

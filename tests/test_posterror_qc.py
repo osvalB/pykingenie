@@ -91,8 +91,8 @@ def test_mass_transport_groups_are_matched_by_identity():
         {KD: [5] * 4, KOFF: [3] * 4, first: [10] * 4, second: [20] * 4}, groups=(0, 1, 0, 1))
     fit = analyzer.fittings['sample']
     fit.df_fit_ci95_details = pd.DataFrame([
-        profile('Ktr 2 [signal/(µM·s)]', upper=30), profile(KOFF), profile(KD),
-        profile('Ktr 1 [signal/(µM·s)]')])
+        profile('Ktr 2 [signal/(µM·s)]', upper=30), profile(KOFF, 2, 4), profile(KD, 4, 6),
+        profile('Ktr 1 [signal/(µM·s)]', 8, 12)])
     result = analyzer.classify_posterror_qc()['sample']
     table = result['parameters'].set_index('Parameter')
     assert table.index.tolist() == [KD, KOFF, first, second]
@@ -121,8 +121,8 @@ def test_legacy_sites_match_full_fit_order_and_fraction_is_excluded():
     analyzer = analyzer_with_details('two_site_heterogeneous_ligand_association_and_dissociation',
                                      params, {name: [value] * 2 for name, value in zip(names, params)})
     analyzer.fittings['sample'].df_fit_ci95_details = pd.DataFrame([
-        profile(names[0], upper=5), profile(names[1], upper=25), profile(names[2]),
-        profile(names[3]), profile(names[4], upper=30)])
+        profile(names[0], upper=5), profile(names[1], .1, 2.5), profile(names[2]),
+        profile(names[3], .2, .6), profile(names[4], upper=30)])
     rows = analyzer.classify_posterror_qc()['sample']['parameters']
     assert rows['Parameter'].tolist() == names[:-1]
     assert rows['Full fit'].tolist() == params[:-1]
@@ -186,3 +186,28 @@ def test_saved_results_are_read_without_refits_or_changes_to_fit_verdicts(monkey
     fit.lig_conc_lst[0] = 0.3
     with pytest.raises(ValueError, match='sample.*changed'):
         analyzer.classify_posterror_qc()
+
+
+@pytest.mark.parametrize('legacy_loo', [False, True])
+def test_rss_summary_keeps_saved_sites_without_loo_rows(legacy_loo):
+    names = ['Kd1 [µM]', 'k_off1 [1/s]', 'Kd2 [µM]', 'k_off2 [1/s]']
+    params = [5., .2, .1, .03, .65]
+    analyzer = controlled_fit(
+        [profile(names[0], .05, .15, right='target_not_reached'),
+         profile(names[1], .02, .04), profile(names[2], 4., 6.),
+         profile(names[3], .1, .3)],
+        model='two_site_heterogeneous_ligand_association_and_dissociation',
+        params=params)
+    if legacy_loo:
+        # Older saves can contain an LOO summary without individual omissions.
+        analyzer.fittings['sample'].df_fit_loo = pd.DataFrame([params[:4]], columns=names)
+
+    result = analyzer.classify_posterror_qc()['sample']
+    rows = result['parameters']
+    assert rows['Parameter'].tolist() == names
+    assert rows['Full fit'].tolist() == params[:4]
+    assert rows['RSS precision'].tolist() == ['pass', 'pass', 'fail', 'pass']
+    assert any(f'RSS precision: {names[2]}:' in reason for reason in result['reasons'])
+    raw = result['checks']['rss_precision']['parameters']
+    assert raw['Full fit'].tolist() == [.1, .03, 5., .2]
+    pd.testing.assert_frame_equal(raw, analyzer.check_rss_precision()['sample']['parameters'])
