@@ -433,6 +433,31 @@ def _exclude_leading_injections(data, counts):
     return data
 
 
+@pytest.mark.parametrize(("excluded", "traces"), [((3, 0, 0), (0,)), ((3, 2, 0), (0, 2))])
+def test_initial_state_array_invalidates_stale_fit_and_recovers_rates(tmp_path, excluded, traces):
+    analyzer = _experiment(tmp_path, "one_to_one")
+    data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), excluded)
+    analyzer.generate_fittings(data)
+    fitter = analyzer.fittings["sample"]
+    assert fitter.initial_state_traces == traces
+    fitter.initial_state_traces = ()
+    fitter.fit_one_site_assoc_and_disso()
+    assert fitter.signal_assoc_fit[0][0] == 0
+
+    fitter.initial_state_traces = np.asarray(traces)
+    with pytest.raises(ValueError, match="sample.*Fitting data have changed"):
+        analyzer.create_export_df(type="fit")
+    with pytest.raises(ValueError, match="sample.*Fitting data have changed"):
+        analyzer.classify_kinetics_fits()
+
+    fitter.fit_one_site_assoc_and_disso()
+    np.testing.assert_allclose([fitter.Kd, fitter.k_off], [KD, KOFF], rtol=0.01)
+    for trace in traces:
+        assert fitter.signal_assoc_fit[trace][0] == pytest.approx(fitter.assoc_lst[trace][0], abs=0.003)
+    fitter.initial_state_traces = traces
+    assert fitter.validate_fit_result()
+
+
 @pytest.mark.parametrize(("selection", "shared_smax"), [
     ("inferred", True),
     ("explicit", True),
@@ -494,6 +519,8 @@ def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_pat
     analyzer.generate_fittings(data, trim_time=4)
     fitter = analyzer.fittings["sample"]
     assert fitter.initial_state_traces == (0, 3)
+    if case == "one_to_one_mtl":
+        fitter.initial_state_traces = np.asarray(fitter.initial_state_traces)
 
     if case == "bivalent_analyte":
         fitter.fit_bivalent_analyte_assoc_and_disso(
@@ -525,6 +552,10 @@ def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_pat
         fitter.fit_params_kinetics_bounds["Parameter"].str.startswith("Initial state")
     ]
     assert len(states) == 2 * state_width
+    for trace in fitter.initial_state_traces:
+        for state in range(state_width):
+            label = f"Initial state {state + 1} (curve {trace + 1})"
+            assert label in fitter.fit_params_kinetics_correlation
     assert (states["Lower bound"] == 0.0).all()
     assert (states["Upper bound"] == 1.0).all()
     assert len(fitter.Smax) == 3 * (2 if case == "two_to_one_cooperative" else 1)
