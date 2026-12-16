@@ -98,6 +98,8 @@ def test_masked_injection_before_explicit_restart_is_unneeded():
         values[0] = values[0][:2].copy()
     fit.fit_one_site_assoc_and_disso(shared_smax=False, calc_loo=True)
     np.testing.assert_allclose(fit.params[:2], [KD, KOFF], rtol=1e-5)
-    assert fit.fit_parameter_count == 6
+    # Kd, off-rate, four local amplitudes and one fitted restart.
+    assert fit.fit_parameter_count == len(fit.params) == 7
+    assert fit.fit_params_kinetics_bounds.Parameter.iloc[-1] == 'Initial state 1 (curve 2)'
     assert fit.df_fit_loo_details.Trace.tolist() == [2, 3, 4, 5]
     assert np.isnan(fit.signal_assoc_fit[0]).all()

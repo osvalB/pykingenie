@@ -593,8 +593,12 @@ def test_legacy_site_order_preserves_loo_estimates_and_combined_qc(fixed_t0):
     np.testing.assert_array_equal(fitter.params, swapped)
     np.testing.assert_array_equal([fitter.low_bounds, fitter.high_bounds], bounds)
 
+    fitter.save_fit_result('reprofiled')
+    fitter.restore_fit_result('reprofiled')
     result = analyzer.classify_posterror_qc()['sample']
     assert result['flag'] == 'pass'
+    estimates = result['checks']['rss_precision']['parameters']['Full fit']
+    np.testing.assert_allclose(estimates, swapped[:4])
     for key, check in original['checks'].items():
         assert result['checks'][key]['flag'] == check['flag']
     peak = result['checks']['loo_influence']['parameters']['Max fold change']

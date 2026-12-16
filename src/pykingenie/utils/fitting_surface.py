@@ -477,6 +477,7 @@ def _initial_occupancy_guess(signals, masks, trace, capacity_signal):
     signal = np.asarray(signals[trace])
     if masks is not None:
         signal = signal[np.asarray(masks[trace], dtype=bool)]
+    signal = signal[np.isfinite(signal)]
     if not signal.size or capacity_signal == 0:
         return 0.5
     return np.clip(signal[0] / capacity_signal, 0.01, 0.99)

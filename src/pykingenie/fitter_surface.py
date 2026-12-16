@@ -303,6 +303,11 @@ def _fit_observed_one_site(method):
         labels += [amplitudes[i] for i in rows]
         correlation = self.fit_params_kinetics_correlation
         if correlation is not None:
+            # Fitted restarts follow the response block. The compact trace
+            # numbers must map back to the original injection numbers.
+            if len(correlation) > len(labels):
+                labels += [f'Initial state 1 (curve {indices[i] + 1})'
+                           for i in view.initial_state_traces]
             correlation.columns = correlation.index = labels
         _restore_omission_ids(getattr(self, 'df_fit_loo_details', None), indices, groups)
     return wrapped
@@ -3978,6 +3983,8 @@ class KineticsFitter(KineticsFitterGeneral):
             for diagnostic in diagnostics.values():
                 diagnostic.both('optimization_failed', reference_error)
         self.df_fit_ci95_details = _ci95_details(diagnostics, intervals, labels)
+        if reversed_sites:
+            self.df_fit_ci95_details.attrs['site_order'] = 'saved'
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],
@@ -4315,6 +4322,14 @@ class KineticsFitter(KineticsFitterGeneral):
 
         refits.store()
 
+    def _rss_sites_need_swap(self):
+        """Older profiles used affinity order even for reversed saved fits."""
+        if self.model != 'two_site_heterogeneous_ligand_association_and_dissociation':
+            return False
+        details = getattr(self, 'df_fit_ci95_details', None)
+        return (self.params[0] > self.params[2]
+                and (details is None or details.attrs.get('site_order') != 'saved'))
+
     def _posterror_parameters(self, *, rss=False):
         """Yield the eligible parameter labels, roles and full-fit estimates."""
         model = self.model
@@ -4332,8 +4347,7 @@ class KineticsFitter(KineticsFitterGeneral):
             primary, secondary = ('Kd1', 'k_off1'), ('k_a2', 'k_d2')
         elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
             primary, secondary = ('Kd1', 'k_off1', 'Kd2', 'k_off2'), ()
-            if rss and params[0] > params[2]:
-                # Legacy fits can have reversed sites. RSS profiles order them by Kd.
+            if rss and self._rss_sites_need_swap():
                 params = [params[2], params[3], params[0], params[1]]
         else:
             primary = ('Kd', 'k_off')
@@ -4357,9 +4371,7 @@ class KineticsFitter(KineticsFitterGeneral):
         """Preserve saved site identities and match Ktr labels when both methods ran."""
         if has_loo and self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
             return {_ktr_column(g, rss=True): _ktr_column(g) for g in set(self.smax_id)}
-        if (self.model == 'two_site_heterogeneous_ligand_association_and_dissociation'
-                and self.params[0] > self.params[2]):
-            # RSS orders legacy sites by affinity. Move each off-rate with its Kd.
+        if self._rss_sites_need_swap():
             return {_LOO_COLUMNS[f'{name}{site}']: _LOO_COLUMNS[f'{name}{3 - site}']
                     for name in ('Kd', 'k_off') for site in (1, 2)}
         return {}
