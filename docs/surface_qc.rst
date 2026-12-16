@@ -415,6 +415,19 @@ and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
 
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
+  A successful omission contributes to the summary only if the omitted
+  curve can inform the rates. For an independent curve starting empty,
+  skip blanks and curves with no positive elapsed time after trimming.
+  A single retained dose-time pair can determine its own free Smax alone.
+  It can contribute when its Smax is shared with another informative
+  observation. Repeated readings of the same pair count once. Linked
+  injections can also provide information through carryover.
+
+  For example, consider two well-sampled doses and two additional curves
+  with one retained point and separate Smax values. Omitting either
+  well-sampled curve leaves too few doses. The other two refits can
+  succeed, but neither omission removes rate information. Their estimates
+  are kept and the reported mean and SD are NaN.
 * For dissociation-only fits, both the omitted curve and at least one retained
   curve must have two distinct retained times to contribute to the rate
   summary. A single time point only constrains a curve's own amplitude.

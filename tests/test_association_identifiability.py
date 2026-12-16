@@ -180,6 +180,66 @@ def test_sparse_dose_counts_in_refits_only_when_it_shares_a_scale(shared, groups
     assert np.isnan(fitter.Kd_loo_std) == (valid_folds < 2)
 
 
+@pytest.mark.parametrize("shared,groups,has_summary", [
+    (False, [0, 0, 0, 0], False),
+    (True, [0, 0, 1, 2], False),
+    (True, [0, 0, 0, 0], True),
+])
+def test_independent_omissions_must_inform_the_rate(shared, groups, has_summary):
+    fit = series([0.2, 0.8, 1.2, 2.0], smax_id=groups, trim_time=1.)
+    for i in (2, 3):
+        # Only t = 1 survives. Repeating that reading cannot determine a rate.
+        idx = [0, 1, 2, 2]
+        fit.time_assoc_lst[i] = fit.time_assoc_lst[i][idx]
+        fit.assoc_lst[i] = fit.assoc_lst[i][idx]
+    fit.fit_one_site_association(shared_smax=shared)
+    a = KineticsAnalyzer()
+    a.add_fitting(fit, "sample")
+    params = fit.params.copy()
+    good, bad = a.calculate_leave_one_out_errors()
+    assert bool(good) == has_summary
+    assert bool(bad) != has_summary
+    np.testing.assert_array_equal(fit.params, params)
+    assert len(fit.Kd_loo) == (4 if has_summary else 2)
+    assert np.isnan(fit.Kd_loo_std) != has_summary
+    assert np.isnan(fit.k_off_loo_std) != has_summary
+    assert fit.df_fit_loo.isna().all(axis=None) != has_summary
+
+
+@pytest.mark.parametrize("extra", ["trimmed", "blank", "roundoff"])
+def test_uninformative_association_omissions_keep_estimates_without_reporting_sd(extra):
+    doses = {"trimmed": [0.1, 0.2], "blank": [0.0, 0.0], "roundoff": [0.3, 0.1 + 0.2]}
+    groups = [0, 0, 1, 1] if extra == "roundoff" else [0, 0, 0, 0]
+    fit = series([0.5, 2.0] + doses[extra], smax_id=groups, trim_time=1.0)
+    if extra != "blank":
+        count = 2 if extra == "trimmed" else 3
+        for i in (2, 3):
+            fit.time_assoc_lst[i] = fit.time_assoc_lst[i][:count]
+            fit.assoc_lst[i] = fit.assoc_lst[i][:count]
+    fit.fit_one_site_association(shared_smax=True, calc_loo=True)
+    # Only removing the extra curves leaves two informative concentrations.
+    assert len(fit.Kd_loo) == len(fit.k_off_loo) == 2
+    assert np.isfinite(fit.Kd_loo).all() and np.isfinite(fit.k_off_loo).all()
+    assert np.isnan([fit.Kd_loo_mean, fit.Kd_loo_std, fit.k_off_loo_mean, fit.k_off_loo_std]).all()
+    assert fit.fit_results[fit.active_fit_result]["df_fit_loo"].isna().all(axis=None)
+
+
+def test_mixed_association_omissions_use_only_informative_estimates_for_sd():
+    fit = series([0.5, 0.1, 1.0, 2.0], trim_time=1.0)
+    fit.time_assoc_lst[1] = fit.time_assoc_lst[1][:3]
+    fit.assoc_lst[1] = fit.assoc_lst[1][:3]
+    rng = np.random.default_rng(12)
+    for y in fit.assoc_lst:
+        y += rng.normal(0.0, 0.001, len(y))
+    fit.fit_one_site_association(shared_smax=False, calc_loo=True)
+    for name in ("Kd", "k_off"):
+        estimates = getattr(fit, name + "_loo")
+        assert len(estimates) == 4
+        used = np.delete(estimates, 1)
+        assert getattr(fit, name + "_loo_mean") == pytest.approx(np.mean(used))
+        assert getattr(fit, name + "_loo_std") == pytest.approx(np.std(used))
+
+
 def test_skipped_resubmission_clears_standalone_rates():
     fitter = series([1.0])
     analyzer = KineticsAnalyzer()

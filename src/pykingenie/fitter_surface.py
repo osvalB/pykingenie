@@ -24,6 +24,7 @@ from .utils.fitting_surface import (
     fit_bivalent_analyte_assoc_and_disso,
     _kinetic_ci95,
     _kinetic_bound_touched,
+    _distinct_dose_times,
     _append_initial_state_parameters,
     _bivalent_kd2_ci95,
     initial_signal_guesses_where_needed,
@@ -1344,6 +1345,42 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.df_fit_loo = pd.DataFrame([row])
 
+    def _association_loo_support(self):
+        """Identify independent omissions that can change a rate estimate."""
+        masks = trim_masks(self.time_assoc_lst, self.trim_time)
+        groups = self.smax_id if self.shared_smax else range(len(self.assoc_lst))
+        points = {}
+        eligible = []
+        coupled = set(self.initial_state_traces)
+        if self.cycle_id is not None:
+            for i, cycle in enumerate(self.cycle_id):
+                if i and cycle is not None and cycle == self.cycle_id[i - 1]:
+                    coupled.update((i - 1, i))
+        elif self.is_single_cycle:
+            coupled.update(range(len(self.assoc_lst)))
+
+        for i, (time, dose, group) in enumerate(zip(self.time_assoc_lst, self.lig_conc_lst, groups)):
+            if i in coupled:
+                # An injection may supply or measure carryover even with one point.
+                points[group] = None
+                eligible.append(True)
+                continue
+            elapsed = np.asarray(time) - np.min(time)
+            if masks is not None:
+                elapsed = elapsed[masks[i]]
+            positive = elapsed[np.isfinite(elapsed) & (elapsed > 0)]
+            dose = np.asarray(dose).item()
+            usable = bool(positive.size and np.isfinite(dose) and dose > 0)
+            eligible.append(usable)
+            if usable:
+                pairs = points.setdefault(group, set())
+                if pairs is not None:
+                    pairs.update(((dose, positive.min()), (dose, positive.max())))
+
+        # A single independent dose-time pair can fit its free amplitude alone.
+        supported = {g for g, p in points.items() if p is None or len(_distinct_dose_times(p)) > 1}
+        return [ok and g in supported for ok, g in zip(eligible, groups)]
+
     @update_fit_result
     def one_site_association_loo(self):
         """
@@ -1352,8 +1389,9 @@ class KineticsFitter(KineticsFitterGeneral):
         This function calculates the LOO estimates for Kd and k_off by fitting
         the association curves while leaving out one curve at a time.
         Each refit must meet the same concentration or carryover requirement
-        as the original fit. Fewer than two successful refits leave the
-        summary statistics and table as NaN. Individual estimates are kept.
+        as the original fit. At least two informative omissions are required
+        for the mean and standard deviation. Individual estimates are kept
+        even if the omitted curve only determined a free amplitude.
         
         Returns
         -------
@@ -1375,6 +1413,8 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd_loo = []
         k_off_loo = []
 
+        support = self._association_loo_support()
+        informative = []
         state_refits = set()
         if self.cycle_id is not None and self.time_disso_lst is not None:
             state_refits = _loo_state_refit_indices(
@@ -1422,11 +1462,12 @@ class KineticsFitter(KineticsFitterGeneral):
 
                 Kd_loo.append(fit_loo[0])
                 k_off_loo.append(fit_loo[1])
+                informative.append(support[i])
 
             except Exception:
                 continue
 
-        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo)
+        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo, informative=informative)
 
     def _validate_fit_data(self, state, current_fingerprint=None):
         """Check detached dissociation arrays against the original fitted window."""
