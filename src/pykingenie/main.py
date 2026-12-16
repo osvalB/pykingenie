@@ -20,7 +20,7 @@ from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
-    inter_step_jumps, kinetics_fit_errors, loo_robustness, plateau_saturation, rss_precision,
+    inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_robustness, plateau_saturation, rss_precision,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -1478,6 +1478,30 @@ class KineticsAnalyzer:
 
         return successful_fits, failed_fits
 
+    def check_loo_coverage(self, *, loo_coverage_pass=None, loo_coverage_fail=None):
+        """Check how often each parameter has an informative, finite LOO estimate.
+
+        Parameters
+        ----------
+        loo_coverage_pass, loo_coverage_fail : float, optional
+            Pass strictly above 75% and fail strictly below 40% by default.
+            Either boundary warns. A parameter with eligible omissions
+            needs at least two valid refits to avoid failure.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons, a
+            ``parameters`` table of valid and eligible counts and percentages,
+            and an ``omissions`` table identifying each missing estimate by
+            parameter, trace, dose, cycle, group, status and reason.
+            Unavailable LOO results warn. Secondary failures contribute at
+            most a warning. Disabled post-error QC returns an empty dictionary.
+            This check never runs refits.
+        """
+        return self._check_loo(loo_coverage, loo_coverage_pass=loo_coverage_pass,
+                               loo_coverage_fail=loo_coverage_fail)
+
     def check_loo_robustness(self, *, loo_cv_warn=None, loo_cv_fail=None):
         """Evaluate existing surface kinetic LOO estimates without refitting.
 
@@ -1498,19 +1522,19 @@ class KineticsAnalyzer:
             an evaluable primary parameter the flag is ``not_evaluated``.
             Disabled post-error QC returns an empty dictionary.
         """
+        return self._check_loo(loo_robustness, loo_cv_warn=loo_cv_warn, loo_cv_fail=loo_cv_fail)
+
+    def _check_loo(self, check, **overrides):
+        """Apply an uncertainty check to the saved refits of active kinetic fits."""
         if self.posterror_qc is False:
             return {}
-        config = replace(
-            self.posterror_qc,
-            loo_cv_warn=self.posterror_qc.loo_cv_warn if loo_cv_warn is None else loo_cv_warn,
-            loo_cv_fail=self.posterror_qc.loo_cv_fail if loo_cv_fail is None else loo_cv_fail,
-        )
+        config = replace(self.posterror_qc, **{k: v for k, v in overrides.items() if v is not None})
         results = {}
         for name, fit in self.fittings.items():
             if not isinstance(fit, KineticsFitter) or fit.fit_params_kinetics is None:
                 continue
             self._validate_surface_result(name)
-            results[name] = loo_robustness(fit, config)
+            results[name] = check(fit, config)
         return results
 
     def calculate_asymmetric_error(self, shared_smax=None, fixed_t0=None, fit_ktr=None):

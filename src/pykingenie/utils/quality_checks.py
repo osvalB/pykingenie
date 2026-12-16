@@ -34,6 +34,39 @@ def _posterror_result(parameters):
     return {'flag': overall, 'reasons': reasons, 'parameters': parameters}
 
 
+def loo_coverage(fit, config):
+    """Score finite, informative estimates over eligible LOO omissions."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'Eligible refits',
+               'Coverage (%)', 'Flag', 'Reason']
+    metadata = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID', 'Status', 'Reason']
+    empty = pd.DataFrame(columns=['Parameter', *metadata])
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns), 'omissions': empty}
+
+    rows, omissions = [], []
+    for label, role, value, total, missing in fit._loo_coverage_inputs():
+        valid = total - len(missing)
+        coverage = 100 * valid / total if total else np.nan
+        if not total:
+            flag, reason = 'warn', 'No eligible omissions.'
+        elif valid < 2:
+            flag, reason = 'fail', 'Fewer than two valid refits.'
+        elif coverage > config.loo_coverage_pass:
+            flag, reason = 'pass', None
+        else:
+            flag = 'fail' if coverage < config.loo_coverage_fail else 'warn'
+            reason = f'LOO coverage is {valid}/{total} ({coverage:.4g}%).'
+        rows.append([label, role, value, valid, total, coverage, flag, reason])
+        if not missing.empty:
+            omissions.append(missing.reindex(columns=metadata).assign(Parameter=label))
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.concat(omissions, ignore_index=True)[empty.columns] if omissions else empty
+    return result
+
+
 def loo_robustness(fit, config):
     """Score LOO CV per parameter and limit secondary contributions to warnings."""
     columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',

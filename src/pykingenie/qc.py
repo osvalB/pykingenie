@@ -309,7 +309,7 @@ class PostFitQCConfig:
 
 @dataclass(frozen=True)
 class PostErrorQCConfig:
-    """Thresholds for surface leave-one-out (LOO) variability and RSS profile precision.
+    """Thresholds for surface leave-one-out (LOO) checks and RSS profile precision.
 
     Parameters
     ----------
@@ -323,16 +323,26 @@ class PostErrorQCConfig:
     rss_width_fail : float, optional
         Minimum ratio for a parameter failure. Default 25. Failure to reach
         the RSS threshold on either side also fails the parameter.
+    loo_coverage_pass : float, optional
+        Coverage must exceed this percentage to pass. Default 75.
+    loo_coverage_fail : float, optional
+        Coverage below this percentage fails. Default 40. A parameter with
+        fewer than two valid estimates from eligible omissions also fails.
     """
 
     loo_cv_warn: float = 30.0
     loo_cv_fail: float = 60.0
     rss_width_warn: float = 5.0
     rss_width_fail: float = 25.0
+    loo_coverage_pass: float = 75.0
+    loo_coverage_fail: float = 40.0
 
     def __post_init__(self):
         _validate_number('loo_cv_warn', self.loo_cv_warn, include_minimum=False)
         _validate_number('loo_cv_fail', self.loo_cv_fail, minimum=self.loo_cv_warn, include_minimum=False)
+        _validate_number('loo_coverage_pass', self.loo_coverage_pass, maximum=100, include_maximum=False)
+        _validate_number('loo_coverage_fail', self.loo_coverage_fail, maximum=self.loo_coverage_pass,
+                         include_maximum=False)
         _validate_number('rss_width_warn', self.rss_width_warn, minimum=1)
         _validate_number('rss_width_fail', self.rss_width_fail, minimum=self.rss_width_warn, include_minimum=False)
 
