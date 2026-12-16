@@ -382,6 +382,37 @@ def test_kinetic_profile_retries_binding_rate_bounds(required_rate, failed_facto
         assert limits == pytest.approx((ESTIMATE / crossing, ESTIMATE * crossing))
 
 
+def test_kinetic_retries_keep_signal_ratio_bounds_in_reference_and_trial_refits():
+    observed = np.zeros(20)
+    fitted = np.ones_like(observed)
+    ratio_bounds = (-0.3, 3.0)
+    reference_bounds, trial_bounds = [], []
+
+    def fit_model(initial_parameters, low_bounds, high_bounds, *, fixed_koff=False,
+                  fixed_signal_ratio=False, **kwargs):
+        params = initial_parameters.copy()
+        if fixed_koff or fixed_signal_ratio:
+            # Force every retry by pinning Smax during each profile search.
+            params[-1] = high_bounds[-1]
+            if fixed_koff:
+                trial_bounds.append((low_bounds[0], high_bounds[0]))
+            else:
+                assert ratio_bounds[0] < kwargs['signal_ratio_value'] < ratio_bounds[1]
+        else:
+            reference_bounds.append((low_bounds[1], high_bounds[1]))
+        return params, None, [fitted]
+
+    diagnostics = {}
+    _kinetic_ci95(
+        fit_model, ([observed],), ([fitted],), (None,),
+        [2.0, 1.2, 5.0], [0.25, ratio_bounds[0], 1.0], [6.0, ratio_bounds[1], 10.0],
+        {'koff': 0, 'signal_ratio': 1}, linear_profiles=('signal_ratio',), diagnostics=diagnostics,
+    )
+    assert diagnostics['koff'].factors == diagnostics['signal_ratio'].factors == [1, 5, 50, 1000]
+    assert reference_bounds == [ratio_bounds] * 6
+    assert trial_bounds == [ratio_bounds] * 4
+
+
 def test_kinetic_retry_keeps_the_physical_limit_on_a_nuisance_fraction():
     observed = np.zeros(10)
     fitted = np.ones_like(observed)

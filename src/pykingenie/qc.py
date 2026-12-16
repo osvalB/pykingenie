@@ -276,6 +276,10 @@ class PostFitQCConfig:
     dissociation_fraction_threshold : float
         The highest dose must lose more than this fraction of its dissociation
         start signal to clear the upper-limit warning. Default is ``0.05`` (5%).
+    signal_ratio_warn_threshold_percent : float
+        Warn when the fitted induced complex signal amplitude differs from the
+        intermediate complex amplitude by more than this percentage. Default
+        is ``20.0`` percent. Must be finite and nonnegative.
     """
 
     bounds_relative_tolerance: float = 0.01
@@ -285,6 +289,7 @@ class PostFitQCConfig:
     rmse_min_signal_to_noise: float = 20.0
     rmse_min_flagged_curve_fraction: float = 0.5
     dissociation_fraction_threshold: float = 0.05
+    signal_ratio_warn_threshold_percent: float = 20.0
 
     def __post_init__(self):
         """Validate thresholds for the parameter, RMSE, and dissociation checks.
@@ -310,6 +315,7 @@ class PostFitQCConfig:
                          maximum=1, include_minimum=False)
         _validate_number('dissociation_fraction_threshold', self.dissociation_fraction_threshold,
                          maximum=1, include_minimum=False, include_maximum=False)
+        _validate_number('signal_ratio_warn_threshold_percent', self.signal_ratio_warn_threshold_percent)
 
 
 @dataclass(frozen=True)

@@ -91,6 +91,8 @@ def test_analyzers_created_before_configs_use_defaults():
     (PostFitQCConfig, 'rmse_fail_threshold_percent', 4),
     (PostFitQCConfig, 'rmse_min_flagged_curve_fraction', 0),
     (PostFitQCConfig, 'dissociation_fraction_threshold', 1),
+    (PostFitQCConfig, 'signal_ratio_warn_threshold_percent', -1),
+    (PostFitQCConfig, 'signal_ratio_warn_threshold_percent', np.nan),
 ])
 def test_config_rejects_invalid_values(kind, field, value):
     with pytest.raises(ValueError, match=field):
@@ -190,13 +192,16 @@ def test_association_noise_cutoffs_are_independent():
     assert analyzer.classify_fittings()['sample']['flags'] == ['steady_state_blocked', 'kinetics_blocked']
 
 
-def fitted_example(errors, *, single_cycle=False, kd=5):
+def fitted_example(errors, *, single_cycle=False, kd=5, signal_ratio=None):
     disso = np.linspace(100, 90, len(TIME))
     fit = surface_fit([ASSOCIATION] * len(errors), [disso] * len(errors), single_cycle=single_cycle)
     fit.signal_assoc_fit = [ASSOCIATION - err for err in errors]
     fit.signal_disso_fit = [disso] * len(errors)
+    bounds = [('Kd', kd, 1, 100)]
+    if signal_ratio is not None:
+        bounds.append(('Signal ratio (AL/ALint)', signal_ratio, 0.1, 10))
     fit.fit_params_kinetics_bounds = pd.DataFrame(
-        [('Kd', kd, 1, 100)], columns=['Parameter', 'Value', 'Lower bound', 'Upper bound'],
+        bounds, columns=['Parameter', 'Value', 'Lower bound', 'Upper bound'],
     )
     return fit
 
@@ -228,6 +233,41 @@ def test_configured_bounds_and_dissociation_fraction_change_postfit_verdict():
     analyzer.set_postfit_qc(dissociation_fraction_threshold=0.2)
     assert analyzer.classify_kinetics_fits()['sample']['flag'] == 'warn'
     assert analyzer.check_dissociation_fraction(threshold=0.05)['sample']['flag'] == 'pass'
+
+
+@pytest.mark.parametrize('ratio, expected', [
+    (0.79, 'warn'), (0.8, 'pass'), (1.0, 'pass'), (1.2, 'pass'), (1.21, 'warn'),
+])
+def test_induced_fit_signal_ratio_warning(ratio, expected):
+    analyzer = with_fit(fitted_example([0], signal_ratio=ratio))
+    verdict = analyzer.classify_kinetics_fits()['sample']
+    assert verdict['flag'] == expected
+    if expected == 'warn':
+        assert 'signal ratio' in verdict['reasons'][0]
+        assert '20%' in verdict['reasons'][0]
+        assert str(ratio) in verdict['reasons'][0]
+
+
+@pytest.mark.parametrize('threshold, lower, upper', [(17.1, 0.829, 1.171), (17.4, 0.826, 1.174)])
+def test_signal_ratio_warns_only_beyond_decimal_endpoints(threshold, lower, upper):
+    config = PostFitQCConfig(signal_ratio_warn_threshold_percent=threshold)
+    for ratio, expected in [(lower, 'pass'), (upper, 'pass'),
+                            (np.nextafter(lower, -np.inf), 'warn'),
+                            (np.nextafter(upper, np.inf), 'warn')]:
+        analyzer = with_fit(fitted_example([0], signal_ratio=ratio), postfit_qc=config)
+        assert analyzer.classify_kinetics_fits()['sample']['flag'] == expected
+
+
+@pytest.mark.parametrize('ratio, threshold', [(1.1, 10), (0.82, 18)])
+def test_signal_ratio_custom_threshold_and_failure_priority(ratio, threshold):
+    fit = fitted_example([0], kd=1, signal_ratio=ratio)
+    analyzer = with_fit(fit, postfit_qc=PostFitQCConfig(signal_ratio_warn_threshold_percent=threshold))
+    assert analyzer.classify_kinetics_fits()['sample']['reasons'] == ['at a fitting bound: Kd']
+    analyzer.set_postfit_qc(signal_ratio_warn_threshold_percent=9)
+    verdict = analyzer.classify_kinetics_fits()['sample']
+    assert verdict['flag'] == 'fail'
+    assert verdict['reasons'][0] == 'at a fitting bound: Kd'
+    assert '9%' in verdict['reasons'][1]
 
 
 def test_fast_decay_loss_and_slow_phase_requirements_can_be_changed():

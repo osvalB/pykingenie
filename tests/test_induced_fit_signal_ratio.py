@@ -168,6 +168,22 @@ def test_fitter_custom_ratio_bounds_excluding_one():
                                RATES, rtol=0.05)
 
 
+def test_submission_warns_only_for_active_fitted_ratio():
+    fitter = _noisy_fitter(1.8)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'sample')
+    assert analyzer.submit_kinetics_fitting(
+        fitting_model='one_to_one_if', shared_smax=True, fit_signal_ratio=True,
+        compute_k_obs=False, force=True,
+    ) == ([fitter], [])
+    verdict = analyzer.postfit_qc_results['sample']
+    assert verdict['flag'] == 'warn'
+    assert 'signal ratio' in verdict['reasons'][0]
+
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=False)
+    assert not any('signal ratio' in reason for reason in analyzer.classify_kinetics_fits()['sample']['reasons'])
+
+
 def test_global_fit_with_ratio_and_fitted_t0():
     """The ratio comes before the t0 values in the parameter vector."""
     kon, koff, kc, krev = RATES
@@ -328,6 +344,19 @@ def test_single_cycle_fitter_recovers_signal_ratio(ratio, seed):
 
     np.testing.assert_allclose([fitter.k_on, fitter.k_off, fitter.k_c, fitter.k_rev], RATES, rtol=0.05)
     assert fitter.signal_ratio == pytest.approx(ratio, rel=0.02)
+    assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
+
+
+@pytest.mark.parametrize("seed", [0, 14, 40])
+def test_single_cycle_fit_with_ratio_bounds_excluding_one(seed):
+    """The first converged start can pin the ratio and overestimate k_rev."""
+    fitter = _single_cycle_fitter(1.8, seed)
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=True,
+                                          signal_ratio_bounds=(1.6, 2.0))
+
+    assert (fitter.low_bounds[4], fitter.high_bounds[4]) == (1.6, 2.0)
+    assert fitter.signal_ratio == pytest.approx(1.8, rel=0.02)
+    np.testing.assert_allclose(fitter.params[:4], RATES, rtol=0.05)
     assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
 
 

@@ -3680,6 +3680,10 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         diagnostic = profiles[name]
         free = np.arange(len(params)) != index
         bounds = (low_bounds[index], high_bounds[index])
+        # The induced-fit ratio retains its fit bounds even as a nuisance parameter.
+        keep_bounds = ~free
+        if 'signal_ratio' in profile_indices:
+            keep_bounds[profile_indices['signal_ratio']] = True
         reference = params
         best_rss = original_rss
         factors = _KOFF_CI_FACTORS if name in ('koff', 'koff1', 'koff2') else _KD_CI_FACTORS
@@ -3687,7 +3691,8 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         for factor in _KINETIC_BOUND_FACTORS:
             diagnostic.factors.append(factor)
             lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
-            lower[index], upper[index] = bounds
+            lower[keep_bounds] = low_bounds[keep_bounds]
+            upper[keep_bounds] = high_bounds[keep_bounds]
             if preserve_bounds is not None:
                 lower[preserve_bounds] = low_bounds[preserve_bounds]
                 upper[preserve_bounds] = high_bounds[preserve_bounds]

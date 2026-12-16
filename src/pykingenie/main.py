@@ -2,6 +2,7 @@
 
 from copy import copy
 from dataclasses import replace
+from fractions import Fraction
 from typing import Literal
 import warnings
 
@@ -2113,8 +2114,9 @@ class KineticsAnalyzer:
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
-        Combines check_parameter_bounds, check_kinetics_fit_rmse and
-        check_dissociation_fraction using the analyzer's postfit_qc configuration.
+        Combines check_parameter_bounds, check_kinetics_fit_rmse,
+        check_dissociation_fraction and the induced-fit signal ratio warning
+        using the analyzer's postfit_qc configuration.
         Kinetic submissions call this method for successful surface fits. Call
         it directly to evaluate active fits. Returns an empty dictionary when
         post-fit QC is disabled. See :ref:`surface-postfit-qc` for the default
@@ -2154,7 +2156,8 @@ class KineticsAnalyzer:
             fraction = fractions[name]
             upper_limit = fit.signal_disso_fit is not None and fraction['flag'] == 'warn'
 
-            near = bounds[name]['parameters'].dropna(subset='Near bound')
+            fitted = bounds[name]['parameters']
+            near = fitted.dropna(subset='Near bound')
             fails = _bound_failures(self.fittings[name], near, upper_limit=upper_limit)
             for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
                 if len(parameters):
@@ -2190,6 +2193,18 @@ class KineticsAnalyzer:
                 if _dissociation_fraction_flag(fraction['curves'].iloc[indices]) == 'warn':
                     warn.append('k_off may only be an upper limit because the highest fitted '
                                 'concentration barely dissociates')
+
+            # Only variable-signal induced fits have this row in the active fit.
+            ratios = fitted.loc[fitted['Parameter'] == 'Signal ratio (AL/ALint)', 'Value']
+            if not ratios.empty:
+                ratio = ratios.iloc[0]
+                threshold = config.signal_ratio_warn_threshold_percent
+                # Form both endpoints exactly from the entered percentage
+                # before rounding to float, so e.g. 0.829 passes at 17.1%.
+                delta = Fraction(str(threshold)) / 100
+                if ratio < float(1 - delta) or ratio > float(1 + delta):
+                    warn.append(f'the fitted signal ratio (AL/ALint = {ratio:g}) implies a signal amplitude '
+                                f'difference of more than {threshold:g}% between the induced and intermediate complexes')
 
             results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
 
