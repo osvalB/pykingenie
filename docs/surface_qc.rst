@@ -367,8 +367,15 @@ the analyzer checks the inputs against those used for the active fit. For
 example, editing a concentration from 0.05 to 0.005 µM raises a
 ``ValueError`` when exporting predictions. The error identifies the affected
 sample. Restore the original inputs or refit the edited data. This check
-also covers signals, time points, trimming, Smax groups, cycle assignments
-and recorded phase transitions. Display names can change freely.
+also covers signals, time points, trimming, Smax groups, cycle assignments,
+recorded phase transitions and the traces with an estimated initial state.
+Trace index zero identifies the first curve. Equivalent NumPy arrays of
+trace indices or cycle labels are accepted. Display names can change freely.
+
+For a dissociation-only fit, the stored signals and times must match the
+original observations within the fitted time limit. If those stored arrays
+are edited, restore the intact saved fit or refit before reporting results.
+Switching models leaves the original snapshot available for recovery.
 
 Raw exports and pre-fit QC use the current data. Previously computed
 ``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.

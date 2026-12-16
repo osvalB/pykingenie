@@ -49,7 +49,8 @@ from .utils.processing      import (
 from .utils.math import get_desired_rss, get_rss, correlation_from_covariance
 from .utils.signal_surface import one_site_dissociation_analytical
 
-from .fitter import KineticsFitterGeneral, store_fit_result, update_fit_result
+from .utils.fit_results import dissociation_window
+from .fitter import KineticsFitterGeneral, _StaleFitError, store_fit_result, update_fit_result
 from .qc import _DEFAULT_POSTFIT_QC
 
 
@@ -431,7 +432,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 options['cycle_transitions'] = self.cycle_transitions
             return options
 
-        options = {'cycle_id': self.cycle_id[:omitted] + self.cycle_id[omitted + 1:]}
+        cycles = tuple(self.cycle_id)
+        options = {'cycle_id': cycles[:omitted] + cycles[omitted + 1:]}
         if self.cycle_transitions is not None:
             transitions = list(self.cycle_transitions)
             del transitions[omitted]
@@ -534,7 +536,7 @@ class KineticsFitter(KineticsFitterGeneral):
               step has fewer than 2 points or its start signal is not positive.
         """
         # A dissociation-only fit can supply a saved, time-limited window.
-        if self.active_fit_result is not None and hasattr(self, 'disso_lst_subset'):
+        if self.active_fit_result is not None and self.fit_model == 'one_site_dissociation':
             self.validate_fit_result()
         signals = getattr(self, 'disso_lst_subset', self.disso_lst)
         signals = [] if signals is None else signals
@@ -696,7 +698,7 @@ class KineticsFitter(KineticsFitterGeneral):
             Sets fit_params_kinetics_correlation or fit_params_ss_correlation.
         """
         # This function is AI generated and reviewed by a human (PR #19).
-        if kind == 'kinetics' and self.initial_state_traces and len(labels) < len(cov):
+        if kind == 'kinetics' and len(self.initial_state_traces) and len(labels) < len(cov):
             width = (len(cov) - len(labels)) // len(self.initial_state_traces)
             labels += [f'Initial state {state + 1} (curve {trace + 1})'
                        for trace in self.initial_state_traces for state in range(width)]
@@ -1388,6 +1390,28 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return None
 
+    def _validate_fit_data(self, state, current_fingerprint=None):
+        """Check detached dissociation arrays against the original fitted window."""
+        super()._validate_fit_data(state, current_fingerprint)
+        if state.get('fit_model') != 'one_site_dissociation':
+            return
+
+        signals = state.get('disso_lst_subset')
+        times = state.get('time_disso_lst_subset')
+        limit = state['fit_settings']['time_limit']
+        if limit <= 0 and signals is self.disso_lst and times is self.time_disso_lst:
+            return
+        if (signals is None or times is None or len(signals) != len(self.disso_lst)
+                or len(times) != len(self.time_disso_lst)):
+            raise _StaleFitError('Incomplete dissociation window. Restore the result or refit.')
+
+        for signal, time, saved_signal, saved_time in zip(
+                self.disso_lst, self.time_disso_lst, signals, times, strict=True):
+            y, t = dissociation_window(signal, time, limit)
+            if not (np.array_equal(t, saved_time, equal_nan=True)
+                    and np.array_equal(y, saved_signal, equal_nan=True)):
+                raise _StaleFitError('The dissociation window has changed. Restore the result or refit.')
+
     def _dissociation_fit_data(self):
         """Slice each trace so its fitted amplitude refers to its first retained sample."""
         times = self.time_disso_lst_subset
@@ -1458,10 +1482,9 @@ class KineticsFitter(KineticsFitterGeneral):
         if time_limit > 0:
             self.disso_lst_subset, self.time_disso_lst_subset = [], []
             for signal, time in zip(self.disso_lst, self.time_disso_lst):
-                time = np.asarray(time)
-                within_limit = time < time.min() + time_limit if time.size else slice(None)
-                self.disso_lst_subset.append(np.asarray(signal)[within_limit])
-                self.time_disso_lst_subset.append(time[within_limit])
+                y, t = dissociation_window(signal, time, time_limit)
+                self.disso_lst_subset.append(y)
+                self.time_disso_lst_subset.append(t)
 
         indices, signals, times, _, delays = self._dissociation_fit_data()
         if not _has_distinct_dissociation_times(times):
