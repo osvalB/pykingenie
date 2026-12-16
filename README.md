@@ -41,6 +41,8 @@ Delimited readers detect commas, semicolons, and tabs. The two SPR text readers 
 
 This example uses the bundled single-cycle simulation. For experimental data, review the selected curves and concentrations and apply any alignment or reference subtraction before generating fits. [Octet preprocessing example](notebooks/9_octet_example_one_site_induced_fit_linked_rmax.ipynb)
 
+For parallel single-cycle kinetics (MSCK) in a KinGenie CSV, use the same workflow with `shared_smax=True`. Each distinct `Smax` identifies one ligand density. The fit shares kinetic rates across densities and estimates one capacity per density. The `Smax` and `Smax_ID` columns in `combined_ligand_conc_df` show which injections belong together. Include the same cycle numbers for every density, with a positive analyte concentration during association and zero during the wash.
+
 ```python
 from pykingenie import KineticsAnalyzer, plot_association_dissociation
 
