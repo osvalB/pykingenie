@@ -3534,9 +3534,9 @@ class KineticsFitter(KineticsFitterGeneral):
             ratio = params[3] / params[2] if params[2] else np.nan
             yield '(Derived) Kd2 [signal]', 'secondary', ratio
 
-    def _rss_to_loo_labels(self):
-        """Match RSS rows to the original parameter labels in the LOO tables."""
-        if self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
+    def _rss_summary_labels(self, *, has_loo):
+        """Preserve saved site identities and match Ktr labels when both methods ran."""
+        if has_loo and self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
             return {_ktr_column(g, rss=True): _ktr_column(g) for g in set(self.smax_id)}
         if (self.model == 'two_site_heterogeneous_ligand_association_and_dissociation'
                 and self.params[0] > self.params[2]):
