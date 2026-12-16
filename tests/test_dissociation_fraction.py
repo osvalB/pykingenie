@@ -102,3 +102,62 @@ def test_invalid_threshold():
     for threshold in (0, 1, -0.1, np.nan):
         with pytest.raises(ValueError, match="threshold must be"):
             KineticsAnalyzer().check_dissociation_fraction(threshold=threshold)
+
+
+# Added with AI assistance.
+def _dissociation_fit(wash_times, doses, time_limit=0):
+    """Fit a common decay with a 5 s trim and a measurable association span."""
+    assoc = 1 - np.exp(-0.1 * TIME)
+    signals = [np.exp(-0.02 * t) for t in wash_times]
+    fit = KineticsFitter([TIME] * len(doses), [assoc] * len(doses), doses,
+                         wash_times, signals, trim_time=5)
+    kinetics = analyzer(sample=fit)
+    if time_limit:
+        fit.fit_one_site_dissociation(time_limit=time_limit)
+    else:
+        good, bad = kinetics.submit_kinetics_fitting(fitting_region="dissociation", force=True)
+        assert good == [fit] and not bad
+    return kinetics
+
+
+@pytest.mark.parametrize("time_limit", [0, 6])
+def test_skipped_highest_dose_cannot_hide_weak_decay(time_limit):
+    short = np.arange(60) / 10
+    skipped = np.array([0., 1., 6., 9.]) if time_limit else np.arange(4.)
+    # The highest dose is in the middle. Only the 0.35 µM wash decides the warning.
+    kinetics = _dissociation_fit([TIME, skipped, short], [0.10, 1.40, 0.35], time_limit)
+    fit = kinetics.fittings["sample"]
+    fractions = kinetics.check_dissociation_fraction()["sample"]
+    assert fractions["flag"] == "not_evaluated"
+    assert np.isnan(fractions["curves"]["Dissociated fraction"].iloc[1])
+    assert 0.005 < fractions["curves"]["Dissociated fraction"].iloc[2] < 0.05
+    verdict = kinetics.classify_kinetics_fits()["sample"]
+    assert verdict["flag"] == "warn"
+    assert len(verdict["reasons"]) == 1 and "highest fitted concentration" in verdict["reasons"][0]
+    if not time_limit:
+        assert kinetics.postfit_qc_results["sample"] == verdict
+
+    kinetics.set_postfit_qc(dissociation_fraction_threshold=0.005)
+    assert kinetics.classify_kinetics_fits()["sample"]["flag"] == "pass"
+    assert fit.k_off == pytest.approx(0.02)
+
+
+def test_weak_decay_at_highest_fitted_dose_preserves_bound_failure():
+    kinetics = _dissociation_fit([np.arange(60) / 10, np.arange(4.)], [0.35, 1.40])
+    bounds = kinetics.fittings["sample"].fit_params_kinetics_bounds
+    bounds.loc[0, "Lower bound"] = bounds.loc[0, "Value"]
+    verdict = kinetics.classify_kinetics_fits()["sample"]
+    assert verdict["flag"] == "fail"
+    assert verdict["reasons"][0] == "at a fitting bound: k_off"
+    assert "highest fitted concentration" in verdict["reasons"][1]
+
+
+def test_skipped_highest_dose_respects_replicates_and_missing_fractions():
+    short = np.arange(60) / 10
+    skipped = np.arange(4.)
+    # One measurable replicate at the highest fitted dose is enough.
+    kinetics = _dissociation_fit([short, TIME, skipped], [0.35, 0.35, 1.40])
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
+    # One fitted point at 0.35 µM cannot establish a fraction. Do not use 0.10 µM instead.
+    kinetics = _dissociation_fit([short, np.arange(6.), skipped], [0.10, 0.35, 1.40])
+    assert kinetics.postfit_qc_results["sample"]["flag"] == "pass"
