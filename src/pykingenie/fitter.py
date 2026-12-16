@@ -113,7 +113,7 @@ class KineticsFitterGeneral:
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
-        'fit_data_fingerprint', 'fit_parameter_count',
+        'fit_data_fingerprint', 'fit_parameter_count', '_one_site_traces',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
