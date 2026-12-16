@@ -1960,8 +1960,8 @@ class KineticsFitter(KineticsFitterGeneral):
         Raises
         ------
         ValueError
-            If a standard 1:1 fit has no retained post-switch dissociation
-            sample and fails the association-only sampling requirements.
+            If the retained samples of a standard 1:1 fit cannot separate
+            Kd and k_off from each other or from Smax.
         """
         # This function contains AI-generated changes (PR #19).
         # Edited with AI assistance and reviewed by a human in PR #18: grid of starting points for the mass-transport fit.

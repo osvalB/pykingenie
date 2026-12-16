@@ -5,6 +5,7 @@ import pytest
 
 from pykingenie import KineticsAnalyzer
 from pykingenie.utils.fitting_surface import fit_one_site_assoc_and_disso
+from pykingenie.utils.signal_surface import one_site_association_analytical
 from .test_association_identifiability import KD, KOFF, SMAX, series
 
 
@@ -114,3 +115,46 @@ def test_joint_fixed_rate_refits_do_not_require_two_doses(fixed):
         fitter.disso_lst, fitter.time_disso_lst, [0.1, 8.0], [1e-6, 1.0], [10.0, 100.0],
         **options)
     np.testing.assert_allclose(params, [KOFF if fixed == "Kd" else KD, SMAX])
+
+
+@pytest.mark.parametrize("doses, groups, shared", [
+    ([0.1, 0.3, 0.6, 1.2], [0, 0, 0, 0], False),
+    ([0.1, 0.3], [0, 1], True),
+    ([0.5, 0.5], [0, 0], True),
+    ([0.5], [0], True),
+])
+def test_decay_alone_cannot_resolve_kd_per_independent_scale(doses, groups, shared):
+    fitter = series(doses, smax_id=groups, gap=180, trim_time=61)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "sample")
+    with pytest.warns(UserWarning, match="sample: .*Kd.*Smax"):
+        assert analyzer.submit_kinetics_fitting(shared_smax=shared, force=True) == ([], [fitter])
+    assert fitter.params is None and not fitter.fit_results
+    fitter.fit_one_site_dissociation()
+    assert fitter.k_off == pytest.approx(KOFF, rel=1e-4)
+
+
+def test_joint_loo_checks_each_retained_scale_after_trimming():
+    fitter = series([0.1, 0.3, 1.0], gap=180, trim_time=61)
+    # Only the last trace retains association measurements.
+    fitter.time_assoc_lst[2] *= 2
+    fitter.time_disso_lst[2] += 60
+    fitter.assoc_lst[2] = one_site_association_analytical(
+        fitter.time_assoc_lst[2], 0., SMAX, KOFF, KD, fitter.lig_conc_lst[2])
+    fitter.disso_lst[2] = fitter.assoc_lst[2][-1] * np.exp(-KOFF * (fitter.time_disso_lst[2] - 120))
+    fitter.fit_one_site_assoc_and_disso(shared_smax=False, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=1e-4)
+    np.testing.assert_allclose(fitter.Kd_loo, [KD, KD], rtol=1e-4)
+
+
+def test_distinct_doses_with_shared_scale_can_resolve_kd_from_decay_amplitudes():
+    fitter = series([0.1, 0.3, 1.0], gap=180, trim_time=61)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=1e-4)
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * 3, rtol=1e-4)
+
+
+def test_sck_carryover_with_shared_scale_keeps_repeated_endpoints_informative():
+    fitter = series([0.3] * 3, gap=90, trim_time=61, linked=True)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=1e-4)
