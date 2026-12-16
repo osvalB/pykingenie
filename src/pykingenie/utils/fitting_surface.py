@@ -131,7 +131,8 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     assoc_signal_lst : list
         List of association signal arrays.
     time_limit : float, optional
-        Time limit to consider for the fit, default is 30 seconds.
+        Duration from the first retained sample, default is 30 seconds.
+        The starting response still refers to the original phase boundary.
     mask_lst : list, optional
         Boolean array per trace, True for the points to use (see trim_masks).
         The exponential is still extrapolated to the first time point. Default
@@ -148,26 +149,38 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
     if mask_lst is None:
         mask_lst = [None] * len(assoc_time_lst)
 
-    for t,y,mask in zip(assoc_time_lst,assoc_signal_lst,mask_lst):
+    for t, y, mask in zip(assoc_time_lst, assoc_signal_lst, mask_lst):
+        t = np.asarray(t)
+        t = t - t[:1]
+        y = np.asarray(y)
+        if mask is not None:
+            y, t = y[mask], t[mask]
+        if not len(t):
+            # A fully masked step has no measured start. A later restart
+            # can still supply the next observed response during LOO.
+            s0s.append(np.nan)
+            continue
+
+        # The fit window starts at the first usable reading. Keep elapsed
+        # time relative to the original switch for extrapolation below.
+        window = t < t[0] + time_limit
+        y, t = y[window], t[window]
+        if not len(t):
+            raise ValueError("The starting response needs a positive time window.")
+        if np.unique(t).size < 3:
+            if t[0] > 0:
+                raise ValueError("Extrapolating the starting response requires three distinct "
+                                 "retained times in the initial fit window. Reduce trim_time.")
+            s0s.append(y[0])
+            continue
 
         try:
-
-            t = t - t[0]
-            if mask is not None:
-                y, t = y[mask], t[mask]
-            y = y[t < time_limit]
-            t = t[t < time_limit]
-
-            fit_params, _, _ = fit_single_exponential_fast(y,t)
-
-            a0, a1, kobs = fit_params
-
-            # fit_single_exponential_fast starts the time at the first point it is given.
-            # Extrapolate back to the start of the step if the first points were left
-            # out (t[0] > 0); otherwise this is a0 + a1.
+            (a0, a1, kobs), _, _ = fit_single_exponential_fast(y, t)
+            # The exponential fitter sets time zero at the first supplied point.
             s0s.append(a0 + a1 * np.exp(kobs * t[0]))
-
-        except:
+        except (RuntimeError, ValueError, FloatingPointError) as error:
+            if t[0] > 0:
+                raise ValueError("Cannot extrapolate the starting response from the retained data.") from error
 
             # A fully masked SCK step has no initial observation. Its
             # successor restarts before any measured points are evaluated.

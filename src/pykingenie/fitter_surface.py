@@ -661,6 +661,20 @@ class KineticsFitter(KineticsFitterGeneral):
             options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
             options.update(self._phase_switch_options(omitted))
+        elif self.initial_state_traces or (self.is_single_cycle and self.cycle_id is not None):
+            # Without a wash clock we can estimate the start from the retained
+            # association, but cannot propagate the previous response. Determine
+            # which starts need estimates before dropping an injection for LOO.
+            traces = set(self.initial_state_traces)
+            if self.is_single_cycle:
+                empty, _ = association_state_flags(
+                    self.time_assoc_lst, [()] * len(self.time_assoc_lst), self.cycle_id)
+                traces.update(np.flatnonzero(~empty))
+            if omitted is not None:
+                traces = {i - (i > omitted) for i in traces if i != omitted}
+            options.update(disso_time_lst=[()] * len(time_assoc_lst),
+                           cycle_id=(None,) * len(time_assoc_lst),
+                           guess_s0_at=tuple(sorted(traces)))
         return options
 
     @staticmethod

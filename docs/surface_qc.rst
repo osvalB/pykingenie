@@ -98,7 +98,11 @@ The washes determine how much response carries over to each following
 injection. Only association responses enter the fit, its RSS profiles and
 leave-one-out refits. If one wash has no timestamps, the next starting
 signal is estimated from its association. Without any dissociation
-timeline each association starts from zero.
+timeline each independent association starts from zero by default.
+The fitter estimates the starting signal from the retained association
+for traces marked by ``initial_state_traces`` and for later injections
+in the same explicit cycle. The fit, RSS profiles and leave-one-out refits
+use the same rule.
 
 .. _surface-prefit-qc:
 
