@@ -1202,6 +1202,8 @@ class KineticsAnalyzer:
         A sufficiently sampled SCK pair can use carryover across a dissociation.
         With separate Smax values, one retained point after the wash cannot
         distinguish the new amplitude from the remaining response.
+        The same rules apply to joint ``one_to_one`` fits when no retained
+        dissociation observation measures decay after the modeled switch.
         If the requirement fails, the fitter is returned in the failed list
         with a warning. It still gets per-trace ``k_obs`` when requested.
 

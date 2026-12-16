@@ -55,8 +55,9 @@ def store_fit_result(model, **variants):
             self._fit_in_progress = True
             try:
                 self._clear_active_fit_state()
-                value = method(self, *args, **kwargs)
+                # Let nested initializers distinguish their seed from the requested fit.
                 self.fit_model = key
+                value = method(self, *args, **kwargs)
                 self.fit_settings = copy.deepcopy(settings)
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:

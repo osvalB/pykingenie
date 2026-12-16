@@ -387,7 +387,14 @@ add no new dose or time information.
   Smax, samples at 60 s for doses of 0.3, 0.1 + 0.2 and 1.0 µM supply
   only two distinct pairs. The same rule applies to each refit.
 
-A single curve can still support a joint association and dissociation fit.
+A single curve can support a **joint 1:1 fit** if the fit retains a
+dissociation sample strictly after the modeled switch. The elapsed time
+includes any recorded delay to the first dissociation sample. A sample at
+the switch itself measures only the association endpoint. A blank starting
+empty contributes no decay information. If no curve supplies a post-switch
+measurement of a potentially bound state, the joint fit and each
+leave-one-out refit must meet the association-only requirements. This
+applies when Kd and k_off are both free.
 
 The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
 same dose. The tolerance is eight times double-precision machine epsilon
@@ -423,9 +430,10 @@ If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
 per-curve observed rates remain available in ``fitter.k_obs``. A valid
 steady-state result stays active. Its saved snapshot excludes these
-standalone rates. Direct calls to ``fit_one_site_association()`` raise
-``ValueError``. Use ``fit_single_exponentials()`` to estimate the observed
-rates separately.
+standalone rates. Direct calls
+to ``fit_one_site_association()`` or ``fit_one_site_assoc_and_disso()``
+raise ``ValueError``. Use
+``fit_single_exponentials()`` to estimate the observed rates separately.
 
 Leave-one-out uncertainty for surface kinetics
 ----------------------------------------------
