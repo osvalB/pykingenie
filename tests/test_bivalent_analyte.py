@@ -172,6 +172,8 @@ def test_small_local_rmax_recovers_bivalent_rates_and_profile_intervals():
 
     _assert_recovered(fitter)
     np.testing.assert_allclose(fitter.Smax, rmax_values, rtol=0.02)
+    assert np.isfinite(fitter.fit_params_kinetics_error['Rmax']).all()
+    assert np.isfinite(fitter.fit_params_kinetics_correlation.to_numpy()).all()
     rmax_start = np.asarray(fitter.p0[4:])
     np.testing.assert_allclose(fitter.low_bounds[4:], np.finfo(float).eps * rmax_start)
     np.testing.assert_allclose(fitter.high_bounds[4:], 10 * rmax_start)
@@ -182,6 +184,51 @@ def test_small_local_rmax_recovers_bivalent_rates_and_profile_intervals():
     assert np.isfinite(ci[['95% CI lower', '95% CI upper']]).all().all()
     assert (ci['95% CI lower'] < estimates).all()
     assert (ci['95% CI upper'] > estimates).all()
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize('profile', [False, True])
+def test_unresolved_local_rmax_masks_only_its_own_covariance(profile, monkeypatch):
+    import pykingenie.utils.fitting_surface as surface
+
+    capacities = [1e-14, 40., 40., 40.]
+    ta, assoc, td, disso = _simulate(rmax_values=capacities)
+    # Opposite errors at the same time give nonzero RSS without favoring a t0 shift.
+    ta[1] = np.r_[ta[1][0], ta[1]]
+    assoc[1] = np.r_[-0.001, 0.001, assoc[1][1:]]
+    rates = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2']]
+    options = {}
+    if profile:
+        # Holding the second-arm ratio removes kd2. Two fitted t0s precede
+        # Rmax and the unobservable initial state of trace 0 follows it.
+        options = dict(Kd2_value=rates[3] / rates[2], fixed_t0=False, fit_initial_state_at=0)
+        rates = rates[:3] + [0., 0.]
+    p0 = rates + capacities
+    lower = [1e-16 if x else -0.1 for x in p0]
+
+    def fit():
+        return fit_bivalent_analyte_assoc_and_disso(
+            assoc, ta, CONCS, disso, td, p0, lower, [100.] * len(p0),
+            smax_idx=[0, 0, 1, 1], shared_smax=False, **options,
+        )
+
+    # Compare against the same fit using the original SciPy covariance.
+    original = surface.curve_fit_log_scale
+
+    def without_mask(*args, local_smax=None, **kwargs):
+        return original(*args, **kwargs)
+
+    params, cov, *_ = fit()
+    monkeypatch.setattr(surface, 'curve_fit_log_scale', without_mask)
+    reference, expected, *_ = fit()
+    np.testing.assert_array_equal(params, reference)
+    assert len(params) == len(p0) + (2 if profile else 0)
+    unresolved = len(rates)
+    assert 0 < params[unresolved] < 1e-12
+    assert np.isfinite(expected).all()
+    assert (np.diag(expected)[unresolved + 1:unresolved + 4] > 0).all()
+    expected[unresolved, :] = expected[:, unresolved] = np.nan
+    np.testing.assert_array_equal(cov, expected)
 
 
 def test_fit_shared_t0_without_steady_state():
