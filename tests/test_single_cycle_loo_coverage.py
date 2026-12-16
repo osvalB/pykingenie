@@ -121,6 +121,11 @@ def test_single_cycle_loo_covers_true_parameters(case):
     assert details["Status"].eq("success").all()
     assert details["Injection_concentration_micromolar"].tolist() == CONCENTRATIONS
     fitted_parameters = fitter.fit_params_kinetics.iloc[0]
+    result = analyzer.check_loo_robustness()[case]
+    assert result["flag"] == "pass"
+    qc = result["parameters"].set_index("Parameter")
+    excluded = {"fraction_site1", "Signal ratio (AL/ALint)"}
+    assert set(qc.index) == set(fitter.df_fit_loo.columns) - excluded
 
     for label, truth in spec['expected'].items():
         fitted = float(fitted_parameters[label])
@@ -137,6 +142,12 @@ def test_single_cycle_loo_covers_true_parameters(case):
             np.testing.assert_allclose(estimates, truth, rtol=tolerance, err_msg=label)
             mean = getattr(fitter, f'{name}_loo_mean')
             sd = getattr(fitter, f'{name}_loo_std')
+
+        if label not in excluded:
+            column = "Ktr [signal/(µM·s)] - Replicate 0" if label == "Ktr" else label
+            assert qc.at[column, "Full fit"] == pytest.approx(fitted)
+            assert qc.at[column, "CV (%)"] == pytest.approx(100 * sd / abs(mean))
+            assert qc.at[column, "Valid refits"] == len(CONCENTRATIONS)
 
         lower, upper = mean - LOO_WIDTH * sd, mean + LOO_WIDTH * sd
         result = (

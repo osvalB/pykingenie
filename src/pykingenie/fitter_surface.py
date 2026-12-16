@@ -236,16 +236,22 @@ class _LOORefits:
         self.fitter.df_fit_loo_details = details.astype({label: float for label in parameters})
 
 
-def _loo_summary(estimates, informative=None):
-    """Return the mean, SD and table entry for one parameter or one Ktr group."""
+def _loo_statistics(estimates, informative=None):
+    """Count and summarize finite, informative estimates of one parameter."""
     values = np.asarray(estimates, dtype=float)
     if informative is not None:
         values = values[np.asarray(informative, dtype=bool)]
     values = values[np.isfinite(values)]
     if values.size < 2:
-        return np.nan, np.nan, np.nan
-    mean, std = np.mean(values), np.std(values)
-    return mean, std, f'{mean:.2e} ± {std:.2e}'
+        return values.size, np.nan, np.nan
+    return values.size, np.mean(values), np.std(values)
+
+
+def _loo_summary(estimates, informative=None):
+    """Return the mean, SD and table entry for one parameter or one Ktr group."""
+    count, mean, std = _loo_statistics(estimates, informative)
+    summary = f'{mean:.2e} ± {std:.2e}' if count >= 2 else np.nan
+    return mean, std, summary
 
 
 def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None, cycle_transitions=None):
@@ -3477,6 +3483,53 @@ class KineticsFitter(KineticsFitterGeneral):
                 refits.failed(i, error)
 
         refits.store()
+
+    def _posterror_parameters(self, *, rss=False):
+        """Yield the eligible parameter labels, roles and full-fit estimates."""
+        model = self.model
+        params = self.params
+        if model == 'steady_state_two_site_heterogeneous_ligand':
+            primary, secondary = ('Kd1', 'Kd2'), ()
+        elif model.startswith('steady_state'):
+            primary = ('Kd',)
+            secondary = ('sigma',) if model == 'steady_state_two_site_cooperative' else ()
+        elif model == 'one_site_dissociation':
+            primary, secondary = ('k_off',), ()
+        elif model == 'one_site_if_assoc_and_disso':
+            primary, secondary = ('k_on', 'k_off'), ('k_c', 'k_rev')
+        elif model == 'bivalent_analyte_association_and_dissociation':
+            primary, secondary = ('Kd1', 'k_off1'), ('k_a2', 'k_d2')
+        elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
+            primary, secondary = ('Kd1', 'k_off1', 'Kd2', 'k_off2'), ()
+            if rss and params[0] > params[2]:
+                # Legacy fits can have reversed sites. RSS profiles order them by Kd.
+                params = [params[2], params[3], params[0], params[1]]
+        else:
+            primary = ('Kd', 'k_off')
+            secondary = ('sigma',) if model == 'two_site_association_and_dissociation' and self.fit_sigma else ()
+
+        for index, name in enumerate(primary + secondary):
+            role = 'primary' if name in primary else 'secondary'
+            yield _LOO_COLUMNS[name], role, params[index]
+
+        if model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            groups = len(set(self.smax_id))
+            start = 2 if self.fixed_t0 else 2 + groups
+            for group in range(groups):
+                label = f'Ktr {group + 1} [signal/(µM·s)]' if rss else _ktr_column(group)
+                yield label, 'secondary', params[start + group]
+        if rss and model == 'bivalent_analyte_association_and_dissociation':
+            # This ratio has its own constrained profile, unlike derived k_on.
+            ratio = params[3] / params[2] if params[2] else np.nan
+            yield '(Derived) Kd2 [signal]', 'secondary', ratio
+
+    def _loo_cv_inputs(self):
+        """Yield the estimates and refit statistics for each LOO parameter."""
+        details = self.df_fit_loo_details
+        # A non-finite result in a different parameter does not invalidate this one.
+        informative = details['Status'].isin(['success', 'non_finite'])
+        for label, role, value in self._posterror_parameters():
+            yield label, role, value, _loo_statistics(details[label], informative)
 
     def calc_leave_one_out_errors(self):
         """Calculate leave-one-out estimates for the currently fitted model.

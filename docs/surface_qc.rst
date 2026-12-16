@@ -442,6 +442,81 @@ The summary applies the following rules.
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
+Checking LOO robustness
+~~~~~~~~~~~~~~~~~~~~~~~
+
+After calculating LOO estimates, call ``check_loo_robustness()`` to see
+how much each fitted rate or affinity varies across omissions. The check
+reads the active surface kinetic fit's LOO details. It performs no refits
+and leaves the existing post-fit verdict unchanged.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   results = analysis.check_loo_robustness()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+The parameters table gives the full-fit value, role, number of informative
+refits, LOO mean, population standard deviation, coefficient of variation
+(CV), flag and reason. CV is 100 times the population standard deviation
+divided by the absolute mean. The default thresholds are inclusive.
+
+* Below 30% the parameter passes.
+* From 30% up to 60% the parameter warns.
+* At 60% or above the parameter fails.
+
+A primary failure fails the overall check. A primary warning or a secondary
+warning or failure gives an overall warning unless a primary parameter fails.
+For example, a 70% CV for the induced-fit conformational rate k_c gives
+that rate a failure and the overall fit a warning if k_on and k_off pass.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Model
+     - Primary
+     - Secondary
+   * - 1:1 joint or association only
+     - Kd, k_off
+     - None
+   * - Dissociation only
+     - k_off
+     - None
+   * - Mass transport
+     - Kd, k_off
+     - Each Ktr group separately
+   * - 2:1
+     - Kd, k_off
+     - Fitted sigma
+   * - Heterogeneous ligand
+     - Kd1, k_off1, Kd2, k_off2
+     - None
+   * - Induced fit
+     - k_on, k_off
+     - k_c, k_rev
+   * - Bivalent analyte
+     - Kd1, k_off1
+     - k_a2, k_d2
+
+The check excludes site fraction, signal ratio, derived quantities and
+response or timing parameters. It uses only finite, informative estimates
+for each parameter. A missing Ktr group or a non-finite estimate for another
+parameter does not invalidate the remaining values. A parameter with fewer
+than two estimates, zero mean or non-finite statistics is ``not_evaluated``.
+The overall verdict is ``not_evaluated`` if LOO details are unavailable
+or no primary parameter can be scored. Otherwise unscored parameters do
+not contribute to the verdict.
+
+Use ``PostErrorQCConfig(loo_cv_warn=30, loo_cv_fail=60)`` as the
+``posterror_qc`` argument to ``KineticsAnalyzer``, or change the settings
+on an existing analyzer with ``analysis.set_posterror_qc(loo_cv_warn=35)``.
+Both thresholds are percentages and must satisfy
+``0 < loo_cv_warn < loo_cv_fail``. Pass either setting directly to
+``check_loo_robustness()`` for a single call. When ``posterror_qc=False``,
+the check returns an empty dictionary.
+
 RSS profile diagnostics
 -----------------------
 
@@ -480,6 +555,68 @@ amplitude bounds to 50 and 1000. Physical limits still apply. An empty
 tuple means no attempt started. Status and reason describe the reported
 endpoints after retries. The diagnostics are saved with the fit and do
 not change its QC verdict.
+
+Checking RSS precision
+~~~~~~~~~~~~~~~~~~~~~~
+
+Call ``analysis.check_rss_precision()`` after fitting steady-state data or
+after calculating kinetic intervals. This reads the existing profiles of
+each active surface fit. It performs no refits and leaves both the fit
+and its post-fit verdict unchanged.
+
+.. code-block:: python
+
+   results = analysis.check_rss_precision()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+When both limits are resolved and usable, the saved estimate must be
+positive, finite and inside the interval. The check allows a relative
+tolerance of 1e-6 at either endpoint. A parameter that fails this check
+retains its reported width, even when the interval is narrow.
+
+For estimates that meet these conditions, the width is the upper 95%
+limit divided by the lower 95% limit. For example, an estimate of 4 nM
+with limits of 2 and 10 nM gives a 5-fold width and a warning. The
+default thresholds are inclusive.
+
+* ``pass`` below 5-fold
+* ``warn`` from 5-fold up to, but excluding, 25-fold
+* ``fail`` at 25-fold or above
+
+**A single ``target_not_reached`` endpoint fails the parameter.** This
+applies even when the other limit is resolved, discarded or unevaluated.
+A ``nuisance_bound`` gives a warning unless an endpoint missed the target.
+Numerical failures, invalid references, skipped profiles and unusable
+limits also give ``warn``. If the fit has no recorded profiles, the check
+returns ``warn`` with an empty parameter table. Width is missing when the
+two limits cannot be used together.
+
+For one-site steady-state fits, a small signal can cause the optimizer
+to stop near its starting values. When the largest absolute retained
+response across all groups is above zero and strictly below 0.0005
+signal units, the solver scales all groups by the same factor to give
+a peak magnitude of one. This preserves their relative weights and
+leaves Kd in concentration units. The fitter restores amplitudes,
+predictions and covariance to the original units. Checking a saved
+profile never reruns the fit.
+
+The primary and secondary roles follow the LOO check. Each steady-state
+Kd is primary and fitted sigma is secondary. The bivalent second-arm
+Kd2 is secondary because it has its own profile. Each Ktr group receives
+a separate verdict. Site fraction and signal ratio are excluded.
+
+A primary failure fails the overall check. Secondary failures contribute
+at most a warning. The parameter table includes the fitted value, role,
+limits, endpoint statuses, fold width, flag and reason.
+
+Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,
+with ``analysis.set_posterror_qc()``, or as one-call overrides to
+``check_rss_precision()``. Use fold ratios satisfying
+``1 <= rss_width_warn < rss_width_fail``. Changing these thresholds does
+not affect the missing-endpoint rules. When ``posterror_qc=False``, the
+check returns an empty dictionary.
 
 .. _surface-postfit-qc:
 

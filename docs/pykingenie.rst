@@ -106,6 +106,9 @@ Surface QC configuration
 .. autoclass:: pykingenie.qc.PostFitQCConfig
    :no-members:
 
+.. autoclass:: pykingenie.qc.PostErrorQCConfig
+   :no-members:
+
 pykingenie.octet module
 -----------------------
 
