@@ -1733,6 +1733,10 @@ class KineticsAnalyzer:
             if fit_params is not None:
                 self._validate_surface_result(name)
                 df = fit_params.copy()
+                # Older dissociation snapshots stored the rate without units.
+                if (isinstance(self.fittings[name], KineticsFitter)
+                        and 'k_off' in df and 'k_off [1/s]' not in df):
+                    df = df.rename(columns={'k_off': 'k_off [1/s]'})
                 df['Name'] = name
                 dfs.append(df)
 
