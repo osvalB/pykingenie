@@ -151,6 +151,10 @@ def saved_fit_residuals(fitter, state):
                 trim_time = getattr(fitter, 'trim_time', 0)
                 keep = time - time[:1] >= trim_time
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
+            if (phase == 'dissociation' and state['fit_model'] == 'one_site_dissociation'
+                    and not np.any(observed) and np.isnan(predicted).all()):
+                # All-zero retained responses have no fitted amplitude.
+                continue
             if not (np.isfinite(observed).all() and np.isfinite(predicted).all() and
                     np.isfinite(time).all()):
                 raise ValueError(f'Saved {phase} fit contains non-finite observations or predictions.')
