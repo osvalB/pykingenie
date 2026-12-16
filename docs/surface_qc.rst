@@ -17,6 +17,10 @@ Pass ``False`` for either stage at initialization or to its setter to
 disable that stage. The corresponding classification method then
 returns an empty dictionary. The rules below use the default settings.
 
+When a fit has uncertainty estimates, call ``classify_posterror_qc()``
+to review them together. See :ref:`surface-posterror-qc` for the combined
+verdict and how to inspect the underlying checks.
+
 What counts as a curve
 ----------------------
 
@@ -794,6 +798,58 @@ with ``analysis.set_posterror_qc()``, or as one-call overrides to
 ``1 <= rss_width_warn < rss_width_fail``. Changing these thresholds does
 not affect the missing-endpoint rules. When ``posterror_qc=False``, the
 check returns an empty dictionary.
+
+.. _surface-posterror-qc:
+
+Combined post-error QC
+----------------------
+
+Use ``classify_posterror_qc()`` to review the uncertainty calculations
+already recorded for each active surface fit. It runs no refits and
+leaves the pre-fit and post-fit verdicts unchanged.
+
+.. code-block:: python
+
+   results = analysis.classify_posterror_qc()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       if "loo_influence" in result["checks"]:
+           print(result["checks"]["loo_influence"]["omissions"])
+
+LOO results enable ``loo_robustness``, ``loo_coverage`` and ``loo_influence``.
+RSS profiles enable ``rss_precision``. Steady-state fits include RSS
+profiles automatically. The ``checks`` dictionary contains the full results
+from each applicable check, including its original parameter flags.
+
+The ``parameters`` table shows the parameter, role, full-fit estimate,
+individual flags and combined ``Flag``. Each Ktr group appears once. When
+both methods are present, the summary uses LOO group labels. The bivalent
+second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
+remain excluded.
+
+For kinetic heterogeneous-ligand fits, the combined table and its reasons
+use the site numbers from the saved fit, even when only RSS is available.
+Each off-rate stays paired with its Kd. The raw RSS table in
+``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
+can differ from those of an older fit.
+
+* A primary failure gives ``fail``.
+* Otherwise, any warning or secondary failure gives ``warn``. For example,
+  if Ktr fails the CV check, its ``LOO CV`` cell still reads ``fail`` and
+  its combined ``Flag`` reads ``warn``.
+* If every evaluated check passes, the verdict is ``pass``.
+* With no recorded uncertainty calculations, the fit is ``not_evaluated``.
+
+A method that has never run contributes no warning and its cells read
+``not_evaluated``. For example, an LOO-only fit can pass without RSS
+profiles. An attempted calculation with no usable results retains the
+warnings from the individual checks. Older fits with summary tables but
+no detailed diagnostics also warn.
+
+The classifier uses the current ``PostErrorQCConfig``. Re-run it after
+changing thresholds or restoring a saved fit. Passing ``posterror_qc=False``
+disables these checks and returns an empty dictionary.
 
 .. _surface-postfit-qc:
 
