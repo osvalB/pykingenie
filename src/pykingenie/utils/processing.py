@@ -3,6 +3,7 @@
 import re
 import math
 import itertools
+import warnings
 from pathlib import Path
 from os import PathLike
 
@@ -364,13 +365,32 @@ def expand_parameter_list(parameter_lst, id_list):
     expanded_parameters = [parameter_lst[i] for i in id_list]
     return expanded_parameters
 
+
 def _has_kinetic_phase(times, signals, index):
-    """Check whether this trace has both time and response samples for a phase."""
-    return all(
-        values is not None and index < len(values)
-        and values[index] is not None and len(values[index]) > 0
-        for values in (times, signals)
-    )
+    """Skip missing phases and warn if recorded samples cannot be paired."""
+    for values in (times, signals):
+        if values is None or index >= len(values) or values[index] is None:
+            return False
+
+    time_shape = np.shape(times[index])
+    signal_shape = np.shape(signals[index])
+    if 0 in time_shape or 0 in signal_shape:
+        return False
+    if len(time_shape) != 1 or time_shape != signal_shape:
+        warnings.warn(
+            f"Trace {index + 1} has unpaired time and response samples "
+            f"(shapes {time_shape} and {signal_shape}). Skipping this phase.",
+            UserWarning, stacklevel=2,
+        )
+        return False
+    return True
+
+
+def _kinetic_phase_arrays(times, signals, index):
+    """Return paired samples for QC, keeping a missing phase at its original index."""
+    if not _has_kinetic_phase(times, signals, index):
+        return np.empty(0), np.empty(0)
+    return np.asarray(times[index], dtype=float), np.asarray(signals[index], dtype=float)
 
 
 def _kinetic_trace_groups(fit):

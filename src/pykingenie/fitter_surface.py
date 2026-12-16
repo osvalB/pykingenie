@@ -44,6 +44,8 @@ from .utils.fitting_general import (
 )
 
 from .utils.processing      import (
+    _has_kinetic_phase,
+    _kinetic_phase_arrays,
     subset_data,
     concat_signal_lst,
     association_state_flags,
@@ -699,13 +701,14 @@ class KineticsFitter(KineticsFitterGeneral):
         if self.active_fit_result is not None and self.fit_model == 'one_site_dissociation':
             self.validate_fit_result()
         signals = getattr(self, 'disso_lst_subset', self.disso_lst)
-        signals = [] if signals is None else signals
         times = getattr(self, 'time_disso_lst_subset', self.time_disso_lst)
-        masks = trim_masks(times, self.trim_time) or [slice(None)] * len(signals)
 
         rows = []
-        for conc, signal, mask in zip(self.lig_conc_lst, signals, masks):
-            y = np.asarray(signal, dtype=float)[mask]
+        doses = self.lig_conc_lst if signals is not None and len(signals) else ()
+        for i, conc in enumerate(doses):
+            time, y = _kinetic_phase_arrays(times, signals, i)
+            if self.trim_time:
+                y = y[trim_masks([time], self.trim_time)[0]]
             y = y[np.isfinite(y)]
             n = min(npoints, len(y) // 2)
             start, end = (np.median(y[:n]), np.median(y[-n:])) if n > 0 else (np.nan, np.nan)
@@ -3910,11 +3913,11 @@ class KineticsFitter(KineticsFitterGeneral):
         for i, (name, dose) in enumerate(zip(names, self.lig_conc_lst, strict=True)):
             cycle = self.cycle_id[i] if self.cycle_id is not None else None
             for phase, times, signals in phases:
-                if times is None or signals is None or signals[i] is None:
+                if not _has_kinetic_phase(times, signals, i):
                     continue
                 signal = signals[i]
                 # Fully trimmed traces use all-NaN placeholders for missing predictions.
-                if not len(signal) or (not raw and np.isnan(signal).all()):
+                if not raw and np.isnan(signal).all():
                     continue
                 frames.append(pd.DataFrame({
                     'Time': times[i],
