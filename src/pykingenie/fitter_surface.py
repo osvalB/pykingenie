@@ -33,6 +33,7 @@ from .utils.fitting_surface import (
 )
 
 from .utils.fitting_general import (
+    _least_squares_covariance,
     re_fit,
     re_fit_2
 )
@@ -62,6 +63,48 @@ def _dissociation_fit_start(signals):
     low_bounds = [lower] + [value / 5 for value in amplitudes]
     high_bounds = [upper] + [value * 5 for value in amplitudes]
     return [0.1, *amplitudes], low_bounds, high_bounds
+
+
+def _fit_dissociation_window(signals, times, initial_parameters, low_bounds, high_bounds):
+    """Fit a free rate and one amplitude per trace on the retained samples."""
+    fit, cov, predictions = fit_one_site_dissociation(
+        signals, times, initial_parameters, low_bounds, high_bounds,
+    )
+
+    # On flat or rising traces the solver can stop short of the minimum rate.
+    # At that rate each bounded amplitude has an exact least-squares solution.
+    rate = low_bounds[0]
+    elapsed = [t - t[0] for t in times]
+    decays = [np.exp(-rate * t) for t in elapsed]
+    amplitudes = np.clip(
+        [(x @ y) / (x @ x) for x, y in zip(decays, signals)],
+        low_bounds[1:], high_bounds[1:],
+    )
+    candidate = [a * x for a, x in zip(amplitudes, decays)]
+
+    # Half the right derivative of the minimized RSS with respect to k_off.
+    slope = sum(((y - p) * p) @ t for y, p, t in zip(signals, candidate, elapsed))
+    if slope < 0 or not np.isfinite(slope):
+        return fit, cov, predictions
+
+    rss = sum(get_rss(y, p) for y, p in zip(signals, candidate))
+    solver_rss = sum(get_rss(y, p) for y, p in zip(signals, predictions))
+    if rss >= solver_rss:
+        return fit, cov, predictions
+
+    # Recompute uncertainty at the selected solution before transforming to S0.
+    # With no residual degrees of freedom curve_fit already returned infinite covariance.
+    n_obs = sum(map(len, signals))
+    if n_obs > len(fit):
+        jac = np.zeros((n_obs, len(fit)))
+        start = 0
+        for i, (t, p, x) in enumerate(zip(elapsed, candidate, decays), start=1):
+            rows = slice(start, start + len(t))
+            jac[rows, 0] = -t * p
+            jac[rows, i] = x
+            start += len(t)
+        cov = _least_squares_covariance(jac, rss)
+    return np.r_[rate, amplitudes], cov, candidate
 
 
 def _has_distinct_dissociation_times(times):
@@ -1422,7 +1465,7 @@ class KineticsFitter(KineticsFitterGeneral):
             raise ValueError("Dissociation-only fitting requires two distinct retained times in at least one trace.")
 
         self.p0, self.low_bounds, self.high_bounds = _dissociation_fit_start(signals)
-        fit, cov, predictions = fit_one_site_dissociation(
+        fit, cov, predictions = _fit_dissociation_window(
             signals, times, self.p0, self.low_bounds, self.high_bounds,
         )
 
@@ -1497,7 +1540,7 @@ class KineticsFitter(KineticsFitterGeneral):
             # The shared rate is first, followed by one amplitude per fitted trace.
             s0_index = i + 1
             try:
-                fit_loo, _, _ = fit_one_site_dissociation(
+                fit_loo, _, _ = _fit_dissociation_window(
                     remove_at(signals, i), fold_times, remove_at(params, s0_index),
                     low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )

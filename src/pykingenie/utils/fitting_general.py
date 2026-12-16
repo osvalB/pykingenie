@@ -330,27 +330,32 @@ def _curve_fit_with_local_smax(f, xdata, ydata, p0, bounds, *, local_smax, **kwa
     if not result.success:
         raise RuntimeError("Optimal parameters not found: " + result.message)
 
+    return result.x, _least_squares_covariance(result.jac, 2 * result.cost, local_smax=local_smax)
+
+
+def _least_squares_covariance(jacobian, rss, *, local_smax=None):
+    """Estimate covariance for an unweighted fit at its final parameter values."""
     # Match curve_fit's pseudoinverse cutoff and residual variance scaling.
-    m, n = result.jac.shape
+    m, n = jacobian.shape
     eps = np.finfo(float).eps
-    _, s, vt = svd(result.jac, full_matrices=False)
+    _, s, vt = svd(jacobian, full_matrices=False)
     rank = np.count_nonzero(s > eps * max(m, n) * s[0])
     kept = vt[:rank]
     cov = (kept.T / s[:rank]**2) @ kept
     if m <= n or np.isnan(cov).any():
         warnings.warn("Covariance of the parameters could not be estimated",
                       OptimizeWarning, stacklevel=2)
-        return result.x, np.full((n, n), np.inf)
-    cov *= (2 * result.cost) / (m - n)
+        return np.full((n, n), np.inf)
+    cov *= rss / (m - n)
 
     # A truncated pseudoinverse can give an unidentifiable Smax nearly zero
     # variance. Ignore roundoff in the projection onto the discarded subspace.
-    if rank < n:
+    if local_smax is not None and rank < n:
         lost = np.sum(vt[rank:, local_smax]**2, axis=0) > eps
         unresolved = np.arange(n)[local_smax][lost]
         cov[unresolved, :] = np.nan
         cov[:, unresolved] = np.nan
-    return result.x, cov
+    return cov
 
 
 def curve_fit_log_scale(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
