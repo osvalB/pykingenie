@@ -520,7 +520,8 @@ def re_fit(fit, cov, fit_vals, fit_fx, low_bounds, high_bounds, times, high_limi
 
     return fit, cov, fit_vals, low_bounds, high_bounds
 
-def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, times, high_limits=None, **kwargs):
+def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds,
+             times, high_limits=None, preserve_bounds=None, **kwargs):
     """
     Re-fit data for two signals by evaluating the difference between fitted parameters and bounds.
     
@@ -548,6 +549,9 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
         Number of times to re-fit the data.
     high_limits : array_like, optional
         Physical upper limits on parameters whose bounds can be expanded.
+    preserve_bounds : slice, optional
+        Parameters whose original lower and upper bounds must remain fixed
+        during retries, such as fitted time offsets.
     **kwargs
         Additional arguments to pass to the fitting function.
         
@@ -575,6 +579,9 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
         difference_to_upper = np.abs(np.array([(a-b)/a if a != np.inf else np.inf for a, b in zip(high_bounds, fit)]))
         difference_to_lower = np.abs( (fit - low_bounds) / fit)
 
+        if preserve_bounds is not None:
+            difference_to_lower[preserve_bounds] = np.inf
+            difference_to_upper[preserve_bounds] = np.inf
         c1 = any(difference_to_upper < 0.02)
         c2 = any(difference_to_lower < 0.02)
 

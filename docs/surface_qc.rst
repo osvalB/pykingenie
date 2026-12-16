@@ -330,6 +330,20 @@ One-curve and missing-phase cases
   dissociation can leave fast decay ``not_evaluated``. No rule blocks
   kinetics solely because all dissociations are unevaluable for fast decay.
 
+Association start time
+~~~~~~~~~~~~~~~~~~~~~~
+
+Joint 1:1, mass transport and 2:1 fits start at the recorded association
+origin by default. With ``fixed_t0=False``, each Smax group has a fitted
+offset between −0.25 and +0.25 seconds, even when individual curves have
+their own amplitudes. A positive value delays binding. The response stays
+at its initial value until onset, including any signal carried over from
+a previous injection. A negative value advances binding.
+
+The timing limits stay fixed during transport refits and confidence
+interval retries. Inspect offsets at a limit before interpreting the
+rates. Changing t0 does not add a vertical baseline correction.
+
 Submitting fits
 ~~~~~~~~~~~~~~~
 

@@ -1754,7 +1754,9 @@ class KineticsFitter(KineticsFitterGeneral):
             If the fit cannot resolve a local Smax, its fitted value is retained
             and its standard error and correlations are reported as NaN.
         fixed_t0 : bool, optional
-            Whether to fix the t0 parameter (time offset) during fitting, default is True.
+            Fix t0 at zero by default. If False, fit an offset between
+            -0.25 and +0.25 seconds per Smax group. Positive values delay
+            association, holding the initial response until onset.
         fit_ktr : bool, optional
             Whether to fit the k_tr parameter (mass transfer rate) during fitting, default is False.
         calc_loo : bool, optional
@@ -1803,8 +1805,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
             for _ in self.smax_guesses_unq:
                 p0.insert(2,0)
-                low_bounds.insert(2,-0.01)
-                high_bounds.insert(2,0.1)
+                low_bounds.insert(2, -0.25)
+                high_bounds.insert(2, 0.25)
                 smax_param_start += 1
 
         base_count = len(p0)
@@ -1846,6 +1848,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 high_bounds=high_bounds,
                 times=2,
                 high_limits=high_limits,
+                preserve_bounds=None if fixed_t0 else slice(2, 2 + len(self.smax_guesses_unq)),
                 **kwargs
             )
 
@@ -3079,8 +3082,8 @@ class KineticsFitter(KineticsFitterGeneral):
         endpoint is NaN. For an eligible fit, a bound hit during profiling
         invalidates both endpoints for that attempt. Retries expand nuisance
         bounds by factors of 5, 50, and 1000 within physical limits and refit
-        the RSS reference. Two-to-one fits retain their original t0 bounds
-        on every retry. Heterogeneous-ligand profiles use site labels
+        the RSS reference. Joint 1:1, mass transport and 2:1 fits keep
+        their t0 bounds on retry. Heterogeneous-ligand profiles use site labels
         ordered by Kd, with an ordered reference refit for older unordered fits.
         """
         model = getattr(self, 'model', None)
@@ -3208,6 +3211,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 )
                 fit_options = {'s0_guesses': s0_guesses}
 
+            if model == 'one_site_association_and_dissociation' and not fit_settings['fixed_t0']:
+                preserve_bounds = slice(2, 2 + len(np.unique(self.smax_id)))
             if options.get('fit_initial_state_at'):
                 state_width = 1 if model == 'one_site_association_and_dissociation' else 2
                 n_states = len(self.initial_state_traces) * state_width
