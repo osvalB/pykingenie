@@ -644,7 +644,10 @@ profile invalidates both limits for that attempt.
 
 ``Bound factors`` lists the factors tried in order. Kinetic profiles start
 with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance
-parameters. Steady-state profiles start at 5 and can expand response
+parameters. The induced-fit signal ratio keeps its original lower and upper
+bounds throughout all retries, including reference refits and rate profiles.
+The ratio can still vary within those bounds when profiling a rate.
+Steady-state profiles start at 5 and can expand response
 amplitude bounds to 50 and 1000. Physical limits still apply. An empty
 tuple means no attempt started. Status and reason describe the reported
 endpoints after retries. The diagnostics are saved with the fit and do
@@ -868,8 +871,8 @@ are needed to fail. One failure and one warning produce a warning. One
 failure with two passes contributes no RMSE reason. Three selected curves
 with only one scored curve use the one-scored-curve rule.
 
-Dissociation fraction and parameter bounds
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Dissociation fraction, parameter bounds and signal ratio
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * **Dissociation fraction.** Use the measured dissociation after removing
   samples excluded by ``trim_time`` and all nonfinite responses. Let
@@ -893,6 +896,13 @@ Dissociation fraction and parameter bounds
   beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
   a warning instead of a failure. Upper bounds and other binding
   parameters still fail.
+* **Induced-fit signal ratio.** With ``fit_signal_ratio=True``, the fitted
+  ratio is the signal amplitude of the induced complex (AL) divided by
+  that of the intermediate complex (ALint). A difference greater than
+  **20%** of the intermediate amplitude adds a warning. Ratios below
+  0.8 or above 1.2 warn by default. Both endpoints are allowed. To change
+  the threshold, use ``analyzer.set_postfit_qc(signal_ratio_warn_threshold_percent=15)``
+  for a 15% threshold. This setting leaves the fit and RSS bounds unchanged.
 
 The final verdict is ``fail`` if any check contributes a failure. Otherwise
 it is ``warn`` if any check contributes a warning. With neither it is

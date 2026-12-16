@@ -168,6 +168,22 @@ def test_fitter_custom_ratio_bounds_excluding_one():
                                RATES, rtol=0.05)
 
 
+def test_submission_warns_only_for_active_fitted_ratio():
+    fitter = _noisy_fitter(1.8)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'sample')
+    assert analyzer.submit_kinetics_fitting(
+        fitting_model='one_to_one_if', shared_smax=True, fit_signal_ratio=True,
+        compute_k_obs=False, force=True,
+    ) == ([fitter], [])
+    verdict = analyzer.postfit_qc_results['sample']
+    assert verdict['flag'] == 'warn'
+    assert 'signal ratio' in verdict['reasons'][0]
+
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=False)
+    assert not any('signal ratio' in reason for reason in analyzer.classify_kinetics_fits()['sample']['reasons'])
+
+
 def test_global_fit_with_ratio_and_fitted_t0():
     """The ratio comes before the t0 values in the parameter vector."""
     kon, koff, kc, krev = RATES

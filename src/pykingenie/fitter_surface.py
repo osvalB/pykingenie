@@ -2988,7 +2988,9 @@ class KineticsFitter(KineticsFitterGeneral):
         endpoint is NaN. For an eligible fit, a bound hit during profiling
         invalidates both endpoints for that attempt. Retries expand nuisance
         bounds by factors of 5, 50, and 1000 within physical limits and refit
-        the RSS reference. Heterogeneous-ligand profiles use site labels
+        the RSS reference. The induced-fit signal ratio always keeps its
+        original bounds, including when profiling a rate.
+        Heterogeneous-ligand profiles use site labels
         ordered by Kd, with an ordered reference refit for older unordered fits.
         """
         model = getattr(self, 'model', None)

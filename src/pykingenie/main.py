@@ -1922,8 +1922,9 @@ class KineticsAnalyzer:
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
-        Combines check_parameter_bounds, check_kinetics_fit_rmse and
-        check_dissociation_fraction using the analyzer's postfit_qc configuration.
+        Combines check_parameter_bounds, check_kinetics_fit_rmse,
+        check_dissociation_fraction and the induced-fit signal ratio warning
+        using the analyzer's postfit_qc configuration.
         Kinetic submissions call this method for successful surface fits. Call
         it directly to evaluate active fits. Returns an empty dictionary when
         post-fit QC is disabled. See :ref:`surface-postfit-qc` for the default
@@ -1957,7 +1958,8 @@ class KineticsAnalyzer:
             fail, warn = [], []
             upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
 
-            near = bounds[name]['parameters'].dropna(subset='Near bound')
+            fitted = bounds[name]['parameters']
+            near = fitted.dropna(subset='Near bound')
             is_limit = upper_limit & near['Parameter'].str.startswith(('Kd', 'k_off')) & (near['Near bound'] == 'lower')
             fails = near['Binding'] & ~is_limit
             for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
@@ -1981,6 +1983,16 @@ class KineticsAnalyzer:
 
             if upper_limit:
                 warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')
+
+            # Only variable-signal induced fits have this row in the active fit.
+            ratios = fitted.loc[fitted['Parameter'] == 'Signal ratio (AL/ALint)', 'Value']
+            if not ratios.empty:
+                ratio = ratios.iloc[0]
+                threshold = config.signal_ratio_warn_threshold_percent
+                # Form the endpoints in percent first so e.g. 0.82 passes at 18%.
+                if ratio < (100.0 - threshold) / 100 or ratio > (100.0 + threshold) / 100:
+                    warn.append(f'the fitted signal ratio (AL/ALint = {ratio:g}) implies a signal amplitude '
+                                f'difference of more than {threshold:g}% between the induced and intermediate complexes')
 
             results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
 
