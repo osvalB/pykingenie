@@ -117,7 +117,17 @@ including any recorded delay before the first measurement. If the decay
 fit is unavailable, a parameter hits a bound or extrapolation would amplify
 the signal more than 100-fold, the fitter uses the largest retained wash
 response for that trace. The group starts at 1.5 times the largest of
-these responses. This estimate only sets starting values and bounds.
+these responses.
+
+For a wash-only group with a reliable decay but more than 100-fold
+extrapolation, the automatic upper bound uses a separate scale. It can
+use up to 100 times the fitted wash amplitude before applying the usual
+1.5 multiplier and upper-bound factor. The starting value and lower
+bound still use the observed scale. An explicit
+``Smax_upper_bound_factor`` always applies to the starting value directly.
+This change does not supply missing information about Kd. With only late
+washes at one repeated dose, different Kd and Smax combinations may
+produce nearly indistinguishable predictions.
 
 If trimming overlaps the window used for steady-state fitting, the kinetic
 fit uses the median positive concentration for its initial Kd and the
@@ -379,8 +389,17 @@ add no new dose or time information.
   and supply at least two pairs beyond those used for scale. For example,
   a complete curve and one point at another dose can qualify when they
   share Smax. Separate Smax groups cannot make that comparison.
+  At a given elapsed time, concentrations that differ only by roundoff
+  count as one dose in that group. For example, with a single shared
+  Smax, samples at 60 s for doses of 0.3, 0.1 + 0.2 and 1.0 µM supply
+  only two distinct pairs. The same rule applies to each refit.
 
 A single curve can still support a joint association and dissociation fit.
+
+The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
+same dose. The tolerance is eight times double-precision machine epsilon
+times the largest retained positive dose. This comparison leaves the
+concentrations used in the model unchanged.
 
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
@@ -409,9 +428,11 @@ requirement is met. This sampling check does not guarantee a precise fit.
 This requirement applies even with ``force=True`` or pre-fit QC disabled.
 If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
-per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
-to ``fit_one_site_association()`` raise ``ValueError``. Use
-``fit_single_exponentials()`` to estimate the observed rates separately.
+per-curve observed rates remain available in ``fitter.k_obs``. A valid
+steady-state result stays active. Its saved snapshot excludes these
+standalone rates. Direct calls to ``fit_one_site_association()`` raise
+``ValueError``. Use ``fit_single_exponentials()`` to estimate the observed
+rates separately.
 
 Leave-one-out uncertainty for surface kinetics
 ----------------------------------------------
@@ -423,6 +444,19 @@ and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
 
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
+  A successful omission contributes to the summary only if the omitted
+  curve can inform the rates. For an independent curve starting empty,
+  skip blanks and curves with no positive elapsed time after trimming.
+  A single retained dose-time pair can determine its own free Smax alone.
+  It can contribute when its Smax is shared with another informative
+  observation. Repeated readings of the same pair count once. Linked
+  injections can also provide information through carryover.
+
+  For example, consider two well-sampled doses and two additional curves
+  with one retained point and separate Smax values. Omitting either
+  well-sampled curve leaves too few doses. The other two refits can
+  succeed, but neither omission removes rate information. Their estimates
+  are kept and the reported mean and SD are NaN.
 * For dissociation-only fits, both the omitted curve and at least one retained
   curve must have two distinct retained times to contribute to the rate
   summary. A single time point only constrains a curve's own amplitude.
@@ -459,8 +493,15 @@ the analyzer checks the inputs against those used for the active fit. For
 example, editing a concentration from 0.05 to 0.005 µM raises a
 ``ValueError`` when exporting predictions. The error identifies the affected
 sample. Restore the original inputs or refit the edited data. This check
-also covers signals, time points, trimming, Smax groups, cycle assignments
-and recorded phase transitions. Display names can change freely.
+also covers signals, time points, trimming, Smax groups, cycle assignments,
+recorded phase transitions and the traces with an estimated initial state.
+Trace index zero identifies the first curve. Equivalent NumPy arrays of
+trace indices or cycle labels are accepted. Display names can change freely.
+
+For a dissociation-only fit, the stored signals and times must match the
+original observations within the fitted time limit. If those stored arrays
+are edited, restore the intact saved fit or refit before reporting results.
+Switching models leaves the original snapshot available for recovery.
 
 Raw exports and pre-fit QC use the current data. Previously computed
 ``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
@@ -547,21 +588,28 @@ Dissociation fraction and parameter bounds
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and
-  ``start > 0``. This uses the measured step, including measurements after
-  a time-limited fit's prediction ends. At the highest concentration
+  ``start > 0``. For an active dissociation-only fit, the calculation also
+  excludes samples at or beyond its time limit. At the highest concentration
   in either mode, one replicate strictly above **5%** makes the diagnostic
   ``pass``. If at least one fraction is available and none exceeds 5%,
   it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
   classifier adds an upper-limit warning for ``k_off`` and KD only when
   the fraction diagnostic warns **and** the active fit includes a
   dissociation prediction. A missing fraction adds no reason by itself.
+* **Skipped highest dose.** When every replicate at the highest concentration
+  falls outside the dissociation-only fit window, the fraction diagnostic
+  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
+  with fitted points. If at least one fraction there is available and none
+  exceeds the configured threshold, QC warns that ``k_off`` may only be an
+  upper limit. This additional warning leaves bound failures intact.
 * **Parameter bounds.** For each fitted parameter and each bound, the
   parameter is near that bound when ``abs(value - bound) <= 0.01 *
   abs(bound)``. A zero bound requires an exact zero. The lower bound is
   used if both match. Parameters whose names begin with ``Kd``, ``k_``,
   or ``sigma`` fail at a bound. Other parameters at a bound, such as a
-  fitted Smax or t0, warn. With the upper-limit warning above, a parameter
-  beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
+  fitted Smax or t0, warn. When the original highest-dose diagnostic warns
+  and the fit predicts dissociation, a parameter beginning with ``Kd`` or
+  ``k_off`` near its **lower** bound contributes
   a warning instead of a failure. Upper bounds and other binding
   parameters still fail.
 

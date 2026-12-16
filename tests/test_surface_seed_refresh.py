@@ -98,6 +98,31 @@ def test_switching_from_single_cycle_drops_the_old_dose_median():
     assert start[0] == np.median(fitter.lig_conc_lst)
 
 
+@pytest.mark.parametrize("kd", [0.01, 0.30])
+def test_restored_bound_limited_seed_uses_median_and_still_refreshes_after_edits(kd):
+    from .test_fit_classification import _short_middle_dose
+
+    fit = _short_middle_dose(kd)
+    fit.fit_steady_state_one_site()
+    fit.save_fit_result("bounded")
+    estimate = fit.Kd_ss
+    fit.Kd_ss = 0.8
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.p0[0] == 0.8
+
+    fit.restore_fit_result("bounded")
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.Kd_ss == estimate
+    assert fit.p0[0] == pytest.approx(0.35)
+    np.testing.assert_allclose(fit.params, [kd, 0.02, 5.0], rtol=1e-5)
+
+    # Restoring the bound flag must also restore the original seed provenance.
+    fit.lig_conc_lst = [2 * c for c in fit.lig_conc_lst]
+    start, _, _ = fit.get_k_off_initial_guess()
+    assert fit.Kd_ss is None
+    assert start[0] == pytest.approx(0.70)
+
+
 def _short_association(spike=False, **kwargs):
     """Leave just two retained points in the last association."""
     fit = series([0.1, 0.3, 1., 3., 0.6], trim_time=2., **kwargs)
@@ -247,3 +272,59 @@ def test_partial_trim_keeps_mass_transport_grid_independent_of_spikes():
     np.testing.assert_allclose(clean.p0, spike.p0)
     np.testing.assert_allclose(clean._mtl_start_candidates(clean.p0, True),
                                spike._mtl_start_candidates(spike.p0, True))
+
+
+def _late_washes(rate, mixed=False):
+    """At 61 s trim, the first surviving wash point is 63 s after the switch."""
+    doses = [.1, .3, .6, 1.2, 2.4]
+    groups = [0] * 5
+    if mixed:
+        doses *= 2
+        groups += [1] * 5
+    fit = series(doses, gap=90., trim_time=61., smax_id=groups)
+    for i, dose in enumerate(doses):
+        if groups[i]:
+            fit.time_assoc_lst[i] = np.arange(81.)
+        t = fit.time_assoc_lst[i]
+        dt = fit.time_disso_lst[i] - fit.time_disso_lst[i][0]
+        y = one_site_association_analytical(t, 0., SMAX, rate, KD, dose)
+        fit.assoc_lst[i] = y
+        fit.time_disso_lst[i] = dt + t[-1]
+        fit.disso_lst[i] = y[-1] * np.exp(-rate * dt)
+    return fit
+
+
+@pytest.mark.parametrize("rate", [.08, .10])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_late_wash_bound_preserves_start_and_observed_groups(rate, mixed):
+    fit = _late_washes(rate, mixed)
+    observed = max(y[-10] for y in fit.disso_lst[:5])
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.p0[2] == pytest.approx(1.5 * observed)
+    assert fit.low_bounds[2] == pytest.approx(fit.p0[2] / 4)
+    assert fit.high_bounds[2] > SMAX
+    if mixed:
+        assert fit.high_bounds[3] == pytest.approx(100 * fit.p0[3])
+    np.testing.assert_allclose(fit.params[:2], [KD, rate], rtol=1e-5)
+    np.testing.assert_allclose(fit.params[2:], SMAX, rtol=1e-5)
+
+
+@pytest.mark.parametrize("manual", [30., 100., 300.])
+def test_explicit_late_wash_factor_is_preserved_after_restore(manual):
+    fit = _late_washes(.1)
+    fit.Smax_upper_bound_factor = manual
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.high_bounds[2] == pytest.approx(manual * fit.p0[2])
+    fit.save_fit_result("manual")
+    fit.clear_fittings()
+    fit.restore_fit_result("manual")
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.high_bounds[2] == pytest.approx(manual * fit.p0[2])
+
+
+def test_early_wash_projection_keeps_ordinary_bounds():
+    fit = _late_washes(.04)
+    expected = 1.5 * max(y[0] for y in fit.disso_lst)
+    fit.fit_one_site_assoc_and_disso()
+    assert fit.p0[2] == pytest.approx(expected)
+    assert fit.high_bounds[2] == pytest.approx(100 * fit.p0[2])
