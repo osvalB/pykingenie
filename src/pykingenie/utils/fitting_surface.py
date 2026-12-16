@@ -3107,7 +3107,7 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                   params, low_bounds, high_bounds, profile_indices, *,
                   fixed_options=None, linear_profiles=(), reference_start=None,
-                  high_limits=np.inf, adapt_model=None):
+                  high_limits=np.inf, adapt_model=None, preserve_bounds=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -3142,6 +3142,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     adapt_model : callable, optional
         Receives the expansion factor and returns the fitter for that attempt
         and an additional bound check for derived parameterizations.
+    preserve_bounds : slice, optional
+        Nuisance parameters whose original lower and upper bounds apply to
+        every reference and trial refit, even when other bounds expand.
 
     Returns
     -------
@@ -3192,6 +3195,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         for factor in _KINETIC_BOUND_FACTORS:
             lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
             lower[index], upper[index] = bounds
+            if preserve_bounds is not None:
+                lower[preserve_bounds] = low_bounds[preserve_bounds]
+                upper[preserve_bounds] = high_bounds[preserve_bounds]
             fit, extra_at_bound = (fit_model, None) if adapt_model is None else adapt_model(factor)
 
             if factor != 1:
