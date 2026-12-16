@@ -405,7 +405,17 @@ one retained wash sample at each of two doses cannot determine three
 unknowns (Kd, k_off and shared Smax). With a fitted start time, even
 two complete washes can leave Kd undetermined when neither association
 is retained. This design check uses the model derivatives at representative
-rates. Precision of the fitted estimates is assessed separately.
+rates. For free t0, an earlier onset can make the first observation
+informative. Each fit and leave-one-out refit repeats the check at the
+fitted start times before saving the result. Samples at or before onset
+remain at the initial response. A delayed start can therefore leave too
+few informative observations even if a check at zero would pass.
+If an earlier start restores the missing information, the fit still
+fails when the rank-deficient alternative is within the 95% RSS cutoff.
+This prevents a small fluctuation at the first sample from resolving
+an otherwise ambiguous design. With no residual degrees of freedom,
+the earlier start must strictly improve RSS.
+Precision of the fitted estimates is assessed separately.
 
 The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
 same dose. The tolerance is eight times double-precision machine epsilon
