@@ -114,7 +114,7 @@ class KineticsFitterGeneral:
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
         'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
-        'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev',
+        'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev', 'k_a2', 'k_d2',
         'Smax', 'fraction_site1', 'signal_ratio', 'shared_smax', 'fixed_t0',
         'fit_ktr', 'fit_sigma', 'fit_signal_ratio', 'smax_param_start',
         'disso_lst_subset', 'time_disso_lst_subset',

@@ -146,6 +146,30 @@ def test_fit_recovers_parameters():
     assert 'bivalent_analyte_association_and_dissociation' in fitter.fit_results
 
 
+def test_restore_and_clear_second_arm_rates_across_models():
+    fitter = _fitter(noise=0.05, rmax_values=[32.0, 38.0, 42.0, 48.0])
+    fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=True, **COARSE_GRID)
+    model = fitter.active_fit_result
+    shared = fitter.params[2:4].copy()
+    fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, **COARSE_GRID)
+    local = fitter.params[2:4].copy()
+    assert not np.allclose(shared, local)
+
+    def check_restored_rates(shared_smax, expected):
+        fitter.restore_fit_result(model, shared_smax=shared_smax)
+        np.testing.assert_array_equal(fitter.params[2:4], expected)
+        np.testing.assert_array_equal([fitter.k_a2, fitter.k_d2], expected)
+        assert (fitter.fit_params_kinetics['k_a2 [1/(signal·s)]'] == fitter.k_a2).all()
+        assert (fitter.fit_params_kinetics['k_d2 [1/s]'] == fitter.k_d2).all()
+
+    check_restored_rates(True, shared)
+    fitter.fit_one_site_assoc_and_disso()
+    assert not hasattr(fitter, 'k_a2') and not hasattr(fitter, 'k_d2')
+    check_restored_rates(False, local)
+    fitter.clear_fittings()
+    assert not hasattr(fitter, 'k_a2') and not hasattr(fitter, 'k_d2')
+
+
 def test_fit_strong_avidity():
     p = {**TRUTH, 'ka2': 0.05, 'kd2': 0.005}
     fitter = _fitter(p=p, noise=0.05)
