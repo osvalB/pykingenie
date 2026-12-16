@@ -176,15 +176,21 @@ class SurfaceBasedExperiment:
 
         self._subtract_sensor_pairs([(sensor_name1, sensor_name2)], inplace)
 
-    @staticmethod
-    def _interpolate_reference(x, ref_x, ref_y, location):
+    @classmethod
+    def _interpolate_reference(cls, x, ref_x, ref_y, location):
         """Evaluate one reference phase at the target times with bounded edge extension."""
+        weights = cls._reference_weights(x, ref_x, location)
+        return cls._apply_reference_weights(ref_y, weights, location)
+
+    @staticmethod
+    def _reference_weights(x, ref_x, location):
+        """Validate bounded interpolation and return reference segments and weights."""
         error = f"Incompatible sampling times for {location}"
         if min(len(x), len(ref_x)) < 2:
             raise RuntimeError(error + " (insufficient samples for interpolation)")
         dt, ref_dt = np.diff(x), np.diff(ref_x)
-        if np.any(dt <= 0) or np.any(ref_dt <= 0) or not np.isfinite(ref_y).all():
-            raise RuntimeError(error + " (interpolation requires increasing times and finite reference data)")
+        if np.any(dt <= 0) or np.any(ref_dt <= 0):
+            raise RuntimeError(error + " (interpolation requires increasing times)")
 
         ref_interval = np.median(ref_dt)
         interval = min(np.median(dt), ref_interval)
@@ -203,6 +209,15 @@ class SurfaceBasedExperiment:
         # Clipping the segment index extends only the first or last segment.
         left = np.clip(np.searchsorted(ref_x, x) - 1, 0, len(ref_x) - 2)
         weight = (x - ref_x[left]) / ref_dt[left]
+        return left, weight
+
+    @staticmethod
+    def _apply_reference_weights(ref_y, weights, location):
+        """Evaluate a reference phase using its validated interpolation weights."""
+        ref_y = np.asarray(ref_y, dtype=float)
+        if not np.isfinite(ref_y).all():
+            raise RuntimeError(f"Incompatible sampling times for {location} (nonfinite reference data)")
+        left, weight = weights
         return ref_y[left] + weight * (ref_y[left + 1] - ref_y[left])
 
     def _sensor_on_grid(self, target, reference):
@@ -535,49 +550,63 @@ class SurfaceBasedExperiment:
             or (phase == "BASELINE" and i + 1 < len(types) and types[i + 1] == "ASSOC")
         ]
 
-    def _experiment_subtraction_plan(self, other):
-        """Match sensors and interaction steps, checking all clocks before subtraction."""
+    @classmethod
+    def _experiment_phase_weights(cls, x, ref_x, phase, relative, location):
+        """Match one pair of phase clocks, returning None for direct subtraction."""
+        x, ref_x = np.asarray(x, dtype=float), np.asarray(ref_x, dtype=float)
+        error = f"Experiments have incompatible sampling times for {location}"
+        if x.ndim != 1 or ref_x.ndim != 1 or not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
+            raise ValueError(error)
+        if not len(x) or not len(ref_x):
+            if not len(x) and not len(ref_x) and phase not in ("ASSOC", "DISASSOC"):
+                return None
+            raise ValueError(error)
+        if relative:
+            # Different preparation protocols can shift the origin of each phase.
+            x, ref_x = x - x[0], ref_x - ref_x[0]
+        if x.shape == ref_x.shape and np.allclose(x, ref_x, rtol=0, atol=1e-8):
+            return None
+
+        # An alignment baseline must still cover the same relative samples.
+        if phase == "BASELINE" and (x.shape != ref_x.shape or not np.allclose(
+                x - x[0], ref_x - ref_x[0], rtol=0, atol=1e-8)):
+            raise ValueError(error)
+        # Do not treat a truncated target as a complete phase of a longer run.
+        if len(ref_x) > 1 and (x[0] >= ref_x[1] or x[-1] <= ref_x[-2]):
+            raise ValueError(error)
+        try:
+            return cls._reference_weights(x, ref_x, location)
+        except RuntimeError as exc:
+            raise ValueError(error) from exc
+
+    def _experiment_subtraction_plan(self, other, only_interaction):
+        """Pair sensors and prepare phase-local interpolation before any mutation."""
         targets = sorted(range(len(self.sensor_names)), key=self.sensor_names.__getitem__)
         references = sorted(range(len(other.sensor_names)), key=other.sensor_names.__getitem__)
         if len(references) == 1:
             references *= len(targets)
         if not targets or len(targets) != len(references):
-            return "none", [], []
-        sensors = list(zip(targets, references))
+            raise ValueError("Experiments have incompatible sensors")
 
-        steps = self._interaction_indices()
-        ref_steps = other._interaction_indices()
         types = self.df_steps["Type"].tolist()
         ref_types = other.df_steps["Type"].tolist()
+        steps = self._interaction_indices() if only_interaction else range(len(types))
+        ref_steps = other._interaction_indices() if only_interaction else range(len(ref_types))
         if [types[i] for i in steps] != [ref_types[i] for i in ref_steps]:
-            return "none", [], []
-        interactions = list(zip(steps, ref_steps))
+            raise ValueError("Experiments have incompatible steps")
 
-        # A different preparation protocol may shift the whole interaction in time.
-        full_match = types == ref_types
-        for target, reference in sensors:
+        plan = []
+        for target, reference in zip(targets, references):
             xs, ref_xs = self.xs[target], other.xs[reference]
             if len(xs) != len(types) or len(ref_xs) != len(ref_types):
-                return "none", [], []
-            for i, j in interactions:
-                x, ref_x = xs[i], ref_xs[j]
-                if np.ndim(x) != 1 or np.shape(x) != np.shape(ref_x):
-                    return "none", [], []
-                if types[i] == "BASELINE" and not len(x):
-                    continue  # Some SPR imports have two empty baseline arrays.
-                if not len(x) or not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
-                    return "none", [], []
-                rtol = 0.0 if types[i] == "BASELINE" else 0.01
-                if not np.allclose(x - np.min(x), ref_x - np.min(ref_x), rtol=rtol):
-                    return "none", [], []
-
-            if full_match:
-                full_match = all(
-                    len(x) == len(ref_x) and np.allclose(x, ref_x, rtol=0.01)
-                    for x, ref_x in zip(xs, ref_xs)
-                )
-
-        return ("all" if full_match else "interaction"), sensors, interactions
+                raise ValueError("Experiments have incompatible time and step counts")
+            phases = []
+            for i, j in zip(steps, ref_steps):
+                location = f"{self.sensor_names[target]} and {other.sensor_names[reference]} at step {i + 1}"
+                weights = self._experiment_phase_weights(xs[i], ref_xs[j], types[i], only_interaction, location)
+                phases.append((i, j, weights))
+            plan.append((target, reference, phases))
+        return plan
 
     def find_experiments_compatibility(self, other_experiment):
         """Check whether the other experiment can be subtracted from this one.
@@ -592,15 +621,27 @@ class SurfaceBasedExperiment:
         bool_status : bool
             Whether the experiments are compatible.
         compatibility_type : str
-            'all' for matching step types and clocks, 'interaction' for matching
+            'all' for compatible absolute clocks and steps, 'interaction' for matching
             association, dissociation and immediately preceding cycle baselines
             on relative clocks, or 'none' for incompatible experiments.
         """
-        status, _, _ = self._experiment_subtraction_plan(other_experiment)
-        return status != "none", status
+        for mode in ("all", "interaction"):
+            try:
+                self._experiment_subtraction_plan(other_experiment, only_interaction=mode == "interaction")
+            except ValueError:
+                continue
+            return True, mode
+        return False, "none"
 
     def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False):
         """Subtract another SurfaceBasedExperiment from this one on a sensor-by-sensor basis.
+
+        Reference responses are interpolated separately within each step on
+        the target sensor's clock. Full subtraction uses absolute times.
+        Interaction-only subtraction uses elapsed time from the first reading
+        of each paired step. Unsafe gaps or inadequate overlap prevent subtraction
+        before any sensor is modified. To subtract an experiment from
+        itself as a zero control, use ``inplace=False``.
 
         Parameters
         ----------
@@ -617,36 +658,39 @@ class SurfaceBasedExperiment:
             A missing or incompatible baseline pair prevents subtraction.
             Defaults to False.
         """
+        if inplace and other_experiment is self:
+            raise ValueError("Cannot subtract an experiment from itself in place.")
         if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
             raise RuntimeError("Experiments have different number of sensors")
 
-        status, sensors, steps = self._experiment_subtraction_plan(other_experiment)
-        if status == "none" or (not only_interaction and status != "all"):
-            raise ValueError("Experiments are incompatible for the requested subtraction")
-        if not only_interaction:
-            steps = [(i, i) for i in range(len(self.df_steps))]
-
-        # Validate signal lengths up front, including later sensors and washes.
-        for sensor, reference in sensors:
+        plan = self._experiment_subtraction_plan(other_experiment, only_interaction)
+        pending = []
+        for sensor, reference, phases in plan:
             signals, ref_signals = self.ys[sensor], other_experiment.ys[reference]
             if len(signals) != len(self.df_steps) or len(ref_signals) != len(other_experiment.df_steps):
                 raise ValueError("Signal and step counts are incompatible for subtraction")
-            for i, j in steps:
-                if not (np.shape(signals[i]) == np.shape(self.xs[sensor][i]) == np.shape(ref_signals[j])):
+            ys = list(signals) if inplace else [signal.copy() for signal in signals]
+            for i, j, weights in phases:
+                ref_y = ref_signals[j]
+                if (np.shape(signals[i]) != np.shape(self.xs[sensor][i])
+                        or np.shape(ref_y) != np.shape(other_experiment.xs[reference][j])):
                     raise ValueError("Signal and time lengths are incompatible for subtraction")
+                if weights is not None:
+                    location = f"{other_experiment.sensor_names[reference]} at step {j + 1}"
+                    try:
+                        ref_y = self._apply_reference_weights(ref_y, weights, location)
+                    except RuntimeError as exc:
+                        raise ValueError(f"Reference data are incompatible for {location}") from exc
+                ys[i] = np.subtract(signals[i], ref_y)
+            pending.append((sensor, reference, ys))
 
-        for sensor, reference in sensors:
+        for sensor, reference, ys in pending:
             name = self.sensor_names[sensor]
             ref_name = other_experiment.sensor_names[reference]
             new_name = self.check_sensor_name(name + " - " + ref_name)
 
-            ys = self.ys[sensor]
-            if not inplace:
-                ys = [signal.copy() for signal in ys]
-            for i, j in steps:
-                ys[i] = ys[i] - other_experiment.ys[reference][j]
-
             if inplace:
+                self.ys[sensor] = ys
                 self.sensor_names[sensor] = new_name
                 self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
             else:
