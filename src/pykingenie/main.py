@@ -1559,6 +1559,8 @@ class KineticsAnalyzer:
             Each active surface fit has a flag, reasons and a ``parameters``
             table with the fitted value, role, limits, endpoint statuses, width
             and verdict. An unreached target on either side fails the parameter.
+            A usable interval must contain the positive, finite fitted value
+            within a relative tolerance of 1e-6, otherwise the parameter fails.
             Numerical failures, unusable limits and missing profiles give a
             warning. A secondary failure contributes only a warning to the fit.
             Disabled post-error QC returns an empty dictionary.

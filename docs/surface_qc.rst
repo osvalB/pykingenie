@@ -665,9 +665,15 @@ and its post-fit verdict unchanged.
        print(name, result["flag"], result["reasons"])
        print(result["parameters"])
 
-For two resolved, positive limits, the width is the upper 95% limit
-divided by the lower 95% limit. For example, 2 to 10 nM gives a 5-fold
-width and a warning. The default thresholds are inclusive.
+When both limits are resolved and usable, the saved estimate must be
+positive, finite and inside the interval. The check allows a relative
+tolerance of 1e-6 at either endpoint. A parameter that fails this check
+retains its reported width, even when the interval is narrow.
+
+For estimates that meet these conditions, the width is the upper 95%
+limit divided by the lower 95% limit. For example, an estimate of 4 nM
+with limits of 2 and 10 nM gives a 5-fold width and a warning. The
+default thresholds are inclusive.
 
 * ``pass`` below 5-fold
 * ``warn`` from 5-fold up to, but excluding, 25-fold
@@ -680,6 +686,15 @@ Numerical failures, invalid references, skipped profiles and unusable
 limits also give ``warn``. If the fit has no recorded profiles, the check
 returns ``warn`` with an empty parameter table. Width is missing when the
 two limits cannot be used together.
+
+For one-site steady-state fits, a small signal can cause the optimizer
+to stop near its starting values. When the largest absolute retained
+response across all groups is above zero and strictly below 0.0005
+signal units, the solver scales all groups by the same factor to give
+a peak magnitude of one. This preserves their relative weights and
+leaves Kd in concentration units. The fitter restores amplitudes,
+predictions and covariance to the original units. Checking a saved
+profile never reruns the fit.
 
 The primary and secondary roles follow the LOO check. Each steady-state
 Kd is primary and fitted sigma is secondary. The bivalent second-arm
