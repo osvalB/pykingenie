@@ -1617,16 +1617,16 @@ def solve_two_site_association(time, a_conc, kon, koff, Rmax_PL=0, Rmax_LPL=0, f
     fLPL_0 : float, optional
         Initial fraction of doubly-bound ligand, default is 0.
     t0 : float, optional
-        Time offset; the association starts at time t0 after the first
-        time point, default is 0.
+        Association onset in seconds relative to the first time point.
+        Before onset the initial fractions are retained. A negative offset
+        starts association before the first reading. Defaults to zero.
 
     Returns
     -------
     np.ndarray
         Array with columns [total_signal, signal_PL, signal_LPL].
     """
-    # Edited with AI assistance and reviewed by a human in PR #16: added t0 so a fitted t0 shifts the association.
-    time = time - np.min(time) - t0
+    time = np.maximum(time - np.min(time) - t0, 0.0)
 
     A = differential_matrix_association_two_site(kon, koff, a_conc)
     b = constant_vector_two_site(kon, a_conc)
@@ -1675,16 +1675,16 @@ def solve_two_site_cooperative_association(time, a_conc, kon, koff, sigma, Rmax_
     fLPL_0 : float, optional
         Initial fraction of doubly-bound ligand, default is 0.
     t0 : float, optional
-        Time offset; the association starts at time t0 after the first
-        time point, default is 0.
+        Association onset in seconds relative to the first time point.
+        Before onset the initial fractions are retained. A negative offset
+        starts association before the first reading. Defaults to zero.
 
     Returns
     -------
     np.ndarray
         Array with columns [total_signal, signal_PL, signal_LPL].
     """
-    # Edited with AI assistance and reviewed by a human in PR #16: added t0 so a fitted t0 shifts the association.
-    time = time - np.min(time) - t0
+    time = np.maximum(time - np.min(time) - t0, 0.0)
 
     A = differential_matrix_association_two_site_cooperative(kon, koff, sigma, a_conc)
     b = constant_vector_two_site(kon, a_conc)
