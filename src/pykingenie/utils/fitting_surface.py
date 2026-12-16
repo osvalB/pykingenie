@@ -923,6 +923,8 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     order_kd : bool, optional
         Constrain Kd1 <= Kd2 within the supplied bounds. This assigns the
         higher-affinity interaction to site 1 in fits and fixed-parameter refits.
+        With all three shared parameters free, refine the solution within the
+        same bounds to resolve weak-site fits before testing for bound hits.
         The default leaves the labels in the caller's parameter order.
 
     Returns
@@ -974,10 +976,30 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     # The Kds and Rmax span orders of magnitude: on a linear scale, many fits do not converge
     if order_kd:
         kd_indices = (None if fixed_Kd1 else 0, None if fixed_Kd2 else int(not fixed_Kd1))
-        global_fit_params, cov = _fit_ordered_heterogeneous_kds(
-            fit_fx, all_signal, initial_parameters, low_bounds, high_bounds,
-            kd_indices, (Kd1_value, Kd2_value),
-        )
+
+        def solve(start, **options):
+            """Apply the same ordering and bounds to both solver passes."""
+            return _fit_ordered_heterogeneous_kds(
+                fit_fx, all_signal, start, low_bounds, high_bounds,
+                kd_indices, (Kd1_value, Kd2_value), **options,
+            )
+
+        # One common residual scale makes the gradient tolerance independent
+        # of response units without changing the relative weights of groups.
+        response_scale = np.max(np.abs(all_signal)) or 1.0
+        if fixed_Kd1 or fixed_Kd2 or fixed_fraction_site1:
+            # Constrained profiles already compare multiple starts.
+            global_fit_params, cov = solve(initial_parameters, sigma=response_scale, gtol=1e-12)
+        else:
+            # Keep the usual search path, then refine before re_fit checks
+            # bounds. Kd2 and Rmax can grow together with very little change
+            # in RSS, so the default stopping criteria can miss a bound hit.
+            budget = 400 * len(initial_parameters)
+            start, _ = solve(initial_parameters, max_nfev=budget)
+            global_fit_params, cov = solve(
+                start, sigma=response_scale, jac='3-point', max_nfev=budget,
+                ftol=1e-12, xtol=1e-12, gtol=1e-12,
+            )
     else:
         global_fit_params, cov = curve_fit_log_scale(
             fit_fx, 1, all_signal, p0=initial_parameters, bounds=(low_bounds, high_bounds),
@@ -1171,6 +1193,9 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
     # of endpoints should enclose both supported regions in that case.
     inside = [estimate] + [value for rss, value in minima if rss < rss_desired]
     starts = np.log([min(inside), max(inside)])
+    # Scale the check to the required RSS increase, allowing for roundoff
+    # in the subtraction when the target is very close to the reference.
+    rss_tolerance = max(-best_excess * 1e-5, 32 * np.finfo(float).eps * rss_desired)
     amplitude_blocked = False
     for side, bound in enumerate(_steady_state_log_bounds(estimate, bounds)):
         diagnostic.side(side, 'target_not_reached', 'No RSS crossing within the profile bounds.')
@@ -1182,10 +1207,11 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
                 excess, amplitude_at_bound = trial(outer)
                 if excess >= 0:
                     root = brentq(lambda value: trial(value)[0], *sorted((inner, outer)))
-                    # A bracket endpoint can be beyond both the crossing and
-                    # the amplitude bound. Check the amplitude at the root.
-                    _, amplitude_at_bound = trial(root)
-                    if not amplitude_at_bound:
+                    # A switch between local minima can shrink the bracket
+                    # without reaching the target. Check both RSS and amplitude
+                    # at the root, since the outer trial can hit a bound first.
+                    excess, amplitude_at_bound = trial(root)
+                    if not amplitude_at_bound and abs(excess) <= rss_tolerance:
                         limits[side] = np.clip(np.exp(root), *bounds)
                         diagnostic.side(side, 'resolved')
                         break
@@ -1334,9 +1360,29 @@ def steady_state_one_site_asymmetric_ci95(kd_estimated, signal_lst, ligand_lst, 
     return limits
 
 
+def _best_steady_state_refit(fit_model, observed, starts, lower, upper, **kwargs):
+    """Return the lowest finite RSS and nuisance parameters at one fixed value."""
+    lowest = np.inf
+    for initial in starts:
+        try:
+            candidate, _, predictions = fit_model(
+                initial_parameters=np.clip(initial, lower, upper),
+                low_bounds=lower, high_bounds=upper, **kwargs,
+            )
+        except (RuntimeError, ValueError):
+            # A failed start need not invalidate another solution at this value.
+            continue
+        rss = get_rss(observed, concat_signal_lst(predictions))
+        if rss < lowest:
+            lowest, fitted = rss, candidate
+    if not np.isfinite(lowest):
+        raise ValueError("No constrained refit returned a finite RSS.")
+    return lowest, fitted
+
+
 def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low_bounds, high_bounds,
                                   profile_names, *, amplitude_start, high_limits=np.inf,
-                                  diagnostics=None, **fit_options):
+                                  diagnostics=None, profile_starts=None, **fit_options):
     """Compute 95% RSS-profile intervals with relaxed nuisance bounds.
 
     Parameters
@@ -1355,6 +1401,10 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
         Zero-based index of the first response amplitude in the full vector.
     high_limits : float or array_like, optional
         Physical upper limits on widened nuisance bounds. Defaults to infinity.
+    profile_starts : callable, optional
+        Given the profile name and trial value, yield extra starting points
+        in the full parameter order. Compare these with the nearest cached
+        solution and keep the lowest finite RSS.
     **fit_options : dict
         Extra arguments forwarded to the model fitter.
 
@@ -1429,13 +1479,13 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                         refits[value] = _project_two_site_amplitudes(value, signal_lst, doses, amplitude_bounds)
                     elif value not in refits:
                         nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
-                        fitted_params, _, predictions = fit_model(
-                            initial_parameters=np.clip(refits[nearest][1], free_lower, free_upper),
-                            low_bounds=free_lower, high_bounds=free_upper,
+                        starts = [refits[nearest][1]]
+                        if profile_starts is not None:
+                            starts.extend(np.asarray(seed)[free] for seed in profile_starts(name, value))
+                        refits[value] = _best_steady_state_refit(
+                            fit_model, observed, starts, free_lower, free_upper,
                             **kwargs, **{f'fixed_{name}': True, f'{name}_value': value},
                         )
-                        rss = get_rss(observed, concat_signal_lst(predictions))
-                        refits[value] = rss, fitted_params
                     rss, fitted_params = refits[value]
                     # The numerical solver can stop just inside an active bound.
                     response = fitted_params[amplitudes]
@@ -2495,7 +2545,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
 
 
-def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values):
+def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_bounds, kd_indices, kd_values,
+                                   **solver_options):
     """Fit within the original box and the additional constraint Kd1 <= Kd2."""
     initial, lower, upper = [
         np.array(values, dtype=float, copy=True) for values in (initial, low_bounds, high_bounds)
@@ -2521,7 +2572,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
         start = np.clip(initial, lower, upper)
         free = lower < upper
         if free.all():
-            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper))
+            return curve_fit_log_scale(evaluate, 1, signal, start, bounds=(lower, upper), **solver_options)
 
         # A fixed profile value can force the other Kd to a single feasible value.
         def evaluate_free(x, *args):
@@ -2532,6 +2583,7 @@ def _fit_ordered_heterogeneous_kds(model, signal, initial, low_bounds, high_boun
 
         fitted, cov = curve_fit_log_scale(
             evaluate_free, 1, signal, start[free], bounds=(lower[free], upper[free]),
+            **solver_options,
         )
         start[free] = fitted
         expanded_cov = np.zeros((len(start), len(start)))
