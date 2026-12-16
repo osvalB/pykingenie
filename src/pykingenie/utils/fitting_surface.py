@@ -28,7 +28,9 @@ from .signal_surface import (
 
 from .math import get_rss, rss_p
 
-from .fitting_general import curve_fit_log_scale, expand_high_bound, expand_low_bound
+from .fitting_general import (
+    _curve_fit_with_local_smax, curve_fit_log_scale, expand_high_bound, expand_low_bound,
+)
 
 from .math import single_exponential
 
@@ -475,6 +477,10 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
                               low_bounds, high_bounds, fixed_Kd=False, Kd_value=None):
     """
     Fit a one-site binding model to a set of steady state signals.
+
+    If the largest absolute response across groups is positive and below
+    0.0005 signal units, fit at unit peak magnitude. Returned amplitudes,
+    predictions and covariance use the original response units.
     
     Parameters
     ----------
@@ -532,9 +538,24 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
             out[_offsets[_k]:_offsets[_k + 1]] = steady_state_one_site(C, Rmax, Kd)
         return out
 
+    # Tiny residuals can satisfy the gradient tolerance at the starting Kd.
+    # One scale preserves group weights. Only the amplitudes change units.
+    peak = np.max(np.abs(all_signal), initial=0.)
+    units = None
+    if 0 < peak < 0.0005:
+        units = np.ones(len(initial_parameters))
+        units[start:] = peak
+        all_signal = all_signal / peak
+        initial_parameters = np.asarray(initial_parameters) / units
+        low_bounds = np.asarray(low_bounds) / units
+        high_bounds = np.asarray(high_bounds) / units
+
     global_fit_params, cov = curve_fit(fit_fx, 1, all_signal,
                                        p0=initial_parameters,
                                        bounds=(low_bounds, high_bounds))
+    if units is not None:
+        global_fit_params *= units
+        cov *= np.outer(units, units)
 
     Kd = Kd_value if fixed_Kd else global_fit_params[0]
 
@@ -1207,6 +1228,27 @@ class _UnidentifiableAssociation(ValueError):
     """The association observations cannot separate Kd and k_off with free Smax."""
 
 
+def _has_distinct_doses(doses):
+    """Ignore roundoff between positive doses without rounding the model inputs."""
+    if len(doses) < 2:
+        return False
+    largest = max(doses)
+    # Use a relative tolerance only, so the result is independent of concentration units.
+    return largest - min(doses) > 8 * np.finfo(float).eps * largest
+
+
+def _distinct_dose_times(points):
+    """Count repeat measurements at one time using the same tolerance as the dose check."""
+    distinct = []
+    for dose, elapsed in sorted(points, key=lambda pair: (pair[1], pair[0])):
+        if distinct:
+            previous, time = distinct[-1]
+            if time == elapsed and not _has_distinct_doses((previous, dose)):
+                continue
+        distinct.append((dose, elapsed))
+    return distinct
+
+
 def _check_association_doses(concentrations, times, masks, chained, disso_durations, smax_groups):
     """Check the dose information actually retained in this fit or refit."""
     previous_samples = 0
@@ -1235,9 +1277,10 @@ def _check_association_doses(concentrations, times, masks, chained, disso_durati
     # One observation per fitted Smax determines only its scale. Independent
     # traces need two distinct positive times each. A shared scale can also
     # connect a single observation at a second concentration to a full trace.
-    informative = [points for points in by_smax.values() if len(points) > 1]
+    distinct = (_distinct_dose_times(points) for points in by_smax.values() if len(points) > 1)
+    informative = [points for points in distinct if len(points) > 1]
     doses = {dose for points in informative for dose, _ in points}
-    if len(doses) >= 2 and sum(len(points) - 1 for points in informative) >= 2:
+    if _has_distinct_doses(doses) and sum(len(points) - 1 for points in informative) >= 2:
         return
 
     raise _UnidentifiableAssociation(
@@ -1392,9 +1435,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
-    global_fit_params, cov = curve_fit(fit_fx_points, 1, signal_points,
-                                       p0=initial_parameters,
-                                       bounds=(low_bounds, high_bounds))
+    global_fit_params, cov = _curve_fit_with_local_smax(
+        fit_fx_points, 1, signal_points, initial_parameters, (low_bounds, high_bounds),
+        local_smax=None if shared_smax else slice(start, start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -1775,10 +1819,12 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                                 p0=initial_parameters,
-                                                 bounds=(low_bounds, high_bounds),
-                                                 jac=_jac_points(jac_fx, mask))
+    smax_start = start + n_t0s
+    global_fit_params, cov = curve_fit_log_scale(
+        fit_fx_points, 1, signal_points, p0=initial_parameters, bounds=(low_bounds, high_bounds),
+        jac=_jac_points(jac_fx, mask),
+        local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+    )
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
@@ -2866,10 +2912,11 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             # Kd, koff, Ktr and Smax differ by orders of magnitude. Without scaling
             # by the Jacobian, the trust region can stop on xtol far from the minimum.
             # Edited with AI assistance: fitting them on a log scale also needs fewer evaluations.
-            fit = curve_fit_log_scale(fit_fx_points, 1, signal_points,
-                                      p0=p0,
-                                      bounds=(low_bounds, high_bounds),
-                                      x_scale="jac")
+            fit = curve_fit_log_scale(
+                fit_fx_points, 1, signal_points, p0=p0, bounds=(low_bounds, high_bounds),
+                x_scale="jac",
+                local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+            )
         except RuntimeError as error:
             last_error = error
             continue
@@ -3734,12 +3781,13 @@ def fit_bivalent_analyte_assoc_and_disso(
     n_t0s = len(np.unique(smax_idx)) * (not fixed_t0)
     free_kd2 = not fixed_kd2 and Kd2_value is None
     n_kinetic = 3 - fixed_Kd1 - fixed_koff1 - fixed_ka2 + free_kd2
-    rmax_indices = n_kinetic + n_t0s + np.asarray(smax_idx if shared_smax else range(n_traces))
-
+    rmax_start = n_kinetic + n_t0s
     responses = smax_idx if shared_smax else range(n_traces)
+    rmax_indices = rmax_start + np.asarray(responses)
+
     initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
         initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
-        assoc_signal_lst, assoc_mask_lst, n_kinetic + n_t0s, responses, signal_scale=0.75)
+        assoc_signal_lst, assoc_mask_lst, rmax_start, responses, signal_scale=0.75)
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
         time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
@@ -3806,6 +3854,8 @@ def fit_bivalent_analyte_assoc_and_disso(
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
         x_scale='jac',
+        # Limit the covariance check to local capacities, before any initial states.
+        local_smax=None if shared_smax else slice(rmax_start, rmax_start + n_traces),
         **coarse_kwargs,
     )
 

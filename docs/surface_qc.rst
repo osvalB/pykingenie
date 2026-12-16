@@ -364,8 +364,17 @@ add no new dose or time information.
   and supply at least two pairs beyond those used for scale. For example,
   a complete curve and one point at another dose can qualify when they
   share Smax. Separate Smax groups cannot make that comparison.
+  At a given elapsed time, concentrations that differ only by roundoff
+  count as one dose in that group. For example, with a single shared
+  Smax, samples at 60 s for doses of 0.3, 0.1 + 0.2 and 1.0 µM supply
+  only two distinct pairs. The same rule applies to each refit.
 
 A single curve can still support a joint association and dissociation fit.
+
+The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
+same dose. The tolerance is eight times double-precision machine epsilon
+times the largest retained positive dose. This comparison leaves the
+concentrations used in the model unchanged.
 
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
@@ -394,9 +403,11 @@ requirement is met. This sampling check does not guarantee a precise fit.
 This requirement applies even with ``force=True`` or pre-fit QC disabled.
 If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
-per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
-to ``fit_one_site_association()`` raise ``ValueError``. Use
-``fit_single_exponentials()`` to estimate the observed rates separately.
+per-curve observed rates remain available in ``fitter.k_obs``. A valid
+steady-state result stays active. Its saved snapshot excludes these
+standalone rates. Direct calls to ``fit_one_site_association()`` raise
+``ValueError``. Use ``fit_single_exponentials()`` to estimate the observed
+rates separately.
 
 Leave-one-out uncertainty for surface kinetics
 ----------------------------------------------
@@ -417,8 +428,11 @@ phase. For joint fits, either phase counts. For association-only fits,
 dissociation samples alone do not count. Fully trimmed SCK injections
 remain in the timeline to carry binding state into later observations.
 For association and joint fits, a zero-dose control starting empty
-cannot constrain the rates and has no omission of its own. A zero-dose
-injection with carryover or an estimated starting state can still count.
+cannot constrain the rates and has no omission of its own. This applies
+to every consecutive blank while the model is known to start empty.
+A zero-dose injection after exposure or with an estimated starting state
+can still measure decay. Eligibility follows the modeled state, even
+when measured blanks contain noise.
 
 **Single-curve fits.** Leaving out the only curve would leave nothing to
 fit. All three standalone LOO checks return ``not_evaluated``, whether or
@@ -447,6 +461,19 @@ The summary applies the following rules.
 
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
+  A successful omission contributes to the summary only if the omitted
+  curve can inform the rates. For an independent curve starting empty,
+  skip blanks and curves with no positive elapsed time after trimming.
+  A single retained dose-time pair can determine its own free Smax alone.
+  It can contribute when its Smax is shared with another informative
+  observation. Repeated readings of the same pair count once. Linked
+  injections can also provide information through carryover.
+
+  For example, consider two well-sampled doses and two additional curves
+  with one retained point and separate Smax values. Omitting either
+  well-sampled curve leaves too few doses. The other two refits can
+  succeed, but neither omission removes rate information. Their estimates
+  are kept and the reported mean and SD are NaN.
 * For dissociation-only fits, both the omitted curve and at least one retained
   curve must have two distinct retained times to contribute to the rate
   summary. A single time point only constrains a curve's own amplitude.
@@ -681,9 +708,15 @@ and its post-fit verdict unchanged.
        print(name, result["flag"], result["reasons"])
        print(result["parameters"])
 
-For two resolved, positive limits, the width is the upper 95% limit
-divided by the lower 95% limit. For example, 2 to 10 nM gives a 5-fold
-width and a warning. The default thresholds are inclusive.
+When both limits are resolved and usable, the saved estimate must be
+positive, finite and inside the interval. The check allows a relative
+tolerance of 1e-6 at either endpoint. A parameter that fails this check
+retains its reported width, even when the interval is narrow.
+
+For estimates that meet these conditions, the width is the upper 95%
+limit divided by the lower 95% limit. For example, an estimate of 4 nM
+with limits of 2 and 10 nM gives a 5-fold width and a warning. The
+default thresholds are inclusive.
 
 * ``pass`` below 5-fold
 * ``warn`` from 5-fold up to, but excluding, 25-fold
@@ -696,6 +729,15 @@ Numerical failures, invalid references, skipped profiles and unusable
 limits also give ``warn``. If the fit has no recorded profiles, the check
 returns ``warn`` with an empty parameter table. Width is missing when the
 two limits cannot be used together.
+
+For one-site steady-state fits, a small signal can cause the optimizer
+to stop near its starting values. When the largest absolute retained
+response across all groups is above zero and strictly below 0.0005
+signal units, the solver scales all groups by the same factor to give
+a peak magnitude of one. This preserves their relative weights and
+leaves Kd in concentration units. The fitter restores amplitudes,
+predictions and covariance to the original units. Checking a saved
+profile never reruns the fit.
 
 The primary and secondary roles follow the LOO check. Each steady-state
 Kd is primary and fitted sigma is secondary. The bivalent second-arm
@@ -741,6 +783,12 @@ individual flags and combined ``Flag``. Each Ktr group appears once. When
 both methods are present, the summary uses LOO group labels. The bivalent
 second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
 remain excluded.
+
+For kinetic heterogeneous-ligand fits, the combined table and its reasons
+use the site numbers from the saved fit, even when only RSS is available.
+Each off-rate stays paired with its Kd. The raw RSS table in
+``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
+can differ from those of an older fit.
 
 * A primary failure gives ``fail``.
 * Otherwise, any warning or secondary failure gives ``warn``. For example,
@@ -796,8 +844,15 @@ the analyzer checks the inputs against those used for the active fit. For
 example, editing a concentration from 0.05 to 0.005 µM raises a
 ``ValueError`` when exporting predictions. The error identifies the affected
 sample. Restore the original inputs or refit the edited data. This check
-also covers signals, time points, trimming, Smax groups, cycle assignments
-and recorded phase transitions. Display names can change freely.
+also covers signals, time points, trimming, Smax groups, cycle assignments,
+recorded phase transitions and the traces with an estimated initial state.
+Trace index zero identifies the first curve. Equivalent NumPy arrays of
+trace indices or cycle labels are accepted. Display names can change freely.
+
+For a dissociation-only fit, the stored signals and times must match the
+original observations within the fitted time limit. If those stored arrays
+are edited, restore the intact saved fit or refit before reporting results.
+Switching models leaves the original snapshot available for recovery.
 
 Raw exports and pre-fit QC use the current data. Previously computed
 ``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
@@ -884,21 +939,28 @@ Dissociation fraction and parameter bounds
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and
-  ``start > 0``. This uses the measured step, including measurements after
-  a time-limited fit's prediction ends. At the highest concentration
+  ``start > 0``. For an active dissociation-only fit, the calculation also
+  excludes samples at or beyond its time limit. At the highest concentration
   in either mode, one replicate strictly above **5%** makes the diagnostic
   ``pass``. If at least one fraction is available and none exceeds 5%,
   it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
   classifier adds an upper-limit warning for ``k_off`` and KD only when
   the fraction diagnostic warns **and** the active fit includes a
   dissociation prediction. A missing fraction adds no reason by itself.
+* **Skipped highest dose.** When every replicate at the highest concentration
+  falls outside the dissociation-only fit window, the fraction diagnostic
+  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
+  with fitted points. If at least one fraction there is available and none
+  exceeds the configured threshold, QC warns that ``k_off`` may only be an
+  upper limit. This additional warning leaves bound failures intact.
 * **Parameter bounds.** For each fitted parameter and each bound, the
   parameter is near that bound when ``abs(value - bound) <= 0.01 *
   abs(bound)``. A zero bound requires an exact zero. The lower bound is
   used if both match. Parameters whose names begin with ``Kd``, ``k_``,
   or ``sigma`` fail at a bound. Other parameters at a bound, such as a
-  fitted Smax or t0, warn. With the upper-limit warning above, a parameter
-  beginning with ``Kd`` or ``k_off`` near its **lower** bound contributes
+  fitted Smax or t0, warn. When the original highest-dose diagnostic warns
+  and the fit predicts dissociation, a parameter beginning with ``Kd`` or
+  ``k_off`` near its **lower** bound contributes
   a warning instead of a failure. Upper bounds and other binding
   parameters still fail.
 
