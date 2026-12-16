@@ -512,10 +512,15 @@ class KineticsFitter(KineticsFitterGeneral):
         options.update(self._phase_switch_options(omitted))
         return options
 
+    def _uses_association_timing(self):
+        """Use the wash timeline for SCK and respect explicit independent injections."""
+        return ((self.is_single_cycle or self.cycle_id is not None)
+                and self.time_disso_lst is not None and any(len(t) for t in self.time_disso_lst))
+
     def _association_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *, restart=False):
         """Keep the dissociation timeline when scoring only association points."""
         options = {'mask_lst': trim_masks(time_assoc_lst, self.trim_time)}
-        if self.cycle_id is not None and time_disso_lst is not None:
+        if self._uses_association_timing():
             options['disso_time_lst'] = time_disso_lst
             options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
@@ -1428,7 +1433,7 @@ class KineticsFitter(KineticsFitterGeneral):
         support = self._association_loo_support()
         informative = []
         state_refits = set()
-        if self.cycle_id is not None and self.time_disso_lst is not None:
+        if self._uses_association_timing():
             state_refits = _loo_state_refit_indices(
                 self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
