@@ -127,6 +127,37 @@ def test_two_distinct_positive_times_suffice_for_second_local_dose():
     np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX, SMAX])
 
 
+@pytest.mark.parametrize("replicate", [0.3, 0.1 + 0.2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_smax_does_not_count_roundoff_as_a_third_endpoint(replicate, reverse):
+    doses = [0.3, replicate, 1.0]
+    if reverse:
+        doses.reverse()
+    fitter = series(doses, trim_time=60.0)
+    with pytest.raises(ValueError, match="two distinct positive concentrations"):
+        fitter.fit_one_site_association(shared_smax=True)
+
+    # A genuinely different time can still identify both rates.
+    fitter.trim_time = 59.5
+    fitter.fit_one_site_association(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX])
+    np.testing.assert_array_equal(fitter.lig_conc_lst, doses)
+
+
+def test_loo_cannot_count_a_repeated_endpoint_as_a_third_observation():
+    fitter = series([0.3, 0.1 + 0.2, 1.0, 2.0], trim_time=10.5)
+    for i in range(3):
+        keep = fitter.time_assoc_lst[i] <= fitter.trim_time
+        fitter.time_assoc_lst[i] = fitter.time_assoc_lst[i][keep]
+        fitter.assoc_lst[i] = fitter.assoc_lst[i][keep]
+
+    # Dropping the fourth curve leaves only two distinct dose-time pairs.
+    fitter.fit_one_site_association(shared_smax=True, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=1e-5)
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * 3, rtol=1e-5)
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * 3, rtol=1e-5)
+
+
 def test_two_single_points_cannot_resolve_two_rates_and_a_shared_scale():
     fitter = series([0.3, 1.0], trim_time=60.0)
     with pytest.raises(ValueError, match="two distinct positive concentrations"):
@@ -147,6 +178,67 @@ def test_sparse_dose_counts_in_refits_only_when_it_shares_a_scale(shared, groups
     np.testing.assert_allclose(fitter.Kd_loo, [KD] * valid_folds)
     np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * valid_folds)
     assert np.isnan(fitter.Kd_loo_std) == (valid_folds < 2)
+
+
+@pytest.mark.parametrize("shared,groups,has_summary", [
+    (False, [0, 0, 0, 0], False),
+    (True, [0, 0, 1, 2], False),
+    (True, [0, 0, 0, 0], True),
+])
+def test_independent_omissions_must_inform_the_rate(shared, groups, has_summary):
+    fit = series([0.2, 0.8, 1.2, 2.0], smax_id=groups, trim_time=1.)
+    for i in (2, 3):
+        # Only t = 1 survives. Repeating that reading cannot determine a rate.
+        idx = [0, 1, 2, 2]
+        fit.time_assoc_lst[i] = fit.time_assoc_lst[i][idx]
+        fit.assoc_lst[i] = fit.assoc_lst[i][idx]
+    fit.fit_one_site_association(shared_smax=shared)
+    a = KineticsAnalyzer()
+    a.add_fitting(fit, "sample")
+    params = fit.params.copy()
+    good, bad = a.calculate_leave_one_out_errors()
+    assert bool(good) == has_summary
+    assert bool(bad) != has_summary
+    np.testing.assert_array_equal(fit.params, params)
+    assert len(fit.Kd_loo) == (4 if has_summary else 2)
+    assert np.isnan(fit.Kd_loo_std) != has_summary
+    assert np.isnan(fit.k_off_loo_std) != has_summary
+    assert fit.df_fit_loo.isna().all(axis=None) != has_summary
+
+
+@pytest.mark.parametrize("extra", ["trimmed", "blank", "roundoff"])
+def test_uninformative_association_omissions_keep_estimates_without_reporting_sd(extra):
+    doses = {"trimmed": [0.1, 0.2], "blank": [0.0, 0.0], "roundoff": [0.3, 0.1 + 0.2]}
+    groups = [0, 0, 1, 1] if extra == "roundoff" else [0, 0, 0, 0]
+    fit = series([0.5, 2.0] + doses[extra], smax_id=groups, trim_time=1.0)
+    if extra != "blank":
+        count = 2 if extra == "trimmed" else 3
+        for i in (2, 3):
+            fit.time_assoc_lst[i] = fit.time_assoc_lst[i][:count]
+            fit.assoc_lst[i] = fit.assoc_lst[i][:count]
+    fit.fit_one_site_association(shared_smax=True, calc_loo=True)
+    # Fully trimmed curves do not contribute an omission of their own.
+    expected = 0 if extra == "trimmed" else 2
+    assert len(fit.Kd_loo) == len(fit.k_off_loo) == expected
+    assert np.isfinite(fit.Kd_loo).all() and np.isfinite(fit.k_off_loo).all()
+    assert np.isnan([fit.Kd_loo_mean, fit.Kd_loo_std, fit.k_off_loo_mean, fit.k_off_loo_std]).all()
+    assert fit.fit_results[fit.active_fit_result]["df_fit_loo"].isna().all(axis=None)
+
+
+def test_mixed_association_omissions_use_only_informative_estimates_for_sd():
+    fit = series([0.5, 0.1, 1.0, 2.0], trim_time=1.0)
+    fit.time_assoc_lst[1] = fit.time_assoc_lst[1][:3]
+    fit.assoc_lst[1] = fit.assoc_lst[1][:3]
+    rng = np.random.default_rng(12)
+    for y in fit.assoc_lst:
+        y += rng.normal(0.0, 0.001, len(y))
+    fit.fit_one_site_association(shared_smax=False, calc_loo=True)
+    for name in ("Kd", "k_off"):
+        estimates = getattr(fit, name + "_loo")
+        assert len(estimates) == 4
+        used = np.delete(estimates, 1)
+        assert getattr(fit, name + "_loo_mean") == pytest.approx(np.mean(used))
+        assert getattr(fit, name + "_loo_std") == pytest.approx(np.std(used))
 
 
 def test_skipped_resubmission_clears_standalone_rates():
@@ -229,6 +321,103 @@ def test_a_single_valid_loo_refit_does_not_give_zero_uncertainty():
     np.testing.assert_allclose(fitter.k_off_loo, [KOFF])
     assert np.isnan(fitter.Kd_loo_std) and np.isnan(fitter.k_off_loo_std)
     assert fitter.df_fit_loo.isna().all().all()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_roundoff_replicates_do_not_supply_a_second_dose(shared):
+    doses = [0.3, 0.1 + 0.2]
+    fitter = series(doses)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "replicates")
+    with pytest.warns(UserWarning, match="replicates: .*two distinct positive concentrations"):
+        assert analyzer.submit_kinetics_fitting(
+            fitting_region="association", shared_smax=shared, force=True) == ([], [fitter])
+    assert fitter.params is None and analyzer.postfit_qc_results == {}
+    np.testing.assert_allclose(fitter.k_obs, [0.06, 0.06])
+    assert fitter.lig_conc_lst == [0.3, 0.1 + 0.2]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_roundoff_replicates_cannot_support_a_leave_one_out_refit(shared):
+    fitter = series([0.1 + 0.2, 0.3, 2.0])
+    fitter.fit_one_site_association(shared_smax=shared, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
+    np.testing.assert_allclose(fitter.Kd_loo, [KD, KD])
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF, KOFF])
+
+
+@pytest.mark.parametrize("scale", [1e-8, 1.0, 1e8])
+def test_roundoff_tolerance_scales_with_concentration(scale):
+    def fit(ratio):
+        # Scale concentrations and Kd together so the two responses stay the same.
+        source = series([1.0, ratio])
+        return fit_one_site_association(
+            source.assoc_lst, source.time_assoc_lst, [scale, ratio * scale],
+            [KD * scale, KOFF, SMAX, SMAX], [0.01 * scale, 1e-6, 0.0, 0.0],
+            [10 * scale, 1.0, 100.0, 100.0], shared_smax=False)
+
+    with pytest.raises(ValueError, match="two distinct positive concentrations"):
+        fit(np.nextafter(1.0, np.inf))
+    params, _, _ = fit(1.1)
+    np.testing.assert_allclose(params[:2], [KD * scale, KOFF])
+
+
+def steady_state_with_one_retained_dose():
+    fitter = series([0.1, 0.3, 1.0, 3.0, 6.0], trim_time=65.0)
+    # All doses have a plateau, but only the longest injection survives the kinetic trim.
+    time = np.arange(0.0, 300.5, 0.5)
+    fitter.time_assoc_lst[0] = time
+    signal = one_site_association_analytical(time, 0, SMAX, KOFF, KD, 0.1)
+    fitter.assoc_lst[0] = signal
+    wash = np.arange(0.0, 12.1, 0.5)
+    fitter.time_disso_lst[0] = time[-1] + wash
+    fitter.disso_lst[0] = signal[-1] * np.exp(-KOFF * wash)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "sample")
+    fitter.fit_steady_state_one_site()
+    return analyzer, fitter
+
+
+@pytest.mark.parametrize("compute", [True, False])
+def test_rejected_association_preserves_valid_steady_state(compute):
+    analyzer, fitter = steady_state_with_one_retained_dose()
+    key = fitter.active_fit_result
+    table = fitter.fit_params_ss.copy()
+    params = fitter.params.copy()
+    for requested in (compute, not compute):
+        with pytest.warns(UserWarning, match="sample: .*two distinct positive concentrations"):
+            assert analyzer.submit_kinetics_fitting(
+                fitting_region="association", force=True, compute_k_obs=requested) == ([], [fitter])
+        assert fitter.active_fit_result == key and fitter.validate_fit_result()
+        assert fitter.fit_params_ss.equals(table)
+        np.testing.assert_array_equal(fitter.params, params)
+        assert analyzer.get_fitting_results().empty and analyzer.postfit_qc_results == {}
+        assert hasattr(fitter, "k_obs") == requested
+        if requested:
+            assert np.isfinite(fitter.k_obs[0])
+            assert np.isnan(fitter.k_obs[1:]).all()
+        assert "k_obs" not in fitter.fit_results[key]
+        assert "k_obs" not in fitter.fit_result_history[key][0]
+    fitter.save_fit_result("equilibrium")
+    fitter.restore_fit_result("equilibrium")
+    assert fitter.fit_params_ss.equals(table)
+    assert not hasattr(fitter, "k_obs")
+
+
+def test_rejected_association_clears_stale_steady_state_only():
+    analyzer, fitter = steady_state_with_one_retained_dose()
+    key = fitter.active_fit_result
+    table = fitter.fit_params_ss.copy()
+    fitter.lig_conc_lst[0] = 0.15
+    with pytest.warns(UserWarning, match="sample: .*two distinct positive concentrations"):
+        assert analyzer.submit_kinetics_fitting(
+            fitting_region="association", force=True) == ([], [fitter])
+    assert fitter.active_fit_result is None and fitter.fit_params_ss is None
+    assert np.isfinite(fitter.k_obs[0])
+    fitter.lig_conc_lst[0] = 0.1
+    fitter.restore_fit_result(key)
+    assert fitter.fit_params_ss.equals(table)
+    assert not hasattr(fitter, "k_obs")
 
 
 def _short_second_injection(samples=6, *, trim_time=1.0, groups=None):

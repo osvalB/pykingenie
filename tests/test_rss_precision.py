@@ -36,12 +36,38 @@ def controlled_fit(rows, *, model='one_site_dissociation', params=(1.5,)):
     (4.999, 'pass'), (5, 'warn'), (24.999, 'warn'), (25, 'fail'), (30, 'fail'),
 ])
 def test_inclusive_thresholds(width, expected):
-    analyzer = controlled_fit([profile(KOFF, 0.3, 0.3 * width)])
+    analyzer = controlled_fit([profile(KOFF, 0.3, 0.3 * width)], params=[1.])
     result = analyzer.check_rss_precision()['sample']
     row = result['parameters'].iloc[0]
     assert result['flag'] == row['Flag'] == expected
     assert row['Width (fold)'] == pytest.approx(width)
     assert bool(result['reasons']) == (expected != 'pass')
+
+
+@pytest.mark.parametrize('estimate', [0.29, 1.5, 0., -1., np.nan, np.inf])
+def test_resolved_profile_must_contain_a_positive_finite_estimate(estimate):
+    # The upper limit is 1.4997, below 1.5 even though the width passes.
+    analyzer = controlled_fit([profile(KOFF, 0.3, 0.3 * 4.999)], params=[estimate])
+    result = analyzer.check_rss_precision()['sample']
+    row = result['parameters'].iloc[0]
+    assert result['flag'] == row['Flag'] == 'fail'
+    assert row['Width (fold)'] == pytest.approx(4.999)
+    assert 'estimate' in row['Reason']
+
+
+@pytest.mark.parametrize('estimate', [1., 2., 1. - 5e-7, 2. + 1e-6])
+def test_rss_containment_allows_roundoff_at_either_endpoint(estimate):
+    analyzer = controlled_fit([profile(KOFF)], params=[estimate])
+    assert analyzer.check_rss_precision()['sample']['flag'] == 'pass'
+
+
+def test_secondary_estimate_outside_profile_only_warns_overall():
+    analyzer = controlled_fit([profile(KD), profile(KOFF), profile('sigma')],
+                              model='two_site_association_and_dissociation', params=[1.5, 1.5, 3.])
+    analyzer.fittings['sample'].fit_sigma = True
+    result = analyzer.check_rss_precision()['sample']
+    assert result['parameters']['Flag'].tolist() == ['pass', 'pass', 'fail']
+    assert result['flag'] == 'warn'
 
 
 @pytest.mark.parametrize('left, right, expected', [
