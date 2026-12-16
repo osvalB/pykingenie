@@ -1497,8 +1497,9 @@ class KineticsAnalyzer:
             ``parameters`` table of valid and eligible counts and percentages,
             and an ``omissions`` table identifying each missing estimate by
             parameter, trace, dose, cycle, group, status and reason.
-            Unavailable LOO results warn. Secondary failures contribute at
-            most a warning. Disabled post-error QC returns an empty dictionary.
+            A single fitted curve gives ``not_evaluated``. Otherwise, unavailable
+            LOO results warn. Secondary failures contribute at most a warning.
+            Disabled post-error QC returns an empty dictionary.
             This check never runs refits.
         """
         return self._check_surface_errors(
@@ -1522,7 +1523,8 @@ class KineticsAnalyzer:
             ``parameters`` table. The table shows each parameter's role, full-fit
             value, informative count, LOO mean, population SD, CV and flag.
             A secondary failure contributes only a warning to the fit. Without
-            an evaluable primary parameter the flag is ``not_evaluated``.
+            an evaluable primary parameter or with only one fitted curve,
+            the flag is ``not_evaluated``.
             Disabled post-error QC returns an empty dictionary.
         """
         return self._check_surface_errors(
@@ -1548,8 +1550,8 @@ class KineticsAnalyzer:
             Each active surface kinetic fit has a flag, reasons, a
             ``parameters`` table with the most influential omission for each
             parameter, and an ``omissions`` table with all usable comparisons.
-            Missing comparisons warn. Disabled post-error QC returns an
-            empty dictionary.
+            A single fitted curve gives ``not_evaluated``. Otherwise, missing
+            comparisons warn. Disabled post-error QC returns an empty dictionary.
         """
         return self._check_surface_errors(
             loo_influence, kinetics_only=True, loo_influence_warn=loo_influence_warn,
@@ -1630,9 +1632,10 @@ class KineticsAnalyzer:
     def classify_posterror_qc(self):
         """Combine recorded uncertainty checks for active surface fits.
 
-        Existing LOO results activate robustness, coverage and influence.
-        Existing RSS profiles activate precision, including for steady-state
-        fits. This method never refits or changes pre-fit or post-fit QC.
+        Existing LOO results activate robustness, coverage and influence
+        for fits with at least two curves. With a single fitted curve,
+        only RSS precision contributes, just as for steady-state fits.
+        This method never refits or changes pre-fit or post-fit QC.
 
         Returns
         -------

@@ -186,7 +186,7 @@ def test_loo_needs_two_informative_omissions_and_preserves_fit_and_qc(region, le
     details = fitter.df_fit_loo_details
     coverage = analyzer.check_loo_coverage()["sample"]
     if len(lengths) == 1:
-        assert coverage["flag"] == "warn" and coverage["parameters"].empty
+        assert coverage["flag"] == "not_evaluated" and coverage["parameters"].empty
         assert details.empty and "k_off [1/s]" in details
     else:
         assert details["Trace"].tolist() == list(range(1, len(lengths) + 1))
@@ -207,6 +207,54 @@ def test_loo_needs_two_informative_omissions_and_preserves_fit_and_qc(region, le
         # Dropping the first, one-point trace cannot change the shared rate.
         assert fitter.k_off_loo_mean == pytest.approx(np.mean(fitter.k_off_loo[1:]))
         assert fitter.k_off_loo_std == pytest.approx(np.std(fitter.k_off_loo[1:]))
+
+
+@pytest.mark.parametrize("region", ["association_dissociation", "dissociation"])
+def test_single_curve_posterror_qc_ignores_loo_and_keeps_rss_verdict(region):
+    t = np.arange(121.)
+    rng = np.random.default_rng(222)
+    association = one_site_association_analytical(t, 0, 100, 0.05, 0.5, 0.5) + rng.normal(0, 0.12, t.size)
+    dissociation = association[-1] * np.exp(-0.05 * t) + rng.normal(0, 0.12, t.size)
+    fit = KineticsFitter([t], [association], [0.5], [t[-1] + t], [dissociation], name_lst=["sample"])
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    assert analyzer.submit_kinetics_fitting(fitting_region=region) == ([fit], [])
+    verdict = analyzer.postfit_qc_results["sample"]
+
+    for attempted in (False, True):
+        if attempted:
+            assert analyzer.calculate_leave_one_out_errors() == ([], [fit])
+            assert fit.df_fit_loo_details.empty
+        for check in (analyzer.check_loo_robustness, analyzer.check_loo_coverage, analyzer.check_loo_influence):
+            result = check()["sample"]
+            assert result["flag"] == "not_evaluated"
+            assert "two fitted curves" in result["reasons"][0]
+        combined = analyzer.classify_posterror_qc()["sample"]
+        assert combined["flag"] == "not_evaluated" and not combined["checks"]
+
+    fit.calculate_ci95()
+    for settings, expected in [({}, "pass"), ({"rss_width_warn": 1}, "warn"),
+                               ({"rss_width_warn": 1, "rss_width_fail": 1.0001}, "fail")]:
+        analyzer.set_posterror_qc(**settings)
+        combined = analyzer.classify_posterror_qc()["sample"]
+        assert list(combined["checks"]) == ["rss_precision"]
+        assert combined["flag"] == combined["checks"]["rss_precision"]["flag"] == expected
+        assert all("LOO" not in reason for reason in combined["reasons"])
+    assert analyzer.postfit_qc_results["sample"] is verdict
+
+
+def test_dissociation_loo_with_one_trace_after_trimming_is_inapplicable():
+    t = np.arange(21.)
+    times = [t + 25, t[:2] + 50]
+    signals = [np.exp(-0.03 * (dt - dt[0])) for dt in times]
+    fit = KineticsFitter([t, t], [t, t], [0.1, 0.2], times, signals, trim_time=2)
+    fit.fit_one_site_dissociation(time_limit=9, calc_loo=True)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    assert fit.df_fit_loo_details.empty
+    assert analyzer.check_loo_coverage()["sample"]["flag"] == "not_evaluated"
+    assert analyzer.check_loo_influence()["sample"]["flag"] == "not_evaluated"
+    assert analyzer.classify_posterror_qc()["sample"]["flag"] == "not_evaluated"
 
 
 def test_mass_transport_keeps_shared_estimates_with_one_refit_per_group():
