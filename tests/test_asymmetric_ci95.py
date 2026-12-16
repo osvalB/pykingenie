@@ -362,12 +362,17 @@ def test_kinetic_profile_retries_binding_rate_bounds(required_rate, failed_facto
         fitted = [constrained_rate, 2.0] if fixed_koff else [profile_value, constrained_rate, 2.0]
         return np.asarray(fitted), None, [prediction]
 
+    diagnostics = {}
     limits = _kinetic_ci95(
         fit_model, ([observed],), ([original_fit],), (None,),
-        params, lower, upper, {'koff': 0},
+        params, lower, upper, {'koff': 0}, diagnostics=diagnostics,
     )['koff']
 
     assert attempted == expected_factors
+    diagnostic = diagnostics["koff"]
+    assert diagnostic.factors == [1, *expected_factors]
+    status = "nuisance_bound" if required_rate >= expected_factors[-1] else "resolved"
+    assert diagnostic.status == [status, status]
     if required_rate >= expected_factors[-1]:
         assert np.isnan(limits).all()
     else:
@@ -447,10 +452,13 @@ def test_kinetic_profile_needs_residual_degrees_of_freedom():
         """
         pytest.fail("A profile needs more observations than fitted parameters")
 
+    diagnostics = {}
     limits = _kinetic_ci95(
         fit_model, ([observed],), ([observed],), (None,),
-        [0.1, 1.5], [0.001, 0.1], [1, 5], {'koff': 0},
+        [0.1, 1.5], [0.001, 0.1], [1, 5], {'koff': 0}, diagnostics=diagnostics,
     )
+    assert diagnostics["koff"].status == ["invalid_reference"] * 2
+    assert diagnostics["koff"].factors == []
 
     assert np.isnan(limits['koff']).all()
 
@@ -609,6 +617,8 @@ def test_dissociation_only_limit_uses_time_limit_and_trimming(last_trace):
     ci = fitter.fit_params_kinetics_ci95
     assert ci["Parameter"].tolist() == ["k_off [1/s]"]
     assert fitter.fit_results["one_site_dissociation"]["fit_params_kinetics_ci95"].equals(ci)
+    assert fitter.df_fit_ci95_details[ci.columns].equals(ci)
+    assert fitter.df_fit_ci95_details.at[0, "Lower status"] == "resolved"
     lower, upper = ci.loc[0, ["95% CI lower", "95% CI upper"]]
     assert lower < fitter.k_off < upper
 
@@ -680,6 +690,9 @@ def test_association_profile_is_unavailable_when_the_saved_fit_is_at_smax_bound(
     columns = ["95% CI lower", "95% CI upper"]
     assert constrained.fit_params_kinetics_ci95["Parameter"].tolist() == ["Kd [µM]", "k_off [1/s]"]
     assert constrained.fit_params_kinetics_ci95[columns].isna().all().all()
+    details = constrained.df_fit_ci95_details
+    assert details[["Lower status", "Upper status"]].eq("fit_at_bound").all(axis=None)
+    assert details["Bound factors"].tolist() == [(), ()]
     assert np.isfinite(amplitudes_open.fit_params_kinetics_ci95[columns]).all().all()
     assert constrained.fit_results[constrained.active_fit_result]["fit_params_kinetics_ci95"].equals(
         constrained.fit_params_kinetics_ci95,
@@ -844,3 +857,63 @@ def test_two_site_requires_positive_finite_fixed_sigma(sigma_value):
         fit_two_site_assoc_and_disso(
             [], [], [], [], [], [], [], [], fixed_sigma=True, sigma_value=sigma_value,
         )
+
+
+@pytest.mark.parametrize("bounds, expected", [
+    ((0.6, 2.0), ["target_not_reached", "not_evaluated"]),
+    ((0.1, 1.4), ["discarded", "target_not_reached"]),
+])
+def test_bound_limited_profile_identifies_which_side_stopped_the_search(bounds, expected):
+    diagnostic = fitting_surface._ProfileDiagnostic()
+    limits, retry = _profile_kinetic_ci95(
+        lambda value, start: ((value - 1.0) ** 2, start), 1.0, 0.25, [], FACTORS,
+        bounds=bounds, best_rss=0.0, at_bound=lambda value, fitted: False, diagnostic=diagnostic,
+    )
+    assert np.isnan(limits).all() and not retry
+    assert diagnostic.status == expected
+    assert all(diagnostic.reason)
+
+
+def test_refit_failure_records_one_side_without_changing_profile_calls():
+    calls = []
+
+    def fit_fixed(value, start):
+        calls.append(value)
+        if value > 1:
+            raise RuntimeError("upper refit failed")
+        return (value - 1) ** 2, start
+
+    args = (fit_fixed, 1.0, 0.25, [], FACTORS)
+    expected, _ = _profile_kinetic_ci95(*args)
+    expected_calls = calls.copy()
+    calls.clear()
+    diagnostic = fitting_surface._ProfileDiagnostic()
+    actual, _ = _profile_kinetic_ci95(*args, diagnostic=diagnostic)
+    np.testing.assert_array_equal(actual, expected)
+    assert calls == expected_calls
+    assert diagnostic.status == ["resolved", "optimization_failed"]
+    assert diagnostic.reason == [None, "upper refit failed"]
+
+
+@pytest.mark.parametrize("failure", ["optimization_failed", "invalid_reference", "fit_at_bound"])
+def test_kinetic_retry_reports_final_reference_failure(failure):
+    observed = np.zeros(10)
+    predictions = np.ones_like(observed)
+
+    def refit(initial_parameters, low_bounds, high_bounds, *, fixed_Kd=False, Kd_value=None):
+        if fixed_Kd:
+            return high_bounds, None, [predictions]  # nuisance bound forces a retry
+        if failure == "optimization_failed":
+            raise RuntimeError("widened fit failed")
+        if failure == "invalid_reference":
+            return initial_parameters, None, [predictions * np.nan]
+        return np.array([low_bounds[0], 1.0]), None, [predictions]
+
+    diagnostics = {}
+    intervals = _kinetic_ci95(
+        refit, ([observed],), ([predictions],), (None,), [1.0, 1.0],
+        [0.1, 0.1], [10., 10.], {"Kd": 0}, diagnostics=diagnostics,
+    )
+    assert np.isnan(intervals["Kd"]).all()
+    assert diagnostics["Kd"].status == [failure] * 2
+    assert diagnostics["Kd"].factors == ([1, 5] if failure == "fit_at_bound" else [1, 5, 50, 1000])

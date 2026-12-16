@@ -328,3 +328,28 @@ def test_early_wash_projection_keeps_ordinary_bounds():
     fit.fit_one_site_assoc_and_disso()
     assert fit.p0[2] == pytest.approx(expected)
     assert fit.high_bounds[2] == pytest.approx(100 * fit.p0[2])
+
+
+@pytest.mark.parametrize("factor", [None, 30., 100.])
+def test_late_wash_factor_survives_trimming_an_entire_injection(factor):
+    fit = _late_washes(.08)
+    fit.time_disso_lst[-1] = fit.time_disso_lst[-1][:10]
+    fit.disso_lst[-1] = fit.disso_lst[-1][:10]
+    if factor is not None:
+        fit.Smax_upper_bound_factor = factor
+    fit.fit_steady_state_one_site()
+    fit.fit_one_site_assoc_and_disso()
+    if factor is None:
+        assert fit.high_bounds[2] > SMAX
+        np.testing.assert_allclose(fit.params[:3], [KD, .08, SMAX], rtol=1e-5)
+    else:
+        assert fit.high_bounds[2] == pytest.approx(fit.p0[2] * factor)
+
+
+def test_single_cycle_analyzer_preserves_explicit_smax_factor():
+    fit = series([.1, .3, .6], linked=True)
+    fit.Smax_upper_bound_factor = 30.
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    analyzer.submit_steady_state_fitting(force=True)
+    assert fit.Smax_upper_bound_factor == 30.

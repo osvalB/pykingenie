@@ -129,6 +129,16 @@ def test_loo_skips_invalid_data_and_keeps_successful_fit(model, method_name, exp
         np.testing.assert_allclose(estimates, [value], rtol=1e-5)
         assert np.isnan(getattr(fitter, attribute + "_mean"))
         assert np.isnan(getattr(fitter, attribute + "_std"))
+    details = fitter.df_fit_loo_details
+    assert details["Trace"].tolist() == [1, 2, 3]
+    assert details["Injection_concentration_micromolar"].tolist() == fitter.lig_conc_lst
+    assert details["Cycle_ID"].isna().all()
+    assert details["Smax_ID"].tolist() == [0, 0, 0]
+    assert details["Status"].tolist() == ["failed", "failed", "success"]
+    assert details["Reason"].notna().tolist() == [True, True, False]
+    values = details[fitter.df_fit_loo.columns]
+    assert values.iloc[:2].isna().all(axis=None)
+    np.testing.assert_allclose(values.iloc[2], list(expected.values()), rtol=1e-5)
     assert fitter.df_fit_loo.shape == (1, len(expected))
     assert fitter.df_fit_loo.isna().all(axis=None)
 
@@ -173,6 +183,21 @@ def test_loo_needs_two_informative_omissions_and_preserves_fit_and_qc(region, le
     np.testing.assert_array_equal(fitter.params, params)
     assert analyzer.postfit_qc_results["sample"] is verdict
     assert len(fitter.k_off_loo) == n_refits
+    details = fitter.df_fit_loo_details
+    coverage = analyzer.check_loo_coverage()["sample"]
+    if len(lengths) == 1:
+        assert coverage["flag"] == "not_evaluated" and coverage["parameters"].empty
+        assert details.empty and "k_off [1/s]" in details
+    else:
+        assert details["Trace"].tolist() == list(range(1, len(lengths) + 1))
+        assert coverage["flag"] == ("fail" if lengths.count(120) < 2 else "warn")
+        assert coverage["parameters"].at[0, "Eligible refits"] == len(lengths)
+        assert coverage["omissions"].at[0, "Status"] == "uninformative"
+        assert details.at[0, "Status"] == "uninformative"
+        assert details.at[0, "k_off [1/s]"] == fitter.k_off_loo[0]
+        if lengths.count(120) == 1:
+            assert details.iloc[-1]["Status"] == "insufficient_information"
+            assert np.isnan(details.iloc[-1]["k_off [1/s]"])
     if lengths.count(120) < 2:
         assert (successful, failed) == ([], [fitter])
         assert np.isnan(fitter.k_off_loo_mean) and np.isnan(fitter.k_off_loo_std)
@@ -182,6 +207,54 @@ def test_loo_needs_two_informative_omissions_and_preserves_fit_and_qc(region, le
         # Dropping the first, one-point trace cannot change the shared rate.
         assert fitter.k_off_loo_mean == pytest.approx(np.mean(fitter.k_off_loo[1:]))
         assert fitter.k_off_loo_std == pytest.approx(np.std(fitter.k_off_loo[1:]))
+
+
+@pytest.mark.parametrize("region", ["association_dissociation", "dissociation"])
+def test_single_curve_posterror_qc_ignores_loo_and_keeps_rss_verdict(region):
+    t = np.arange(121.)
+    rng = np.random.default_rng(222)
+    association = one_site_association_analytical(t, 0, 100, 0.05, 0.5, 0.5) + rng.normal(0, 0.12, t.size)
+    dissociation = association[-1] * np.exp(-0.05 * t) + rng.normal(0, 0.12, t.size)
+    fit = KineticsFitter([t], [association], [0.5], [t[-1] + t], [dissociation], name_lst=["sample"])
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    assert analyzer.submit_kinetics_fitting(fitting_region=region) == ([fit], [])
+    verdict = analyzer.postfit_qc_results["sample"]
+
+    for attempted in (False, True):
+        if attempted:
+            assert analyzer.calculate_leave_one_out_errors() == ([], [fit])
+            assert fit.df_fit_loo_details.empty
+        for check in (analyzer.check_loo_robustness, analyzer.check_loo_coverage, analyzer.check_loo_influence):
+            result = check()["sample"]
+            assert result["flag"] == "not_evaluated"
+            assert "two fitted curves" in result["reasons"][0]
+        combined = analyzer.classify_posterror_qc()["sample"]
+        assert combined["flag"] == "not_evaluated" and not combined["checks"]
+
+    fit.calculate_ci95()
+    for settings, expected in [({}, "pass"), ({"rss_width_warn": 1}, "warn"),
+                               ({"rss_width_warn": 1, "rss_width_fail": 1.0001}, "fail")]:
+        analyzer.set_posterror_qc(**settings)
+        combined = analyzer.classify_posterror_qc()["sample"]
+        assert list(combined["checks"]) == ["rss_precision"]
+        assert combined["flag"] == combined["checks"]["rss_precision"]["flag"] == expected
+        assert all("LOO" not in reason for reason in combined["reasons"])
+    assert analyzer.postfit_qc_results["sample"] is verdict
+
+
+def test_dissociation_loo_with_one_trace_after_trimming_is_inapplicable():
+    t = np.arange(21.)
+    times = [t + 25, t[:2] + 50]
+    signals = [np.exp(-0.03 * (dt - dt[0])) for dt in times]
+    fit = KineticsFitter([t, t], [t, t], [0.1, 0.2], times, signals, trim_time=2)
+    fit.fit_one_site_dissociation(time_limit=9, calc_loo=True)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    assert fit.df_fit_loo_details.empty
+    assert analyzer.check_loo_coverage()["sample"]["flag"] == "not_evaluated"
+    assert analyzer.check_loo_influence()["sample"]["flag"] == "not_evaluated"
+    assert analyzer.classify_posterror_qc()["sample"]["flag"] == "not_evaluated"
 
 
 def test_mass_transport_keeps_shared_estimates_with_one_refit_per_group():
@@ -210,5 +283,55 @@ def test_mass_transport_keeps_shared_estimates_with_one_refit_per_group():
     assert fitter.df_fit_loo.isna().iloc[0].tolist() == [False, False, True, True]
     saved = fitter.fit_results[fitter.active_fit_result]
     assert saved["df_fit_loo"].equals(fitter.df_fit_loo)
+    details = fitter.df_fit_loo_details
+    assert details["Status"].tolist() == ["success", "success"]
+    assert details["Smax_ID"].tolist() == [0, 1]
+    np.testing.assert_allclose(details[fitter.df_fit_loo.columns[-2:]],
+                               [[np.nan, 0.6], [0.3, np.nan]], rtol=0.05)
+    assert saved["df_fit_loo_details"].equals(details)
+    coverage = analyzer.check_loo_coverage()["sample"]
+    assert coverage["flag"] == "warn" and coverage["omissions"].empty
+    assert coverage["parameters"]["Eligible refits"].tolist() == [2, 2, 1, 1]
+    assert coverage["parameters"]["Flag"].tolist() == ["pass", "pass", "fail", "fail"]
     assert saved["ktr_loo"] == fitter.ktr_loo
     assert np.isnan(saved["ktr_loo_stds"]).all()
+
+
+def test_mixed_loo_outcomes_keep_returned_values_without_extra_refits(monkeypatch):
+    fitter = _create_loo_fitter()
+    calls = []
+
+    def refit(**kwargs):
+        doses = kwargs["analyte_conc_lst"]
+        calls.append(doses)
+        if 1.0 not in doses:
+            raise RuntimeError("optimizer did not converge")
+        kd = np.nan if 0.2 not in doses else 0.6
+        return [kd, 0.03, 5.0], None, None, None
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_assoc_and_disso", refit)
+    fitter.one_site_assoc_and_disso_loo()
+    assert calls == [[1.0, 3.0], [0.2, 3.0], [0.2, 1.0]]
+    details = fitter.df_fit_loo_details
+    assert details["Status"].tolist() == ["non_finite", "failed", "success"]
+    assert details.at[1, "Reason"] == "RuntimeError: optimizer did not converge"
+    np.testing.assert_allclose(details["Kd [µM]"], [np.nan, np.nan, 0.6])
+    np.testing.assert_allclose(details["k_off [1/s]"], [0.03, np.nan, 0.03])
+    np.testing.assert_allclose(fitter.Kd_loo, [np.nan, 0.6])
+    assert np.isnan(fitter.Kd_loo_mean)
+    assert fitter.k_off_loo_mean == pytest.approx(0.03)
+
+
+def test_dissociation_loo_keeps_original_trace_numbers_after_trimming():
+    t = np.arange(21.)
+    times = [t + 25, t[:2] + 50, t + 75]
+    signals = [(i + 1) * np.exp(-0.03 * (dt - dt[0])) for i, dt in enumerate(times)]
+    fit = KineticsFitter([t] * 3, [t] * 3, [0.1, 0.2, 0.3], times, signals,
+                         trim_time=2, cycle_id=("A", "A", "B"), smax_id=[4, 4, 9])
+    fit.fit_one_site_dissociation(time_limit=9, calc_loo=True)
+    details = fit.df_fit_loo_details
+    assert details["Trace"].tolist() == [1, 3]
+    assert details["Cycle_ID"].tolist() == ["A", "B"]
+    assert details["Smax_ID"].tolist() == [0, 1]
+    assert details["Injection_concentration_micromolar"].tolist() == [0.1, 0.3]
+    np.testing.assert_allclose(details["k_off [1/s]"], [0.03, 0.03], rtol=1e-5)

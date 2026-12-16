@@ -509,6 +509,11 @@ def test_heterogeneous_ci95_handles_a_legacy_swapped_fit(scenario, monkeypatch):
     actual = fitter.fit_params_kinetics_ci95.iloc[:, 1:].to_numpy()
     if scenario != 'interior':
         assert np.isnan(actual).all()
+        details = fitter.df_fit_ci95_details
+        status = 'fit_at_bound' if scenario == 'saved-fit-at-bound' else 'optimization_failed'
+        assert details[['Lower status', 'Upper status']].eq(status).all(axis=None)
+        if scenario == 'failed-refit':
+            assert details['Lower reason'].eq('The ordered reference could not be fitted').all()
     else:
         np.testing.assert_allclose(actual, expected, rtol=1e-5)
     np.testing.assert_equal(fitter.params, swapped)

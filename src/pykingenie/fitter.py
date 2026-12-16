@@ -55,8 +55,9 @@ def store_fit_result(model, **variants):
             self._fit_in_progress = True
             try:
                 self._clear_active_fit_state()
-                value = method(self, *args, **kwargs)
+                # Let nested initializers distinguish their seed from the requested fit.
                 self.fit_model = key
+                value = method(self, *args, **kwargs)
                 self.fit_settings = copy.deepcopy(settings)
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
@@ -108,11 +109,11 @@ class KineticsFitterGeneral:
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
-        'fit_data_fingerprint', 'fit_parameter_count',
+        'fit_data_fingerprint', 'fit_parameter_count', '_one_site_traces',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
-        'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
+        'fit_params_kinetics_error', 'fit_params_kinetics_ci95', 'df_fit_ci95_details',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
         'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev',
         'Smax', 'fraction_site1', 'signal_ratio', 'shared_smax', 'fixed_t0',
@@ -121,7 +122,7 @@ class KineticsFitterGeneral:
         'heterogeneous_ligand_grid_search', 'best_Kd1_grid', 'best_Kd2_grid',
         'k_obs', 'k_obs_per_prot', 'k_obs_1', 'k_obs_2',
         'k_obs_1_err', 'k_obs_2_err', 'k_obs_1_per_prot', 'k_obs_2_per_prot',
-        'df_fit_loo', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
+        'df_fit_loo', 'df_fit_loo_details', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
     ) + tuple(
         f'{name}_loo{suffix}'
         for name in (
@@ -444,6 +445,7 @@ class KineticsFitterGeneral:
         self.fit_params_ss_bounds = None
         self.fit_params_kinetics_error = None
         self.fit_params_kinetics_ci95 = None
+        self.__dict__.pop('df_fit_ci95_details', None)
         self.fitted_params_boundaries = None
         self.params = None
         self.low_bounds = None

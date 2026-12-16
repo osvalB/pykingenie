@@ -17,6 +17,10 @@ Pass ``False`` for either stage at initialization or to its setter to
 disable that stage. The corresponding classification method then
 returns an empty dictionary. The rules below use the default settings.
 
+When a fit has uncertainty estimates, call ``classify_posterror_qc()``
+to review them together. See :ref:`surface-posterror-qc` for the combined
+verdict and how to inspect the underlying checks.
+
 What counts as a curve
 ----------------------
 
@@ -465,6 +469,48 @@ there is no refit. Each reported parameter needs at least two finite
 estimates from successful refits. Otherwise its mean, standard deviation
 and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
 
+Inspect ``fitter.df_fit_loo_details`` after running LOO to match each refit
+to the omitted curve. Each row identifies the original one-based ``Trace``,
+``Injection_concentration_micromolar``, ``Cycle_ID`` (when available) and
+the fitter's zero-based ``Smax_ID``. The parameter columns match
+``df_fit_loo`` and hold numeric estimates. A Ktr group absent from a
+refit has a missing value. A single fitted curve gives an empty table.
+A curve has an omission row only if it retains observations in a fitted
+phase. For joint fits, either phase counts. For association-only fits,
+dissociation samples alone do not count. Fully trimmed SCK injections
+remain in the timeline to carry binding state into later observations.
+
+In ordinary 1:1 association-only and joint fits, an independent injection
+with no retained measurements contributes no amplitude or timing bound.
+Its unavailable predictions and local parameters appear as missing values.
+Parameter counts, RSS profiles and LOO refits use the retained design.
+Raw observations and original trace numbers are preserved.
+
+**Single-curve fits.** Leaving out the only curve would leave nothing to
+fit. All three standalone LOO checks return ``not_evaluated``, whether or
+not LOO was requested. This also applies when trimming leaves only one
+observed curve. Multiple observed injections in one cycle still count
+as separate curves. With two or more fitted curves the usual
+checks apply, even if all refits fail.
+
+``Status`` describes the omission and ``Reason`` explains any exception
+or limitation.
+
+* ``success`` means the refit returned finite estimates.
+* ``insufficient_information`` means the retained data cannot determine
+  the requested parameters.
+* ``uninformative`` means the omitted dissociation curve supplied no rate
+  information. The estimate is shown but excluded from the summary.
+* ``non_finite`` means at least one returned estimate was non-finite.
+  Other finite estimates still contribute to their parameter summaries.
+* ``failed`` records a refit exception, including its type and message.
+
+For example, to inspect omissions that need attention, run
+``fitter.df_fit_loo_details.query("Status != 'success'")``.
+The table is saved and restored with its fit.
+
+The summary applies the following rules.
+
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
   A successful omission contributes to the summary only if the omitted
@@ -491,6 +537,340 @@ and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
 ``calculate_leave_one_out_errors()`` lists the fitter as successful if any
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
+
+Checking LOO coverage
+~~~~~~~~~~~~~~~~~~~~~
+
+Call ``check_loo_coverage()`` to see how often each rate or affinity has a
+usable estimate. For example, two similar estimates out of ten omissions
+can give a low CV while coverage is only 20%. The check reads the active
+surface kinetic fit's saved LOO results without running any refits.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   for name, result in analysis.check_loo_coverage().items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       print(result["omissions"])
+
+Coverage is 100 times the number of finite, informative estimates divided
+by the number of eligible omissions for that parameter. The default rules
+apply in this order.
+
+* A single fitted curve gives ``not_evaluated``.
+* Otherwise, absent or empty LOO details give ``warn``. A parameter
+  with no eligible omissions also receives ``warn``.
+* With eligible omissions, fewer than two valid estimates always gives
+  ``fail``, even for one valid estimate out of one.
+* Below 40% gives ``fail``. From 40% through 75%, including both boundaries,
+  the result is ``warn``. Above 75% gives ``pass``.
+
+Failed, insufficient and uninformative omissions count against coverage.
+A non-finite estimate affects only its own parameter. If an omission
+removes the last observed curve in an Smax group, exclude it only from
+that group's Ktr denominator. A group with no observations has no eligible
+Ktr omissions.
+
+The ``parameters`` table reports the role, full-fit value, valid and eligible
+counts, percentage, flag and reason. The ``omissions`` table has one row
+for each missing or uninformative estimate from an eligible omission,
+with parameter, trace, concentration, cycle, group, status and reason.
+Coverage uses the same roles and exclusions as LOO robustness below.
+A primary failure fails the fit. Secondary failures contribute at most a
+warning. Neither check changes the post-fit verdict.
+
+Set ``loo_coverage_pass`` and ``loo_coverage_fail`` in ``PostErrorQCConfig``,
+through ``analysis.set_posterror_qc()``, or for one call to
+``check_loo_coverage()``. Both are percentages and must satisfy
+``0 <= loo_coverage_fail < loo_coverage_pass < 100``. Disabling post-error
+QC returns an empty dictionary.
+
+Checking LOO robustness
+~~~~~~~~~~~~~~~~~~~~~~~
+
+After calculating LOO estimates, call ``check_loo_robustness()`` to see
+how much each fitted rate or affinity varies across omissions. The check
+reads the active surface kinetic fit's LOO details. It performs no refits
+and leaves the existing post-fit verdict unchanged.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   results = analysis.check_loo_robustness()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+The parameters table gives the full-fit value, role, number of informative
+refits, LOO mean, population standard deviation, coefficient of variation
+(CV), flag and reason. CV is 100 times the population standard deviation
+divided by the absolute mean. The default thresholds are inclusive.
+
+* Below 30% the parameter passes.
+* From 30% up to 60% the parameter warns.
+* At 60% or above the parameter fails.
+
+A primary failure fails the overall check. A primary warning or a secondary
+warning or failure gives an overall warning unless a primary parameter fails.
+For example, a 70% CV for the induced-fit conformational rate k_c gives
+that rate a failure and the overall fit a warning if k_on and k_off pass.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Model
+     - Primary
+     - Secondary
+   * - 1:1 joint or association only
+     - Kd, k_off
+     - None
+   * - Dissociation only
+     - k_off
+     - None
+   * - Mass transport
+     - Kd, k_off
+     - Each Ktr group separately
+   * - 2:1
+     - Kd, k_off
+     - Fitted sigma
+   * - Heterogeneous ligand
+     - Kd1, k_off1, Kd2, k_off2
+     - None
+   * - Induced fit
+     - k_on, k_off
+     - k_c, k_rev
+   * - Bivalent analyte
+     - Kd1, k_off1
+     - k_a2, k_d2
+
+The check excludes site fraction, signal ratio, derived quantities and
+response or timing parameters. It uses only finite, informative estimates
+for each parameter. A missing Ktr group or a non-finite estimate for another
+parameter does not invalidate the remaining values. A parameter with fewer
+than two estimates, zero mean or non-finite statistics is ``not_evaluated``.
+The overall verdict is ``not_evaluated`` if LOO details are unavailable
+or no primary parameter can be scored. Otherwise unscored parameters do
+not contribute to the verdict.
+
+Use ``PostErrorQCConfig(loo_cv_warn=30, loo_cv_fail=60)`` as the
+``posterror_qc`` argument to ``KineticsAnalyzer``, or change the settings
+on an existing analyzer with ``analysis.set_posterror_qc(loo_cv_warn=35)``.
+Both thresholds are percentages and must satisfy
+``0 < loo_cv_warn < loo_cv_fail``. Pass either setting directly to
+``check_loo_robustness()`` for a single call. When ``posterror_qc=False``,
+the check returns an empty dictionary.
+
+Checking LOO influence
+~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``check_loo_influence()`` to find the curve whose omission changes each
+fitted parameter the most. The check reads saved LOO results for the
+active surface kinetic fit. It leaves the fit and its QC verdict unchanged.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   for name, result in analysis.check_loo_influence().items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       print(result["omissions"])
+
+For each comparison, divide the larger of the full-fit and LOO estimates
+by the smaller. For example, if the full-fit Kd is 10 nM, omitting a curve
+that changes Kd to 40 nM or 2.5 nM gives the same 4-fold change.
+
+The largest fold change determines the parameter verdict.
+
+* Below 3-fold, the parameter passes.
+* From 3-fold through 6-fold, including both endpoints, it warns.
+* Above 6-fold, a primary parameter fails and a secondary parameter warns.
+
+The overall verdict follows the most severe parameter verdict. The roles
+and exclusions follow the LOO robustness table above. Each Ktr group is
+evaluated independently. Only positive, finite estimates from informative
+refits can be compared with a positive, finite full-fit estimate. One
+usable comparison is enough to assess influence. Use ``check_loo_coverage()``
+to assess the number of refits. A single fitted curve gives
+``not_evaluated``. For multiple fitted curves, a parameter with no usable
+comparisons warns, as does a fit with no recorded LOO omissions.
+
+The ``parameters`` table shows the full-fit and LOO estimates, usable refit
+count, maximum fold change, omitted trace, concentration, cycle, Smax
+group and verdict. In a tie, the first recorded maximum appears in the
+summary. The ``omissions`` table lists every usable comparison and its flag.
+
+Set ``loo_influence_warn`` and ``loo_influence_fail`` in ``PostErrorQCConfig``,
+through ``analysis.set_posterror_qc()``, or for one call to
+``check_loo_influence()``. Use fold ratios satisfying
+``1 <= loo_influence_warn < loo_influence_fail``. Disabling post-error QC
+returns an empty dictionary.
+
+RSS profile diagnostics
+-----------------------
+
+Steady-state fits calculate their intervals during fitting. For kinetic
+fits, call ``fitter.calculate_ci95()`` or the analyzer's
+``calculate_asymmetric_error()``. Then inspect ``fitter.df_fit_ci95_details``.
+The table has one row per profiled parameter, including each fitted Ktr
+group and the derived second-arm Kd2 for a bivalent analyte. Shared
+steady-state parameters appear once across response groups.
+
+The columns ``95% CI lower`` and ``95% CI upper`` repeat the reported limits.
+Check ``Lower status``, ``Upper status`` and the corresponding reason columns
+to interpret a missing limit.
+
+* ``resolved`` means the profile crossed the RSS threshold.
+* ``target_not_reached`` means the search reached the allowed range without
+  a usable threshold crossing.
+* ``fit_at_bound`` means the saved kinetic fit or a widened reference fit
+  touched a bound that prevents profiling.
+* ``nuisance_bound`` means a parameter being refitted reached its bound.
+* ``optimization_failed`` describes a failed refit or root search.
+* ``invalid_reference`` indicates an unusable reference or threshold,
+  including too few observations for residual degrees of freedom.
+* ``discarded`` marks an earlier kinetic crossing invalidated by a bound
+  on the other side. ``not_evaluated`` means the search stopped before
+  reaching that side.
+
+For example, a steady-state Kd can have a resolved lower limit and an
+upper limit marked ``target_not_reached``. A bound that stops a kinetic
+profile invalidates both limits for that attempt.
+
+``Bound factors`` lists the factors tried in order. Kinetic profiles start
+with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance
+parameters. Steady-state profiles start at 5 and can expand response
+amplitude bounds to 50 and 1000. Physical limits still apply. An empty
+tuple means no attempt started. Status and reason describe the reported
+endpoints after retries. The diagnostics are saved with the fit and do
+not change its QC verdict.
+
+Checking RSS precision
+~~~~~~~~~~~~~~~~~~~~~~
+
+Call ``analysis.check_rss_precision()`` after fitting steady-state data or
+after calculating kinetic intervals. This reads the existing profiles of
+each active surface fit. It performs no refits and leaves both the fit
+and its post-fit verdict unchanged.
+
+.. code-block:: python
+
+   results = analysis.check_rss_precision()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+When both limits are resolved and usable, the saved estimate must be
+positive, finite and inside the interval. The check allows a relative
+tolerance of 1e-6 at either endpoint. A parameter that fails this check
+retains its reported width, even when the interval is narrow.
+
+For estimates that meet these conditions, the width is the upper 95%
+limit divided by the lower 95% limit. For example, an estimate of 4 nM
+with limits of 2 and 10 nM gives a 5-fold width and a warning. The
+default thresholds are inclusive.
+
+* ``pass`` below 5-fold
+* ``warn`` from 5-fold up to, but excluding, 25-fold
+* ``fail`` at 25-fold or above
+
+**A single ``target_not_reached`` endpoint fails the parameter.** This
+applies even when the other limit is resolved, discarded or unevaluated.
+A ``nuisance_bound`` gives a warning unless an endpoint missed the target.
+Numerical failures, invalid references, skipped profiles and unusable
+limits also give ``warn``. If the fit has no recorded profiles, the check
+returns ``warn`` with an empty parameter table. Width is missing when the
+two limits cannot be used together.
+
+For one-site steady-state fits, a small signal can cause the optimizer
+to stop near its starting values. When the largest absolute retained
+response across all groups is above zero and strictly below 0.0005
+signal units, the solver scales all groups by the same factor to give
+a peak magnitude of one. This preserves their relative weights and
+leaves Kd in concentration units. The fitter restores amplitudes,
+predictions and covariance to the original units. Checking a saved
+profile never reruns the fit.
+
+The primary and secondary roles follow the LOO check. Each steady-state
+Kd is primary and fitted sigma is secondary. The bivalent second-arm
+Kd2 is secondary because it has its own profile. Each Ktr group receives
+a separate verdict. Site fraction and signal ratio are excluded.
+
+A primary failure fails the overall check. Secondary failures contribute
+at most a warning. The parameter table includes the fitted value, role,
+limits, endpoint statuses, fold width, flag and reason.
+
+Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,
+with ``analysis.set_posterror_qc()``, or as one-call overrides to
+``check_rss_precision()``. Use fold ratios satisfying
+``1 <= rss_width_warn < rss_width_fail``. Changing these thresholds does
+not affect the missing-endpoint rules. When ``posterror_qc=False``, the
+check returns an empty dictionary.
+
+.. _surface-posterror-qc:
+
+Combined post-error QC
+----------------------
+
+Use ``classify_posterror_qc()`` to review the uncertainty calculations
+already recorded for each active surface fit. It runs no refits and
+leaves the pre-fit and post-fit verdicts unchanged.
+
+.. code-block:: python
+
+   results = analysis.classify_posterror_qc()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       if "loo_influence" in result["checks"]:
+           print(result["checks"]["loo_influence"]["omissions"])
+
+LOO results enable ``loo_robustness``, ``loo_coverage`` and ``loo_influence``.
+RSS profiles enable ``rss_precision``. Steady-state fits include RSS
+profiles automatically. The ``checks`` dictionary contains the full results
+from each applicable check, including its original parameter flags.
+
+The ``parameters`` table shows the parameter, role, full-fit estimate,
+individual flags and combined ``Flag``. Each Ktr group appears once. When
+both methods are present, the summary uses LOO group labels. The bivalent
+second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
+remain excluded.
+
+For kinetic heterogeneous-ligand fits, the combined table and its reasons
+use the site numbers from the saved fit, even when only RSS is available.
+Each off-rate stays paired with its Kd. The raw RSS table in
+``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
+can differ from those of an older fit.
+
+* A primary failure gives ``fail``.
+* Otherwise, any warning or secondary failure gives ``warn``. For example,
+  if Ktr fails the CV check, its ``LOO CV`` cell still reads ``fail`` and
+  its combined ``Flag`` reads ``warn``.
+* If every evaluated check passes, the verdict is ``pass``.
+* With no recorded uncertainty calculations, the fit is ``not_evaluated``.
+
+A method that has never run contributes no warning and its cells read
+``not_evaluated``. For example, an LOO-only fit can pass without RSS
+profiles. An attempted calculation with no usable results retains the
+warnings from the individual checks. Older fits with summary tables but
+no detailed diagnostics also warn.
+
+**With only one fitted curve**, the classifier skips LOO entirely, even
+when the uncertainty calculation appears in ``failed_fits`` because it
+could produce no summary. The result is independent of whether LOO ran.
+
+====================  =========================
+RSS precision         Combined post-error QC
+====================  =========================
+No RSS calculation    ``not_evaluated``
+``pass``              ``pass``
+``warn``              ``warn``
+``fail``              ``fail``
+====================  =========================
+
+The classifier uses the current ``PostErrorQCConfig``. Re-run it after
+changing thresholds or restoring a saved fit. Passing ``posterror_qc=False``
+disables these checks and returns an empty dictionary.
 
 .. _surface-postfit-qc:
 

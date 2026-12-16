@@ -3,6 +3,7 @@
 
 import itertools
 import copy
+from collections import Counter
 from functools import partial, wraps
 
 import numpy as np
@@ -24,6 +25,7 @@ from .utils.fitting_surface import (
     fit_one_site_assoc_and_disso_ktr,
     fit_two_site_heterogeneous_ligand_assoc_and_disso,
     fit_bivalent_analyte_assoc_and_disso,
+    _UnidentifiableAssociation,
     _kinetic_ci95,
     _kinetic_bound_touched,
     _distinct_dose_times,
@@ -174,6 +176,138 @@ def without_excluded_curves(method):
     return wrapped
 
 
+def _one_site_subset(fit, indices):
+    """Build a view with only the injections that contribute to the model."""
+    view = copy.copy(fit)
+    view._fit_in_progress = True
+    for name in ('assoc_lst', 'time_assoc_lst', 'disso_lst', 'time_disso_lst',
+                 'lig_conc_lst', 'signal_assoc_fit', 'signal_disso_fit'):
+        values = getattr(fit, name)
+        if values is not None:
+            setattr(view, name, [values[i] for i in indices if i < len(values)])
+    for name in ('cycle_id', 'cycle_transitions', 'phase_switches'):
+        values = getattr(fit, name)
+        if values is not None:
+            setattr(view, name, tuple(values[i] for i in indices))
+    # Dropping a predecessor must not turn a restart into a fresh cycle
+    # or connect a recorded transition to a different injection.
+    empty, chained = fit._kinetic_state_flags(fit.fit_model == 'one_site_association')
+    view.initial_state_traces = tuple(
+        j for j, i in enumerate(indices) if not empty[i] and not chained[i])
+    if view.cycle_transitions is not None:
+        view.cycle_transitions = tuple(
+            transition if j and indices[j - 1] == indices[j] - 1 else None
+            for j, transition in enumerate(view.cycle_transitions))
+    groups = sorted({fit.smax_id[i] for i in indices})
+    remap = {group: i for i, group in enumerate(groups)}
+    view.smax_id = [remap[fit.smax_id[i]] for i in indices]
+    # Recalculate bounds on the retained data, even after a steady-state fit.
+    view.smax_guesses_unq = view.smax_guesses_shared = None
+    seed = getattr(fit, '_steady_state_seed', None)
+    if seed is not None:
+        if view.Kd_ss == seed[0]:
+            view.Kd_ss = None
+        if view.Smax_upper_bound_factor == seed[1]:
+            view._set_default_smax_factor()
+    return view, groups
+
+
+def _restore_omission_ids(details, indices, groups):
+    """Keep the public trace and Smax identifiers in filtered omission records."""
+    if details is not None and not details.empty:
+        details['Trace'] = [indices[i - 1] + 1 for i in details['Trace']]
+        details['Smax_ID'] = [groups[g] for g in details['Smax_ID']]
+
+
+def _fit_observed_one_site(method):
+    """Retain observations and the predecessors that supply their starting states."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        """Run the compact optimization and align its outputs with the raw traces."""
+        model = self.fit_model
+        if not self.trim_time or model not in ('one_site_association', 'one_site_association_and_dissociation'):
+            return method(self, *args, **kwargs)
+        phases = [self.time_assoc_lst]
+        if model != 'one_site_association':
+            # Leave missing-phase validation to the joint fit itself.
+            if any(values is None or len(values) != len(self.assoc_lst)
+                   or any(t is None or not np.size(t) for t in values)
+                   for values in (self.time_disso_lst, self.disso_lst)):
+                return method(self, *args, **kwargs)
+            phases.append(self.time_disso_lst)
+        keep = {i for times in phases for i, mask in enumerate(trim_masks(times, self.trim_time))
+                if mask.any()}
+        if keep and len(keep) < len(self.assoc_lst):
+            # Walk backwards so a run of masked injections is retained only
+            # when it carries state to a measured response.
+            _, chained = self._kinetic_state_flags(model == 'one_site_association')
+            for i in range(max(keep), 0, -1):
+                if i in keep and chained[i]:
+                    keep.add(i - 1)
+        if not keep or len(keep) == len(self.assoc_lst):
+            return method(self, *args, **kwargs)
+
+        # Preserve the complete steady-state observations used by raw plots.
+        if getattr(self, 'signal_ss', None) is None:
+            self.get_steady_state()
+        indices = sorted(keep)
+        view, groups = _one_site_subset(self, indices)
+        method(view, *args, **kwargs)
+        # Only fitted outputs belong on the original fitter. Its inputs and
+        # cached steady-state data remain in acquisition order.
+        for name in self._fit_output_attributes:
+            if name in view.__dict__:
+                setattr(self, name, getattr(view, name))
+        self._one_site_traces = indices
+        for name, times in (('signal_assoc_fit', self.time_assoc_lst),
+                            ('signal_disso_fit', self.time_disso_lst)):
+            values = getattr(view, name)
+            if values is not None:
+                by_trace = dict(zip(indices, values))
+                setattr(self, name, [by_trace[i] if i in keep else np.full(len(t), np.nan)
+                                     for i, t in enumerate(times)])
+
+        rows = groups if self.shared_smax else indices
+        n_rows = len(set(self.smax_id)) if self.shared_smax else len(self.smax_id)
+        for name in ('fit_params_kinetics', 'fit_params_kinetics_error'):
+            table = getattr(view, name)
+            table.index = rows
+            table = table.reindex(range(n_rows))
+            if not self.shared_smax:
+                table['Concentration [µM]'] = self.lig_conc_lst
+            setattr(self, name, table)
+
+        # Bounds and correlation matrices list only actual fitted parameters.
+        labels = ['Kd [µM]', 'k_off [1/s]']
+        if not getattr(self, 'fixed_t0', True):
+            labels += [f't0 {g + 1}' for g in groups]
+        amplitudes = self._amplitude_labels('Smax', self.shared_smax)
+        labels += [amplitudes[i] for i in rows]
+        correlation = self.fit_params_kinetics_correlation
+        if correlation is not None:
+            correlation.columns = correlation.index = labels
+        _restore_omission_ids(getattr(self, 'df_fit_loo_details', None), indices, groups)
+    return wrapped
+
+
+def _refit_observed_one_site(method):
+    """Use the same compact data and parameter layout for later LOO and RSS refits."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        """Run the refit on the retained traces and publish its diagnostic tables."""
+        indices = getattr(self, '_one_site_traces', None)
+        if indices is None:
+            return method(self, *args, **kwargs)
+        view, groups = _one_site_subset(self, indices)
+        method(view, *args, **kwargs)
+        if getattr(view, 'df_fit_loo_details', None) is not getattr(self, 'df_fit_loo_details', None):
+            _restore_omission_ids(view.df_fit_loo_details, indices, groups)
+        for name in self._fit_output_attributes:
+            if ('loo' in name or 'ci95' in name) and name in view.__dict__:
+                setattr(self, name, getattr(view, name))
+    return wrapped
+
+
 def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted,
                               shared_smax, n_global, group_blocks=(), response_width=1):
     """Select parameters and bounds for the traces and groups retained by a LOO fit.
@@ -215,16 +349,108 @@ _LOO_COLUMNS = {
 }
 
 
-def _loo_summary(estimates, informative=None):
-    """Return the mean, SD and table entry for one parameter or one Ktr group."""
+def _ci95_details(diagnostics, intervals, labels=None):
+    """Pair endpoint outcomes with the limits already returned by the profiler."""
+    rows = []
+    for name, diagnostic in diagnostics.items():
+        if labels is None:
+            # Steady-state results repeat the same interval for every response group.
+            label = f'{name} [µM]' if name.startswith('Kd') else name
+            lower, upper = intervals[f'{name}_min95'], intervals[f'{name}_max95']
+        else:
+            label = labels[name]
+            lower, upper = intervals[name]
+        rows.append({
+            'Parameter': label, '95% CI lower': lower, '95% CI upper': upper,
+            'Lower status': diagnostic.status[0], 'Upper status': diagnostic.status[1],
+            'Lower reason': diagnostic.reason[0], 'Upper reason': diagnostic.reason[1],
+            'Bound factors': tuple(diagnostic.factors),
+        })
+    return pd.DataFrame(rows)
+
+
+def _ktr_column(group, *, rss=False):
+    if rss:
+        return f'Ktr {group + 1} [signal/(µM·s)]'
+    return f'Ktr [signal/(µM·s)] - Replicate {group}'
+
+
+class _LOORefits:
+    """Keep each omission tied to its original curve, even when the refit fails."""
+
+    def __init__(self, fitter, *names, fit_ktr=False):
+        self.fitter = fitter
+        self.columns = {name: _LOO_COLUMNS[name] for name in names}
+        self.ktr_columns = [_ktr_column(g) for g in range(len(set(fitter.smax_id)))] if fit_ktr else []
+        self.rows = []
+        self.informative = []
+
+    def _row(self, i, status, reason):
+        fit = self.fitter
+        return {
+            'Trace': i + 1,
+            'Injection_concentration_micromolar': fit.lig_conc_lst[i],
+            'Cycle_ID': fit.cycle_id[i] if fit.cycle_id is not None else None,
+            'Smax_ID': fit.smax_id[i],
+            'Status': status,
+            'Reason': reason,
+        }
+
+    def failed(self, i, error):
+        if isinstance(error, _UnidentifiableAssociation):
+            self.insufficient(i, str(error))
+        else:
+            self.rows.append(self._row(i, 'failed', f'{type(error).__name__}: {error}'))
+
+    def insufficient(self, i, reason):
+        self.rows.append(self._row(i, 'insufficient_information', reason))
+
+    def record(self, i, params, *, ktrs=(), informative=True):
+        # The shared parameters precede nuisance parameters in every model.
+        values = {label: params[j] for j, label in enumerate(self.columns.values())}
+        values.update((self.ktr_columns[group], value) for group, value in ktrs)
+        status, reason = 'success', None
+        if not informative:
+            status = 'uninformative'
+            if self.fitter.model == 'one_site_association':
+                reason = 'The omitted independent association curve adds no rate information.'
+            else:
+                reason = 'The omitted curve has fewer than two distinct retained dissociation times.'
+        elif not all(np.isfinite(v) for v in values.values()):
+            status, reason = 'non_finite', 'One or more refit estimates are non-finite.'
+        self.rows.append({**self._row(i, status, reason), **values})
+        self.informative.append(informative)
+
+    def store(self):
+        # Missing keys distinguish failed refits and absent groups from a
+        # non-finite estimate actually returned by the solver.
+        estimates = {name: [row[label] for row in self.rows if label in row]
+                     for name, label in self.columns.items()}
+        ktrs = [[row[label] for row in self.rows if label in row] for label in self.ktr_columns]
+        self.fitter._store_loo_results(ktrs=ktrs or None, informative=self.informative, **estimates)
+        parameters = [*self.columns.values(), *self.ktr_columns]
+        columns = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID',
+                   'Status', 'Reason', *parameters]
+        details = pd.DataFrame(self.rows, columns=columns)
+        self.fitter.df_fit_loo_details = details.astype({label: float for label in parameters})
+
+
+def _loo_statistics(estimates, informative=None):
+    """Count and summarize finite, informative estimates of one parameter."""
     values = np.asarray(estimates, dtype=float)
     if informative is not None:
         values = values[np.asarray(informative, dtype=bool)]
     values = values[np.isfinite(values)]
     if values.size < 2:
-        return np.nan, np.nan, np.nan
-    mean, std = np.mean(values), np.std(values)
-    return mean, std, f'{mean:.2e} ± {std:.2e}'
+        return values.size, np.nan, np.nan
+    return values.size, np.mean(values), np.std(values)
+
+
+def _loo_summary(estimates, informative=None):
+    """Return the mean, SD and table entry for one parameter or one Ktr group."""
+    count, mean, std = _loo_statistics(estimates, informative)
+    summary = f'{mean:.2e} ± {std:.2e}' if count >= 2 else np.nan
+    return mean, std, summary
 
 
 def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None, cycle_transitions=None):
@@ -475,6 +701,28 @@ class KineticsFitter(KineticsFitterGeneral):
         return {'assoc_mask_lst': trim_masks(time_assoc_lst, self.trim_time),
                 'disso_mask_lst': trim_masks(time_disso_lst, self.trim_time)}
 
+    def _kinetic_state_flags(self, association_only):
+        """Resolve known empty starts and actual carryover links before filtering."""
+        times, cycles, transitions = self.time_disso_lst, self.cycle_id, self.cycle_transitions
+        estimated = set(self.initial_state_traces)
+        if association_only:
+            # Use the solver's timing policy, including any untimed starts
+            # estimated independently from the association measurements.
+            options = self._association_fit_options(self.time_assoc_lst, times)
+            times = options.get('disso_time_lst')
+            cycles = options.get('cycle_id')
+            transitions = options.get('cycle_transitions')
+            estimated.update(options.get('guess_s0_at', ()))
+        if times is None or not any(t is not None and len(t) for t in times):
+            empty = np.ones(len(self.time_assoc_lst), dtype=bool)
+            chained = np.zeros_like(empty)
+        else:
+            empty, chained = association_state_flags(
+                self.time_assoc_lst, times, cycles, cycle_transitions=transitions)
+        for i in estimated:
+            empty[i] = chained[i] = False
+        return empty, chained
+
     def _initial_state_options(self, parameter, omitted, restart):
         """Remap selected starting states and add any trace affected by LOO."""
         traces = set(self.initial_state_traces)
@@ -482,6 +730,17 @@ class KineticsFitter(KineticsFitterGeneral):
             traces = {trace - (trace > omitted) for trace in traces if trace != omitted}
             if restart:
                 traces.add(omitted)
+                # An unobserved successor cannot supply a new starting signal.
+                # Restart the next observed injection in the same chain as well.
+                if parameter == 'guess_s0_at' and self.trim_time:
+                    observed = set(self._loo_omissions())
+                    successor = omitted + 1
+                    if successor not in observed:
+                        linked = _loo_state_refit_indices(
+                            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
+                        while successor not in observed and successor in linked:
+                            traces.add(successor)  # next trace after renumbering
+                            successor += 1
         return {parameter: tuple(sorted(traces))} if traces else {}
 
     def _cycle_fit_options(self, omitted):
@@ -878,10 +1137,12 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.signal_ss_fit = fit_vals
 
+        diagnostics = {}
         minKd, maxKd = steady_state_one_site_asymmetric_ci95(
             self.Kd_ss, self.signal_ss, self.lig_conc_lst_per_id, fit[1:],
             low_bounds[1:], high_bounds[1:],
-            kd_bounds=(low_bounds[0], high_bounds[0]))
+            kd_bounds=(low_bounds[0], high_bounds[0]), diagnostics=diagnostics)
+        self.df_fit_ci95_details = _ci95_details(diagnostics, {'Kd_min95': minKd, 'Kd_max95': maxKd})
 
         # Create a dataframe with the fitted parameters
         df_fit = pd.DataFrame({'Kd [µM]': self.Kd_ss,
@@ -1022,11 +1283,13 @@ class KineticsFitter(KineticsFitterGeneral):
         else:
             names = [self.names[0] for _ in range(n_groups)]
 
+        diagnostics = {}
         intervals = _steady_state_asymmetric_ci95(
             fit_model, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, ('Kd1', 'Kd2', 'fraction_site1'), amplitude_start=3,
-            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups,
+            high_limits=[np.inf, np.inf, 1.0] + [np.inf] * n_groups, diagnostics=diagnostics,
         )
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals)
         self.fit_params_ss = pd.DataFrame(
             {
                 'Kd1 [µM]': [self.Kd1_ss] * n_groups,
@@ -1175,10 +1438,13 @@ class KineticsFitter(KineticsFitterGeneral):
             df_fit['sigma'] = [self.sigma_ss] * n_groups
 
         profile_names = ('Kd', 'sigma') if fit_sigma else ('Kd',)
+        diagnostics = {}
         intervals = _steady_state_asymmetric_ci95(
             fit_steady_state_two_site, self.signal_ss, self.lig_conc_lst_per_id,
             fit, low_bounds, high_bounds, profile_names, amplitude_start=idx, fit_sigma=fit_sigma,
+            diagnostics=diagnostics,
         )
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals)
         self.fit_params_ss = df_fit.assign(**intervals)
         self._record_steady_state_seed()
 
@@ -1411,6 +1677,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return koff, starts
 
     @store_fit_result('one_site_association')
+    @_fit_observed_one_site
     def fit_one_site_association(self, shared_smax=True, calc_loo=False):
         """
         Fit the association curves using the one-site binding model.
@@ -1508,9 +1775,22 @@ class KineticsFitter(KineticsFitterGeneral):
         return  None
 
     def _loo_omissions(self):
-        """Skip the empty refit that would result from omitting the only curve."""
-        count = len(self.assoc_lst)
-        return range(count) if count > 1 else range(0)
+        """Return original indices with fitted points, if two or more curves qualify.
+
+        Keep masked SCK injections in the refit timeline for state propagation.
+        An injection without observations supplies no omission of its own.
+        """
+        observed = set()
+        phases = [self.time_assoc_lst]
+        if getattr(self, 'model', None) != 'one_site_association' and self.time_disso_lst is not None:
+            phases.append(self.time_disso_lst)
+        for times in phases:
+            masks = trim_masks(times, self.trim_time)
+            if masks is None:
+                observed.update(i for i, t in enumerate(times) if len(t))
+            else:
+                observed.update(i for i, mask in enumerate(masks) if mask.any())
+        return sorted(observed) if len(observed) > 1 else []
 
     def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
         """Keep individual refits and summarize each parameter independently."""
@@ -1530,7 +1810,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 mean, std, summary = _loo_summary(values)
                 self.ktr_loo_means.append(mean)
                 self.ktr_loo_stds.append(std)
-                row[f'Ktr [signal/(µM·s)] - Replicate {group}'] = summary
+                row[_ktr_column(group)] = summary
 
         self.df_fit_loo = pd.DataFrame([row])
 
@@ -1571,6 +1851,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return [ok and g in supported for ok, g in zip(eligible, groups)]
 
     @update_fit_result
+    @_refit_observed_one_site
     def one_site_association_loo(self):
         """
         Calculate leave-one-out (LOO) estimates for Kd and k_off.
@@ -1599,11 +1880,9 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        Kd_loo = []
-        k_off_loo = []
+        refits = _LOORefits(self, 'Kd', 'k_off')
 
         support = self._association_loo_support()
-        informative = []
         state_refits = set()
         if self.cycle_id is not None and self.time_disso_lst is not None:
             state_refits = _loo_state_refit_indices(
@@ -1649,14 +1928,11 @@ class KineticsFitter(KineticsFitterGeneral):
                     **options
                 )
 
-                Kd_loo.append(fit_loo[0])
-                k_off_loo.append(fit_loo[1])
-                informative.append(support[i])
+                refits.record(i, fit_loo, informative=support[i])
+            except Exception as error:
+                refits.failed(i, error)
 
-            except Exception:
-                continue
-
-        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo, informative=informative)
+        refits.store()
 
     def _validate_fit_data(self, state, current_fingerprint=None):
         """Check detached dissociation arrays against the original fitted window."""
@@ -1824,13 +2100,15 @@ class KineticsFitter(KineticsFitterGeneral):
         - df_fit_loo: DataFrame with mean ± SD for k_off
         """
 
-        _, signals, times, _, delays = self._dissociation_fit_data()
+        indices, signals, times, _, delays = self._dissociation_fit_data()
         params, lower, upper = self._dissociation_refit_parameters(delays)
-        k_off_loo = []
-        informative = []
-        for i in range(len(signals)):
+        refits = _LOORefits(self, 'k_off')
+        for i, trace in enumerate(indices):
             fold_times = remove_at(times, i)
+            if not fold_times:
+                continue
             if not _has_distinct_dissociation_times(fold_times):
+                refits.insufficient(trace, 'No retained curve has two distinct dissociation times.')
                 continue
 
             # The shared rate is first, followed by one amplitude per fitted trace.
@@ -1840,14 +2118,11 @@ class KineticsFitter(KineticsFitterGeneral):
                     remove_at(signals, i), fold_times, remove_at(params, s0_index),
                     low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )
-                k_off_loo.append(fit_loo[0])
-                # Dropping a trace with only one retained time removes an
-                # amplitude but no information about the shared rate.
-                informative.append(_has_distinct_dissociation_times([times[i]]))
-            except Exception:
-                continue
+                refits.record(trace, fit_loo, informative=_has_distinct_dissociation_times([times[i]]))
+            except Exception as error:
+                refits.failed(trace, error)
 
-        self._store_loo_results(k_off=k_off_loo, informative=informative)
+        refits.store()
 
     @update_fit_result
     def fit_single_exponentials(self):
@@ -1919,6 +2194,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return candidates
 
     @store_fit_result('one_site_association_and_dissociation', fit_ktr='one_site_mass_transport')
+    @_fit_observed_one_site
     def fit_one_site_assoc_and_disso(self,shared_smax=True,fixed_t0=True,fit_ktr=False,calc_loo=False):
 
         """
@@ -2131,6 +2407,7 @@ class KineticsFitter(KineticsFitterGeneral):
         return  None
 
     @update_fit_result
+    @_refit_observed_one_site
     def one_site_assoc_and_disso_loo(self):
         """Estimate one-site kinetic parameter uncertainty by leave-one-out fits.
 
@@ -2152,22 +2429,20 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        Kd_loo = []
-        k_off_loo = []
-
         fit_ktr = self.fit_ktr
         fixed_t0 = self.fixed_t0
         shared_smax = self.shared_smax
-        # Each Ktr can only be estimated in folds that retain its Smax group.
-        ktrs_loo = [[] for _ in np.unique(self.smax_id)] if fit_ktr else None
+        refits = _LOORefits(self, 'Kd', 'k_off', fit_ktr=fit_ktr)
 
         state_refits = set()
-        if fit_ktr or self.cycle_id is not None:
+        if fit_ktr or self.is_single_cycle or self.cycle_id is not None:
             state_refits = _loo_state_refit_indices(
                 self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        # Iterate over replicates that may share Smax ID
-        for i in self._loo_omissions():
+        omissions = self._loo_omissions()
+        if fit_ktr:
+            group_counts = Counter(self.smax_id[i] for i in omissions)
+        for i in omissions:
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -2219,18 +2494,16 @@ class KineticsFitter(KineticsFitterGeneral):
                 if fit_ktr:
                     n_retained = len(retained_groups)
                     idx_start = 2 + (not fixed_t0) * n_retained
-                    ktrs = fit_loo[idx_start:idx_start + n_retained]
+                    # Masked curves can leave a group in the parameter vector
+                    # even though no observations remain for its transport rate.
+                    ktrs = [(g, fit_loo[idx_start + j]) for j, g in enumerate(retained_groups)
+                            if group_counts[g] > int(g == self.smax_id[i])]
 
-                Kd_loo.append(fit_loo[0])
-                k_off_loo.append(fit_loo[1])
+                refits.record(i, fit_loo, ktrs=ktrs)
+            except Exception as error:
+                refits.failed(i, error)
 
-                if fit_ktr:
-                    for group, ktr in zip(retained_groups, ktrs):
-                        ktrs_loo[group].append(ktr)
-            except Exception:
-                continue
-
-        self._store_loo_results(Kd=Kd_loo, k_off=k_off_loo, ktrs=ktrs_loo)
+        refits.store()
 
     @store_fit_result('two_site_association_and_dissociation', fit_sigma='two_site_cooperative')
     def fit_two_site_assoc_and_disso(self, shared_smax=True, fixed_t0=True, fit_sigma=False, calc_loo=False):
@@ -2481,11 +2754,10 @@ class KineticsFitter(KineticsFitterGeneral):
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        Kd_loo = []
-        k_off_loo = []
-
+        names = ['Kd', 'k_off']
         if fit_sigma:
-            sigma_loo = []
+            names.append('sigma')
+        refits = _LOORefits(self, *names)
 
         # Iterate over replicates that may share Smax ID
         for i in self._loo_omissions():
@@ -2531,21 +2803,11 @@ class KineticsFitter(KineticsFitterGeneral):
 
             try:
                 fit_loo, _, _, _ = fit_two_site_assoc_and_disso(**kwargs_loo)
-                Kd = fit_loo[0]
-                k_off = fit_loo[1]
-                sigma = fit_loo[2] if fit_sigma else None
+                refits.record(i, fit_loo)
+            except Exception as error:
+                refits.failed(i, error)
 
-                Kd_loo.append(Kd)
-                k_off_loo.append(k_off)
-                if fit_sigma:
-                    sigma_loo.append(sigma)
-            except Exception:
-                continue
-
-        estimates = {'Kd': Kd_loo, 'k_off': k_off_loo}
-        if fit_sigma:
-            estimates['sigma'] = sigma_loo
-        self._store_loo_results(**estimates)
+        refits.store()
 
     @store_fit_result('two_site_heterogeneous_ligand_association_and_dissociation')
     def fit_two_site_heterogeneous_ligand_assoc_and_disso(
@@ -2860,11 +3122,7 @@ class KineticsFitter(KineticsFitterGeneral):
         shared_smax = self.shared_smax
         fixed_t0 = self.fixed_t0
 
-        Kd1_loo = []
-        k_off1_loo = []
-        Kd2_loo = []
-        k_off2_loo = []
-        fraction_site1_loo = []
+        refits = _LOORefits(self, 'Kd1', 'k_off1', 'Kd2', 'k_off2', 'fraction_site1')
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
@@ -2911,19 +3169,11 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_loo, _, _, _ = fit_two_site_heterogeneous_ligand_assoc_and_disso(
                     **kwargs_loo
                 )
-                Kd1, k_off1, Kd2, k_off2, fraction_site1 = fit_loo[:5]
-                Kd1_loo.append(Kd1)
-                k_off1_loo.append(k_off1)
-                Kd2_loo.append(Kd2)
-                k_off2_loo.append(k_off2)
-                fraction_site1_loo.append(fraction_site1)
-            except Exception:
-                continue
+                refits.record(i, fit_loo)
+            except Exception as error:
+                refits.failed(i, error)
 
-        self._store_loo_results(
-            Kd1=Kd1_loo, k_off1=k_off1_loo, Kd2=Kd2_loo, k_off2=k_off2_loo,
-            fraction_site1=fraction_site1_loo,
-        )
+        refits.store()
 
     @store_fit_result('bivalent_analyte_association_and_dissociation')
     def fit_bivalent_analyte_assoc_and_disso(self, shared_smax=True, fixed_t0=True,
@@ -3190,8 +3440,7 @@ class KineticsFitter(KineticsFitterGeneral):
         their _mean and _std, and df_fit_loo (mean ± SD of each).
         """
         # This function is AI generated.
-        names = ['Kd1', 'k_off1', 'k_a2', 'k_d2']
-        estimates = {name: [] for name in names}
+        refits = _LOORefits(self, 'Kd1', 'k_off1', 'k_a2', 'k_d2')
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
@@ -3212,14 +3461,14 @@ class KineticsFitter(KineticsFitterGeneral):
                     temp_p0, temp_low_bounds, temp_high_bounds,
                     smax_idx=temp_smax_idx, shared_smax=self.shared_smax, fixed_t0=self.fixed_t0,
                     **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i, restart=i in state_refits))
-            except Exception:
-                continue
-            for name, value in zip(names, fit_loo[:4]):
-                estimates[name].append(value)
+                refits.record(i, fit_loo)
+            except Exception as error:
+                refits.failed(i, error)
 
-        self._store_loo_results(**estimates)
+        refits.store()
 
     @update_fit_result
+    @_refit_observed_one_site
     def calculate_ci95(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
         """Calculate asymmetric 95% RSS-profile limits for the active kinetic fit.
 
@@ -3247,7 +3496,9 @@ class KineticsFitter(KineticsFitterGeneral):
             order. Induced fits report k_on, k_off, k_c, k_rev, and the signal ratio
             when fitted. Bivalent-analyte fits report the four fitted kinetic
             parameters and the derived second-arm Kd2. Unresolved endpoints are
-            NaN. Unsupported fits get an empty table.
+            NaN. Unsupported fits get an empty table. For each profiled parameter,
+            ``df_fit_ci95_details`` reports the status and reason for each limit
+            and the bound expansion factors attempted.
 
         Raises
         ------
@@ -3300,6 +3551,7 @@ class KineticsFitter(KineticsFitterGeneral):
         reference_start = None
         high_limits = np.inf
         profile_params = self.params
+        reference_error = None
         profile_lower, profile_upper = self.low_bounds, self.high_bounds
         if model == 'one_site_dissociation':
             indices, signal, time, keep, delays = self._dissociation_fit_data()
@@ -3416,21 +3668,27 @@ class KineticsFitter(KineticsFitterGeneral):
                 try:
                     profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
                     fitted_groups = (assoc, disso)
-                except (RuntimeError, ValueError):
+                except (RuntimeError, ValueError) as error:
                     profile_params = None
+                    reference_error = str(error)
 
+        diagnostics = {}
         intervals = _kinetic_ci95(
             fit_model, signal_groups, fitted_groups, mask_groups,
             profile_params, profile_lower, profile_upper, profile_indices,
             fixed_options=fixed_options, linear_profiles=linear_profiles,
-            reference_start=reference_start, high_limits=high_limits,
+            reference_start=reference_start, high_limits=high_limits, diagnostics=diagnostics,
         )
         if model == 'bivalent_analyte_association_and_dissociation':
             intervals['Kd2'] = _bivalent_kd2_ci95(
                 fit_model, signal_groups, fitted_groups, mask_groups,
                 self.params, self.low_bounds, self.high_bounds,
-                reference_start=reference_start, high_limits=high_limits,
+                reference_start=reference_start, high_limits=high_limits, diagnostics=diagnostics,
             )
+        if reference_error is not None:
+            for diagnostic in diagnostics.values():
+                diagnostic.both('optimization_failed', reference_error)
+        self.df_fit_ci95_details = _ci95_details(diagnostics, intervals, labels)
         self.fit_params_kinetics_ci95 = pd.DataFrame(
             [(labels[name], lower, upper) for name, (lower, upper) in intervals.items()],
             columns=['Parameter', '95% CI lower', '95% CI upper'],
@@ -3698,11 +3956,10 @@ class KineticsFitter(KineticsFitterGeneral):
         fit_signal_ratio = getattr(self, 'fit_signal_ratio', False)
         n_global = 4 + bool(fit_signal_ratio)
 
-        k_on_loo = []
-        k_off_loo = []
-        k_c_loo = []
-        k_rev_loo = []
-        signal_ratio_loo = []
+        names = ['k_on', 'k_off', 'k_c', 'k_rev']
+        if fit_signal_ratio:
+            names.append('signal_ratio')
+        refits = _LOORefits(self, *names)
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
@@ -3749,20 +4006,89 @@ class KineticsFitter(KineticsFitterGeneral):
 
             try:
                 fit_loo, _, _, _ = fit_induced_fit_sites_assoc_and_disso(**kwargs_loo)
-                k_on, k_off, k_c, k_rev = fit_loo[:4]
-                k_on_loo.append(k_on)
-                k_off_loo.append(k_off)
-                k_c_loo.append(k_c)
-                k_rev_loo.append(k_rev)
-                if fit_signal_ratio:
-                    signal_ratio_loo.append(fit_loo[4])
-            except Exception:
-                continue
+                refits.record(i, fit_loo)
+            except Exception as error:
+                refits.failed(i, error)
 
-        estimates = {'k_on': k_on_loo, 'k_off': k_off_loo, 'k_c': k_c_loo, 'k_rev': k_rev_loo}
-        if fit_signal_ratio:
-            estimates['signal_ratio'] = signal_ratio_loo
-        self._store_loo_results(**estimates)
+        refits.store()
+
+    def _posterror_parameters(self, *, rss=False):
+        """Yield the eligible parameter labels, roles and full-fit estimates."""
+        model = self.model
+        params = self.params
+        if model == 'steady_state_two_site_heterogeneous_ligand':
+            primary, secondary = ('Kd1', 'Kd2'), ()
+        elif model.startswith('steady_state'):
+            primary = ('Kd',)
+            secondary = ('sigma',) if model == 'steady_state_two_site_cooperative' else ()
+        elif model == 'one_site_dissociation':
+            primary, secondary = ('k_off',), ()
+        elif model == 'one_site_if_assoc_and_disso':
+            primary, secondary = ('k_on', 'k_off'), ('k_c', 'k_rev')
+        elif model == 'bivalent_analyte_association_and_dissociation':
+            primary, secondary = ('Kd1', 'k_off1'), ('k_a2', 'k_d2')
+        elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
+            primary, secondary = ('Kd1', 'k_off1', 'Kd2', 'k_off2'), ()
+            if rss and params[0] > params[2]:
+                # Legacy fits can have reversed sites. RSS profiles order them by Kd.
+                params = [params[2], params[3], params[0], params[1]]
+        else:
+            primary = ('Kd', 'k_off')
+            secondary = ('sigma',) if model == 'two_site_association_and_dissociation' and self.fit_sigma else ()
+
+        for index, name in enumerate(primary + secondary):
+            role = 'primary' if name in primary else 'secondary'
+            yield _LOO_COLUMNS[name], role, params[index]
+
+        if model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            groups = len(set(self.smax_id))
+            start = 2 if self.fixed_t0 else 2 + groups
+            for group in range(groups):
+                yield _ktr_column(group, rss=rss), 'secondary', params[start + group]
+        if rss and model == 'bivalent_analyte_association_and_dissociation':
+            # This ratio has its own constrained profile, unlike derived k_on.
+            ratio = params[3] / params[2] if params[2] else np.nan
+            yield '(Derived) Kd2 [signal]', 'secondary', ratio
+
+    def _rss_summary_labels(self, *, has_loo):
+        """Preserve saved site identities and match Ktr labels when both methods ran."""
+        if has_loo and self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            return {_ktr_column(g, rss=True): _ktr_column(g) for g in set(self.smax_id)}
+        if (self.model == 'two_site_heterogeneous_ligand_association_and_dissociation'
+                and self.params[0] > self.params[2]):
+            # RSS orders legacy sites by affinity. Move each off-rate with its Kd.
+            return {_LOO_COLUMNS[f'{name}{site}']: _LOO_COLUMNS[f'{name}{3 - site}']
+                    for name in ('Kd', 'k_off') for site in (1, 2)}
+        return {}
+
+    def _loo_parameter_refits(self):
+        """Identify finite, informative refits separately for each parameter."""
+        details = self.df_fit_loo_details
+        # A non-finite result in a different parameter does not invalidate this one.
+        informative = details['Status'].isin(['success', 'non_finite'])
+        for label, role, value in self._posterror_parameters():
+            yield label, role, value, informative & np.isfinite(details[label])
+
+    def _loo_cv_inputs(self):
+        """Yield the estimates and refit statistics for each LOO parameter."""
+        for label, role, value, valid in self._loo_parameter_refits():
+            yield label, role, value, _loo_statistics(self.df_fit_loo_details[label], valid)
+
+    def _loo_coverage_inputs(self):
+        """Yield eligible omission counts and the rows missing a valid estimate."""
+        details = self.df_fit_loo_details
+        # Only groups with retained observations contribute Ktr estimates.
+        transport_groups = {}
+        if self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            counts = Counter(self.smax_id[i] for i in self._loo_omissions())
+            transport_groups = {_ktr_column(g): g for g in set(self.smax_id) if counts[g] < 2}
+        for label, role, value, valid in self._loo_parameter_refits():
+            if label in transport_groups:
+                group = transport_groups[label]
+                eligible = details['Smax_ID'].ne(group) & (counts[group] == 1)
+                yield label, role, value, int(eligible.sum()), details.loc[eligible & ~valid]
+            else:
+                yield label, role, value, len(details), details.loc[~valid]
 
     def calc_leave_one_out_errors(self):
         """Calculate leave-one-out estimates for the currently fitted model.
@@ -3770,6 +4096,8 @@ class KineticsFitter(KineticsFitterGeneral):
         Each parameter, including each fitted Ktr group, needs at least two
         finite refit estimates. Otherwise its mean, SD and table cell are NaN.
         The full fit and individual refit estimates remain available.
+        ``df_fit_loo_details`` records each omission's one-based trace number,
+        injected concentration, cycle, Smax group, status, reason and estimates.
         """
         loo_methods = {
             "one_site_association": self.one_site_association_loo,

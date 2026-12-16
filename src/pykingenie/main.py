@@ -10,14 +10,18 @@ import numpy as np
 
 from .fitter_surface  import KineticsFitter
 from .fitter_solution import KineticsFitterSolution
-from .qc import PreFitQCConfig, PostFitQCConfig, _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC
+from .qc import (
+    PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig,
+    _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC, _DEFAULT_POSTERROR_QC,
+)
 
 from .utils.processing import get_plotting_df
 from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
-    inter_step_jumps, kinetics_fit_errors, plateau_saturation,
+    inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_influence, loo_robustness,
+    plateau_saturation, posterror_summary, rss_precision,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -38,19 +42,19 @@ def _updated_qc_config(current, config, default, changes):
 
     Parameters
     ----------
-    current : PreFitQCConfig, PostFitQCConfig, or False
+    current : PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, or False
         Active configuration or the disabled flag.
-    config : PreFitQCConfig, PostFitQCConfig, bool, or None
+    config : PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, bool, or None
         Replacement configuration, True for defaults, False to disable QC, or
         None to retain the active configuration.
-    default : PreFitQCConfig or PostFitQCConfig
+    default : PreFitQCConfig, PostFitQCConfig or PostErrorQCConfig
         Default settings and expected configuration type.
     changes : dict
         Configuration field names and replacement values.
 
     Returns
     -------
-    PreFitQCConfig, PostFitQCConfig, or False
+    PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig, or False
         Resolved configuration with the overrides applied, or False if disabled.
     """
     if config is False and changes:
@@ -81,9 +85,11 @@ class KineticsAnalyzer:
     # Class defaults also cover analyzers saved before QC settings were introduced.
     _prefit_qc = _DEFAULT_PREFIT_QC
     _postfit_qc = _DEFAULT_POSTFIT_QC
+    _posterror_qc = _DEFAULT_POSTERROR_QC
 
     def __init__(self, *, prefit_qc: PreFitQCConfig | bool | None = True,
-                 postfit_qc: PostFitQCConfig | bool | None = True):
+                 postfit_qc: PostFitQCConfig | bool | None = True,
+                 posterror_qc: PostErrorQCConfig | bool | None = True):
         """Initialize the KineticsAnalyzer instance.
 
         Parameters
@@ -94,6 +100,9 @@ class KineticsAnalyzer:
         postfit_qc : PostFitQCConfig, bool, or None, optional
             Surface post-fit settings. Omit or pass True or None to run post-fit QC
             with the default settings. Pass False to disable post-fit QC.
+        posterror_qc : PostErrorQCConfig, bool, or None, optional
+            Settings for checks of calculated uncertainty. False disables these
+            checks. Both reuse existing LOO estimates or RSS profiles.
 
         Attributes
         ----------
@@ -117,6 +126,7 @@ class KineticsAnalyzer:
         self._postfit_qc_results = {}
         self.set_prefit_qc(prefit_qc)
         self.set_postfit_qc(postfit_qc)
+        self.set_posterror_qc(posterror_qc)
 
     @property
     def prefit_qc(self) -> PreFitQCConfig | Literal[False]:
@@ -205,6 +215,22 @@ class KineticsAnalyzer:
             self._postfit_qc_results = {}
         self._postfit_qc = updated
         return self._postfit_qc
+
+    @property
+    def posterror_qc(self) -> PostErrorQCConfig | Literal[False]:
+        """Settings for uncertainty checks, or False when disabled."""
+        return self._posterror_qc
+
+    def set_posterror_qc(self, config: PostErrorQCConfig | bool | None = None,
+                         **changes) -> PostErrorQCConfig | Literal[False]:
+        """Update uncertainty checks without changing any fit or post-fit verdict.
+
+        Pass a PostErrorQCConfig, True for defaults, or False to disable checks.
+        LOO coverage and CV use percentages. LOO influence and RSS interval
+        widths use fold ratios.
+        """
+        self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
+        return self._posterror_qc
 
     def delete_experiment(self, experiment_names):
         """
@@ -1436,6 +1462,8 @@ class KineticsAnalyzer:
 
         Each parameter needs two finite refit estimates to report a mean and
         standard deviation in ``df_fit_loo``. Missing summaries are NaN.
+        Each fitter's ``df_fit_loo_details`` keeps the omitted curve and
+        the estimates or failure reason for each refit.
 
         Returns
         -------
@@ -1462,6 +1490,83 @@ class KineticsAnalyzer:
                 failed_fits.append(kf)
 
         return successful_fits, failed_fits
+
+    def check_loo_coverage(self, *, loo_coverage_pass=None, loo_coverage_fail=None):
+        """Check how often each parameter has an informative, finite LOO estimate.
+
+        Parameters
+        ----------
+        loo_coverage_pass, loo_coverage_fail : float, optional
+            Pass strictly above 75% and fail strictly below 40% by default.
+            Either boundary warns. A parameter with eligible omissions
+            needs at least two valid refits to avoid failure.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons, a
+            ``parameters`` table of valid and eligible counts and percentages,
+            and an ``omissions`` table identifying each missing estimate by
+            parameter, trace, dose, cycle, group, status and reason.
+            A single fitted curve gives ``not_evaluated``. Otherwise, unavailable
+            LOO results warn. Secondary failures contribute at most a warning.
+            Disabled post-error QC returns an empty dictionary.
+            This check never runs refits.
+        """
+        return self._check_surface_errors(
+            loo_coverage, kinetics_only=True, loo_coverage_pass=loo_coverage_pass,
+            loo_coverage_fail=loo_coverage_fail)
+
+    def check_loo_robustness(self, *, loo_cv_warn=None, loo_cv_fail=None):
+        """Evaluate existing surface kinetic LOO estimates without refitting.
+
+        Parameters
+        ----------
+        loo_cv_warn, loo_cv_fail : float, optional
+            Per-call overrides for the inclusive warning and failure thresholds
+            in percent. Defaults are 30 and 60. The failure threshold must be
+            greater than the positive warning threshold.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons and a
+            ``parameters`` table. The table shows each parameter's role, full-fit
+            value, informative count, LOO mean, population SD, CV and flag.
+            A secondary failure contributes only a warning to the fit. Without
+            an evaluable primary parameter or with only one fitted curve,
+            the flag is ``not_evaluated``.
+            Disabled post-error QC returns an empty dictionary.
+        """
+        return self._check_surface_errors(
+            loo_robustness, kinetics_only=True, loo_cv_warn=loo_cv_warn, loo_cv_fail=loo_cv_fail)
+
+    def check_loo_influence(self, *, loo_influence_warn=None, loo_influence_fail=None):
+        """Find the omitted curve that changes each kinetic parameter the most.
+
+        Compare each positive, finite, informative LOO estimate with the full
+        fit by dividing the larger value by the smaller. Use the largest
+        ratio for each parameter. This check reads saved results without refitting.
+
+        Parameters
+        ----------
+        loo_influence_warn, loo_influence_fail : float, optional
+            Per-call fold thresholds. By default, changes below 3-fold pass,
+            3-fold through 6-fold warn, and larger changes fail for primary
+            parameters or warn for secondary parameters.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface kinetic fit has a flag, reasons, a
+            ``parameters`` table with the most influential omission for each
+            parameter, and an ``omissions`` table with all usable comparisons.
+            A single fitted curve gives ``not_evaluated``. Otherwise, missing
+            comparisons warn. Disabled post-error QC returns an empty dictionary.
+        """
+        return self._check_surface_errors(
+            loo_influence, kinetics_only=True, loo_influence_warn=loo_influence_warn,
+            loo_influence_fail=loo_influence_fail)
 
     def calculate_asymmetric_error(self, shared_smax=None, fixed_t0=None, fit_ktr=None):
         """
@@ -1494,7 +1599,9 @@ class KineticsAnalyzer:
         fits report k_on, k_off, k_c, k_rev, and the signal ratio when fitted.
         Bivalent-analyte fits report Kd1, k_off1, k_a2, k_d2, and derived Kd2.
         If any fitted parameter touches a bound, every RSS interval endpoint
-        in that fit's fit_params_kinetics_ci95 table is NaN.
+        in that fit's fit_params_kinetics_ci95 table is NaN. Inspect
+        ``df_fit_ci95_details`` on the fitter for per-endpoint status,
+        reasons and the bound factors attempted during profiling.
         """
         for kf in self.fittings.values():
 
@@ -1505,6 +1612,71 @@ class KineticsAnalyzer:
             )
 
         return None
+
+    def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):
+        """Assess recorded RSS profile intervals for active surface fits.
+
+        Steady-state fits already include profiles. For kinetics, first call
+        ``calculate_asymmetric_error()``. This check never launches refits.
+
+        Parameters
+        ----------
+        rss_width_warn, rss_width_fail : float, optional
+            Per-call overrides for the inclusive warning and failure thresholds
+            on the upper/lower 95% confidence limit ratio. Defaults are 5 and 25.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface fit has a flag, reasons and a ``parameters``
+            table with the fitted value, role, limits, endpoint statuses, width
+            and verdict. An unreached target on either side fails the parameter.
+            A usable interval must contain the positive, finite fitted value
+            within a relative tolerance of 1e-6, otherwise the parameter fails.
+            Numerical failures, unusable limits and missing profiles give a
+            warning. A secondary failure contributes only a warning to the fit.
+            Disabled post-error QC returns an empty dictionary.
+        """
+        return self._check_surface_errors(
+            rss_precision, rss_width_warn=rss_width_warn, rss_width_fail=rss_width_fail)
+
+    def classify_posterror_qc(self):
+        """Combine recorded uncertainty checks for active surface fits.
+
+        Existing LOO results activate robustness, coverage and influence
+        for fits with at least two curves. With a single fitted curve,
+        only RSS precision contributes, just as for steady-state fits.
+        This method never refits or changes pre-fit or post-fit QC.
+
+        Returns
+        -------
+        dict of str to dict
+            Each fit has a ``flag``, ``reasons``, a ``parameters`` table and the
+            individual results in ``checks``. Only a primary failure can fail
+            the combined verdict. Secondary failures count as warnings.
+            Uncalculated methods are skipped. Without any uncertainty results,
+            the verdict is ``not_evaluated``. Disabled post-error QC returns
+            an empty dictionary.
+        """
+        return self._check_surface_errors(posterror_summary)
+
+    def _check_surface_errors(self, check, *, kinetics_only=False, **overrides):
+        """Validate each active surface fit once before reading saved diagnostics."""
+        config = self.posterror_qc
+        if config is False:
+            return {}
+        changes = {key: value for key, value in overrides.items() if value is not None}
+        if changes:
+            config = replace(config, **changes)
+        results = {}
+        for name, fit in self.fittings.items():
+            if not isinstance(fit, KineticsFitter):
+                continue
+            if fit.fit_params_kinetics is None and (kinetics_only or fit.fit_params_ss is None):
+                continue
+            self._validate_surface_result(name)
+            results[name] = check(fit, config)
+        return results
 
     def _validate_surface_result(self, name):
         """Check a recorded surface result and identify the sample if its inputs changed."""

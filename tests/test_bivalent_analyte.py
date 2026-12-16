@@ -487,6 +487,10 @@ def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
     analyzer.calculate_asymmetric_error()
     blocked = fitter.fit_params_kinetics_ci95
     assert blocked["Parameter"].tolist() == ci["Parameter"].tolist()
+    details = fitter.df_fit_ci95_details
+    assert details[blocked.columns].equals(blocked)
+    assert details[["Lower status", "Upper status"]].eq("fit_at_bound").all(axis=None)
+    assert details["Bound factors"].tolist() == [()] * 5
     assert blocked[["95% CI lower", "95% CI upper"]].isna().all().all()
 
 
