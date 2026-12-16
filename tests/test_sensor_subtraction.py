@@ -6,7 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from .test_surface_csv import concs, load, load_mck
+from pykingenie import SurfaceCsvExperiment
+from .test_surface_csv import concs, load, load_mck, steps_file
 
 
 def assert_unchanged(exp, before):
@@ -202,3 +203,82 @@ def test_self_comparison_can_be_written_to_a_copy():
     exp.subtraction_one_to_one("A1", "A1", inplace=False)
     np.testing.assert_array_equal(exp.ys[0][3], original)
     np.testing.assert_array_equal(exp.ys[-1][3], 0.)
+
+
+def plate(tmp_path, **sensors):
+    """Load a small plate with a distinct constant response per sensor."""
+    path = tmp_path / "plate.csv"
+    pd.DataFrame({"Time": np.arange(0, 1380, 30), **sensors}).to_csv(path, index=False)
+    exp = SurfaceCsvExperiment("plate")
+    exp.read_files(steps_file, path, concentrations=concs)
+    return exp
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("extra", [{}, {"A20": 3, "A22": 4}])
+def test_column_one_excludes_double_digit_columns(tmp_path, inplace, extra):
+    exp = plate(tmp_path, B1=9, A2=1, A1=5, B2=2, A10=10, A11=11, A12=12, **extra)
+    before = deepcopy(exp)
+
+    messages = exp.subtraction_by_column(1, 2, inplace=inplace)
+
+    assert messages == ["Subtracted A2 from A1", "Subtracted B2 from B1"]
+    for name, expected in [("A1 - A2", 4), ("B1 - B2", 7)]:
+        np.testing.assert_array_equal(exp.get_step_xy(name, 2, 4), expected)
+        assert (exp.ligand_conc_df["Sensor"] == name).sum() == len(concs)
+    unchanged = set(before.sensor_names) - ({"A1", "B1"} if inplace else set())
+    assert set(exp.sensor_names) == unchanged | {"A1 - A2", "B1 - B2"}
+    assert exp.sensor_names_unique == [f"plate {name}" for name in exp.sensor_names]
+    for name in unchanged:
+        np.testing.assert_array_equal(exp.get_step_xy(name, 2, 4), before.get_step_xy(name, 2, 4))
+    pd.testing.assert_frame_equal(
+        exp.ligand_conc_df[exp.ligand_conc_df.Sensor.isin(unchanged)],
+        before.ligand_conc_df[before.ligand_conc_df.Sensor.isin(unchanged)],
+    )
+
+
+def test_column_matching_preserves_row_and_actual_reference_spelling(tmp_path):
+    exp = plate(tmp_path, AA10=10, AA02=2, B10=20, B02=3, B1=30)
+    assert exp.subtraction_by_column(10, 2) == [
+        "Subtracted AA02 from AA10", "Subtracted B02 from B10"]
+    np.testing.assert_array_equal(exp.get_step_xy("AA10 - AA02", 2, 4), 8)
+    np.testing.assert_array_equal(exp.get_step_xy("B10 - B02", 2, 4), 17)
+
+
+def test_column_matching_accepts_padded_wells_and_numeric_strings(tmp_path):
+    exp = plate(tmp_path, A01=5, A2=2, A10=7)
+    assert exp.subtraction_by_column("1", "02") == ["Subtracted A2 from A01"]
+
+
+def test_column_matching_ignores_derived_names_and_other_labels(tmp_path):
+    exp = plate(tmp_path, A1=5, A2=2, A10=9, **{"sample 1": 8})
+    exp.align_association("A1", inplace=False)
+    exp.subtraction_one_to_one("A1", "A2")
+    before = deepcopy(exp)
+    assert exp.subtraction_by_column(1, 2) == []
+    assert_unchanged(exp, before)
+
+
+@pytest.mark.parametrize("other, error", [({}, "B2"), ({"B2": 1, "B02": 2}, "Ambiguous")])
+def test_column_reference_must_be_unique_before_any_change(tmp_path, other, error):
+    exp = plate(tmp_path, A1=5, A2=1, B1=9, **other)
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match=error):
+        exp.subtraction_by_column(1, 2)
+    assert_unchanged(exp, before)
+
+
+def test_inplace_column_cannot_be_its_own_reference(tmp_path):
+    exp = plate(tmp_path, A1=5, B01=9, A10=7)
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="in.place"):
+        exp.subtraction_by_column("01", 1)
+    assert_unchanged(exp, before)
+
+
+def test_column_self_comparison_in_copy_mode_preserves_source(tmp_path):
+    exp = plate(tmp_path, A1=5, B01=9, A10=7)
+    exp.subtraction_by_column(1, 1, inplace=False)
+    np.testing.assert_array_equal(exp.get_step_xy("A1", 2, 4), 5.)
+    np.testing.assert_array_equal(exp.get_step_xy("A1 - A1", 2, 4), 0.)
+    np.testing.assert_array_equal(exp.get_step_xy("B01 - B01", 2, 4), 0.)
