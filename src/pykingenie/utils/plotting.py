@@ -7,6 +7,9 @@ import plotly.graph_objs as go
 from plotly.subplots import make_subplots
 
 from .processing import (
+    _has_kinetic_phase,
+    _kinetic_group_names,
+    _kinetic_trace_groups,
     subset_data,
     sample_type_to_letter,
     combine_sequences,
@@ -512,7 +515,7 @@ def plot_association_dissociation(
     rolling_window=0.1,
     vertical_spacing=0.08):
     """
-    Plot association and dissociation traces for a KineticsAnalyzer experiment.
+    Plot association traces and any recorded dissociation phases for each sample.
 
     Parameters
     ----------
@@ -559,7 +562,8 @@ def plot_association_dissociation(
     min_lig = np.min(all_lig_conc)
     max_lig = np.max(all_lig_conc)
 
-    n_subplots = sum(len(fit.lig_conc_lst_per_id) for fit in pyKinetics_fittings) if split_by_smax_id else len(pyKinetics_fittings)
+    groups_by_sample = {sample: _kinetic_trace_groups(fit) for sample, fit in pyKinetics.fittings.items()}
+    n_subplots = sum(map(len, groups_by_sample.values())) if split_by_smax_id else len(pyKinetics_fittings)
 
     # Set number of rows: 2 if less than 8 plots, else 3
     nrows = 2 if n_subplots < 9 else 3
@@ -574,21 +578,11 @@ def plot_association_dissociation(
 
     # Obtain the subplot titles
     subplot_titles = []
-    for fit in pyKinetics_fittings:
-
-        names = fit.names
-        # Remove the string after the last underscore
-
-        # Add one title per fitting dataset, that shares the same thermodynamic parameters.
-        if not split_by_smax_id:
-
-            selected_name = names[0]
-            selected_name = "_".join(selected_name.split("_")[:-1])
-            subplot_titles.append(selected_name)
-        
-        # Add one title per fitting dataset, that shares both the thermodynamic parameters and the smax_id. 
+    for sample, fit in pyKinetics.fittings.items():
+        if split_by_smax_id:
+            subplot_titles.extend(_kinetic_group_names(sample, fit, groups_by_sample[sample]))
         else:
-            subplot_titles += names
+            subplot_titles.append(str(sample))
 
     fig = make_subplots(
         rows=nrows, 
@@ -600,9 +594,8 @@ def plot_association_dissociation(
 
     subplot_idx = 0
 
-    for fit in pyKinetics_fittings:
+    for sample, fit in pyKinetics.fittings.items():
 
-        lig_conc = fit.lig_conc_lst_per_id
         fitted_curves_assoc = fit.signal_assoc_fit
         fitted_curves_disso = fit.signal_disso_fit
         time_assoc = fit.time_assoc_lst
@@ -610,9 +603,8 @@ def plot_association_dissociation(
         raw_curves_assoc = fit.assoc_lst
         raw_curves_disso = fit.disso_lst
 
-        fc_counter = 0
-        for i, l in enumerate(lig_conc):
-            n_traces = len(l)
+        for i, group in enumerate(groups_by_sample[sample]):
+            n_traces = len(group)
             max_points_per_trace = np.ceil(max_points_per_plot / n_traces).astype(int)
 
             row = row_col_info[subplot_idx][0]
@@ -621,8 +613,7 @@ def plot_association_dissociation(
             if split_by_smax_id:
                 subplot_idx += 1
 
-            for j in range(n_traces):
-                l_conc = l[j]
+            for fc_counter, l_conc in group:
                 color = get_colors_from_numeric_values([l_conc], min_lig, max_lig)[0]
 
                 # Association
@@ -655,10 +646,12 @@ def plot_association_dissociation(
                         row=row, col=col
                     )
 
-                # Dissociation
+                # Association-only experiments have no dissociation samples.
+                if not _has_kinetic_phase(time_disso, raw_curves_disso, fc_counter):
+                    continue
                 x_disso = np.array(time_disso[fc_counter])
                 y_disso = np.array(raw_curves_disso[fc_counter])
-                if smooth_curves_fit:
+                if smooth_curves_fit and x_disso.size > 1:
                     y_disso = median_filter(y_disso, x_disso, rolling_window)
                 x_disso = subset_data(x_disso, max_points_per_trace)
                 y_disso = subset_data(y_disso, max_points_per_trace)
@@ -684,7 +677,6 @@ def plot_association_dissociation(
                         ),
                         row=row, col=col
                     )
-                fc_counter += 1
 
         # If not splitting by smax_id, we only increment the subplot index once
         if not split_by_smax_id:

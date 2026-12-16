@@ -4,8 +4,10 @@ import numpy as np
 import pytest
 
 import pykingenie.fitter_surface as surface
+import pykingenie.utils.fitting_surface as fitting
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import (
+    _ProfileDiagnostic,
     _steady_state_asymmetric_ci95,
     _steady_state_profile_limits,
     fit_steady_state_one_site,
@@ -41,6 +43,57 @@ def fit_titration(concentrations, signal, *, smax_id=None, excluded=(), **option
     fitter.steady_state_excluded = list(excluded)
     fitter.fit_steady_state(**options)
     return fitter
+
+
+@pytest.mark.parametrize("scale", [1e-4, 1e-5, 1e-6])
+def test_small_one_site_response_recovers_the_same_kd_and_profile(scale):
+    doses = np.geomspace(.05, 10., 12)
+    signal = steady_state_one_site(doses, 5., .15) + np.random.default_rng(0).normal(0, .01, len(doses))
+    reference = fit_titration(doses, signal)
+    small = fit_titration(doses, signal * scale)
+    row = small.fit_params_ss.iloc[0]
+    assert row["Kd_min95"] <= small.Kd_ss <= row["Kd_max95"]
+    np.testing.assert_allclose(small.params, reference.params * [1., scale], rtol=1e-6, atol=0)
+    np.testing.assert_allclose(small.signal_ss_fit[0], reference.signal_ss_fit[0] * scale, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("peak, scaled", [
+    (0., False), (np.nextafter(.0005, 0.), True), (.0005, False),
+    (np.nextafter(.0005, 1.), False), (.1, False),
+])
+def test_one_site_scaling_uses_strict_absolute_peak_across_groups(monkeypatch, peak, scaled):
+    doses = np.array([.1, .3, 1.])
+    signals = [np.array([0., .1, .2]) * peak, np.array([-1., .3, .9]) * peak]
+
+    def check_inputs(model, x, y, p0, bounds):
+        expected = np.concatenate(signals) / (peak if scaled else 1.)
+        np.testing.assert_array_equal(y, expected)
+        return np.asarray(p0), np.eye(len(p0))
+
+    monkeypatch.setattr(fitting, "curve_fit", check_inputs)
+    fit_steady_state_one_site(signals, [doses, doses], [.2, .1, .4], [0.] * 3, [1.] * 3)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_small_one_site_groups_restore_amplitudes_and_covariance(titration, fixed):
+    doses, signal = titration
+    start = int(fixed)
+    signals = [signal, 2. * signal]
+
+    def solve(scale):
+        return fit_steady_state_one_site(
+            [s * scale for s in signals], [doses, doses], [.4, 4. * scale, 8. * scale][start:],
+            [.01, scale, scale][start:], [10., 20. * scale, 20. * scale][start:],
+            fixed_Kd=fixed, Kd_value=.5,
+        )
+
+    scale = 1e-6
+    units = np.array([1., scale, scale])[start:]
+    reference, cov, predictions = solve(1.)
+    small, small_cov, small_predictions = solve(scale)
+    np.testing.assert_allclose(small / units, reference, rtol=1e-6)
+    np.testing.assert_allclose(small_cov / np.outer(units, units), cov, rtol=1e-5, atol=1e-12)
+    np.testing.assert_allclose(np.array(small_predictions) / scale, predictions, rtol=1e-6)
 
 
 @pytest.mark.parametrize("scale", [1.0, 1e-4], ids=["well-resolved", "low-kd"])
@@ -100,6 +153,13 @@ def test_steady_state_saturation_has_no_lower_crossing():
 
     assert np.isnan(row["Kd_min95"])
     assert row["Kd_max95"] == pytest.approx(0.0589685904, rel=1e-5)
+    details = fitter.df_fit_ci95_details.iloc[0]
+    assert details["Parameter"] == "Kd [µM]"
+    assert details["Lower status"] == "target_not_reached"
+    assert details["Upper status"] == "resolved"
+    assert np.isnan(details["95% CI lower"])
+    assert details["95% CI upper"] == row["Kd_max95"]
+    assert details["Bound factors"] == (5,)
 
 
 def test_steady_state_zero_concentration_allows_zero_kd_bound(titration):
@@ -127,6 +187,11 @@ def two_group_titration(signal_model, amplitudes, shape, *, scale=1.0, excluded=
 def assert_shared_interval(fitter, name, expected):
     interval = fitter.fit_params_ss[[f"{name}_min95", f"{name}_max95"]].to_numpy()
     np.testing.assert_allclose(interval, [expected] * len(interval), rtol=1e-4)
+    details = fitter.df_fit_ci95_details.set_index("Parameter")
+    assert details.index.is_unique
+    label = f"{name} [µM]" if name.startswith("Kd") else name
+    assert details.loc[label, ["Lower status", "Upper status"]].tolist() == ["resolved"] * 2
+    np.testing.assert_array_equal(details.loc[label, ["95% CI lower", "95% CI upper"]], interval[0])
 
 
 def test_two_site_noncooperative_profiles_kd():
@@ -181,6 +246,7 @@ def test_heterogeneous_ligand_profiles_kds_and_fraction(excluded, expected_kd1, 
         excluded=excluded, model="two_site_heterogeneous_ligand",
     )
 
+    assert fitter.df_fit_ci95_details["Parameter"].tolist() == ["Kd1 [µM]", "Kd2 [µM]", "fraction_site1"]
     assert_shared_interval(fitter, "Kd1", expected_kd1)
     assert_shared_interval(fitter, "Kd2", expected_kd2)
     if excluded:
@@ -288,14 +354,22 @@ def test_one_site_profile_zero_concentration_group_has_constant_rss(titration):
     np.testing.assert_allclose(limits, expected, rtol=1e-9)
 
 
-def test_failed_constrained_refit_preserves_the_other_profile_limit():
+@pytest.mark.parametrize("failure", ["exception", "nonfinite"])
+def test_failed_constrained_refit_preserves_the_other_profile_limit(failure):
     def profile_at(kd):
         if kd > 1.0:
+            if failure == "nonfinite":
+                return np.nan, False
             raise RuntimeError("Constrained refit did not converge")
         return (kd - 1.0) ** 2, False
 
-    (lower, upper), amplitude_blocked = _steady_state_profile_limits(profile_at, 1.0, (0.25, 4.0), 0.25)
+    diagnostic = _ProfileDiagnostic()
+    (lower, upper), amplitude_blocked = _steady_state_profile_limits(
+        profile_at, 1.0, (0.25, 4.0), 0.25, diagnostic=diagnostic,
+    )
 
+    assert diagnostic.status == ["resolved", "optimization_failed"]
+    assert diagnostic.reason[0] is None and diagnostic.reason[1]
     assert lower == pytest.approx(0.5)
     assert np.isnan(upper)
     assert not amplitude_blocked
@@ -307,10 +381,13 @@ def test_failed_widened_bounds_refit_has_no_interval(titration):
     def fit_model(**kwargs):
         raise RuntimeError("Reference refit did not converge")
 
+    diagnostics = {}
     intervals = _steady_state_asymmetric_ci95(
         fit_model, [signal], [concentrations], [0.5, 5.0], [0.01, 0.5], [10.0, 10.0], ("Kd",),
-        amplitude_start=1,
+        amplitude_start=1, diagnostics=diagnostics,
     )
+    assert diagnostics["Kd"].status == ["optimization_failed"] * 2
+    assert diagnostics["Kd"].reason == ["Reference refit did not converge"] * 2
 
     assert np.isnan(intervals["Kd_min95"])
     assert np.isnan(intervals["Kd_max95"])
@@ -340,9 +417,13 @@ def test_profile_compares_threshold_crossing_with_amplitude_bound(target, expect
 def test_one_site_profile_widens_binding_smax_bounds(titration, smax_upper):
     concentrations, signal = titration
 
+    diagnostics = {}
     limits = steady_state_one_site_asymmetric_ci95(
         0.5, [signal], [concentrations], [0.9], [0.1], [smax_upper], kd_bounds=(0.01, 10.0),
+        diagnostics=diagnostics,
     )
+    assert diagnostics["Kd"].factors == [5, 50]
+    assert diagnostics["Kd"].status == ["resolved"] * 2
 
     # After widening again, the reference and both crossings are interior.
     np.testing.assert_allclose(limits, [0.4569949173, 0.5535645939], rtol=1e-5)

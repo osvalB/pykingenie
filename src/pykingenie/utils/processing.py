@@ -3,6 +3,7 @@
 import re
 import math
 import itertools
+import warnings
 from pathlib import Path
 from os import PathLike
 
@@ -198,6 +199,11 @@ def guess_experiment_type(files):
 
     return 'surface'
 
+def _has_wash_times(times, i):
+    """Return whether the indexed wash has any recorded timestamps."""
+    return times is not None and i < len(times) and times[i] is not None and len(times[i]) > 0
+
+
 def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     """
     Detect which association steps come directly after a dissociation step.
@@ -226,6 +232,10 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
         if i == 0:
 
             continuos.append(element[0] < tolerance)
+
+        elif not _has_wash_times(disso_time_lst, i - 1):
+            # A missing wash has no measured endpoint to establish continuity.
+            continuos.append(False)
 
         else:
 
@@ -284,7 +294,10 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_tr
         recorded = np.asarray([transition is not None for transition in cycle_transitions])
         if np.any(recorded & starts):
             raise ValueError("Recorded transitions require a preceding trace in the same cycle.")
-        continuous |= recorded
+        # A recorded transition identifies adjacent injections, but cannot
+        # recover the duration of a wash that was never measured.
+        for i in np.flatnonzero(recorded):
+            continuous[i] = _has_wash_times(disso_times, i - 1)
     return starts, continuous & ~starts
 
 
@@ -359,6 +372,64 @@ def expand_parameter_list(parameter_lst, id_list):
 
     expanded_parameters = [parameter_lst[i] for i in id_list]
     return expanded_parameters
+
+
+def _has_kinetic_phase(times, signals, index):
+    """Skip missing phases and warn if recorded samples cannot be paired."""
+    for values in (times, signals):
+        if values is None or index >= len(values) or values[index] is None:
+            return False
+
+    time_shape = np.shape(times[index])
+    signal_shape = np.shape(signals[index])
+    if 0 in time_shape or 0 in signal_shape:
+        return False
+    if len(time_shape) != 1 or time_shape != signal_shape:
+        warnings.warn(
+            f"Trace {index + 1} has unpaired time and response samples "
+            f"(shapes {time_shape} and {signal_shape}). Skipping this phase.",
+            UserWarning, stacklevel=2,
+        )
+        return False
+    return True
+
+
+def _kinetic_phase_arrays(times, signals, index):
+    """Return paired samples for QC, keeping a missing phase at its original index."""
+    if not _has_kinetic_phase(times, signals, index):
+        return np.empty(0), np.empty(0)
+    return np.asarray(times[index], dtype=float), np.asarray(signals[index], dtype=float)
+
+
+def _kinetic_trace_groups(fit):
+    """Pair original trace indices with their doses in each Smax group.
+
+    A fitter stores signals, predictions and times in acquisition order.
+    Smax groups can be interleaved and doses can repeat within a group.
+    """
+    ids = getattr(fit, "smax_id", None)
+    doses = getattr(fit, "lig_conc_lst", None)
+    if ids is None:
+        # Grouped-only plotting inputs store their curves contiguously.
+        indices = itertools.count()
+        return [[(next(indices), c) for c in group] for group in fit.lig_conc_lst_per_id]
+
+    # KineticsFitter numbers groups from zero in order of first appearance.
+    groups = [[] for _ in set(ids)]
+    for index, group_id in enumerate(ids):
+        group = groups[group_id]
+        dose = doses[index] if doses is not None else fit.lig_conc_lst_per_id[group_id][len(group)]
+        group.append((index, dose))
+    return groups
+
+
+def _kinetic_group_names(sample, fit, groups):
+    """Use panel names from the analyzer or generate one per Smax group."""
+    names = getattr(fit, "names", None)
+    if names is not None and len(names) == len(groups):
+        return names
+    return [f"{sample}_id_{i}" for i in range(len(groups))]
+
 
 def combine_sequences(seq1, seq2):
     """

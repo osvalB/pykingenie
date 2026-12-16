@@ -485,10 +485,11 @@ def test_every_curve_needs_ten_valid_association_points(single_cycle, missing):
         fit.time_assoc_lst[0][95] = fit.time_assoc_lst[0][94]
     result = analyzer.classify_fittings()['sample']
     assert result['curves']['Valid association points'].tolist() == [9, 10]
-    assert result['flags'] == ['steady_state_blocked', 'kinetics_blocked']
-    for submit in (analyzer.submit_steady_state_fitting, analyzer.submit_kinetics_fitting):
-        with pytest.warns(UserWarning, match='curve 1 has fewer than 10.*found 9'):
-            submit()
+    assert result['curves']['Untrimmed association points'].tolist() == [99, 100]
+    steady = 'steady_state_blocked' if single_cycle else 'steady_state_possible'
+    assert result['flags'] == [steady, 'kinetics_blocked']
+    with pytest.warns(UserWarning, match='curve 1 has fewer than 10.*after trimming.*found 9'):
+        analyzer.submit_kinetics_fitting()
     assert not fit.fit_results
     analyzer.set_prefit_qc(association_min_points=9)
     assert 'kinetics_possible' in analyzer.classify_fittings()['sample']['flags']
@@ -502,6 +503,8 @@ def test_replicate_with_only_nine_positive_times_blocks_both_fit_types():
     fit.assoc_lst[1] = fit.assoc_lst[1][:10]
     result = with_fit(fit).classify_fittings()['sample']
     assert result['curves']['Valid association points'].tolist() == [100, 9]
+    assert result['curves']['Untrimmed association points'].tolist() == [100, 9]
+    assert 'curve 2 has fewer than 10' in result['reasons']['steady_state']
     assert result['flags'] == ['steady_state_blocked', 'kinetics_blocked']
 
 

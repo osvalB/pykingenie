@@ -34,6 +34,7 @@ def test_analyzer_exports_all_injections(tmp_path, mode):
     for kind, assoc, disso in (("raw", fit.assoc_lst, fit.disso_lst),
                                ("fit", fit.signal_assoc_fit, fit.signal_disso_fit)):
         exported = analyzer.create_export_df(type=kind)
+        assert exported["Fitting"].eq("simulation" if mode == "MCK" else "sample").all()
         assert len(exported) == sum(map(len, assoc)) + sum(map(len, disso))
         assert exported["Trace"].unique().tolist() == list(range(1, len(expected_ids) + 1))
         for i, name in enumerate(expected_ids):
@@ -104,4 +105,37 @@ def test_analyzer_keeps_numeric_columns_when_a_fit_is_skipped():
     analyzer.add_fitting(fitted, "fitted")
     exported = analyzer.create_export_df(type="fit")
     assert empty.columns.equals(exported.columns)
-    pd.testing.assert_frame_equal(exported, fitted.create_export_df(type="fit"))
+    standalone = fitted.create_export_df(type="fit")
+    assert exported.columns.tolist() == [*standalone.columns, "Fitting"]
+    assert exported["Fitting"].eq("fitted").all()
+    pd.testing.assert_frame_equal(exported.drop(columns="Fitting"), standalone)
+
+
+@pytest.mark.parametrize("names", [None, ["common", "common"]])
+def test_surface_export_distinguishes_same_trace_in_different_fits(names):
+    analyzer = KineticsAnalyzer()
+    t = np.arange(11.)
+    for label, scale in (("left", 1.), ("right", 2.)):
+        wash = [scale * dose * np.exp(-0.03 * t) for dose in (0.3, 1.)]
+        fit = KineticsFitter([t] * 2, [scale * t] * 2, [0.3, 1.], [t + 11] * 2, wash, name_lst=names)
+        fit.fit_one_site_dissociation()
+        analyzer.add_fitting(fit, label)
+    for kind in ("raw", "fit", "fitted"):
+        exported = analyzer.create_export_df(kind)
+        assert exported["Fitting"].unique().tolist() == ["left", "right"]
+        for name, fit in analyzer.fittings.items():
+            part = exported[exported["Fitting"] == name].drop(columns="Fitting").reset_index(drop=True)
+            pd.testing.assert_frame_equal(part, fit.create_export_df(kind))
+        assert not exported.drop(columns="Signal").duplicated().any()
+
+
+@pytest.mark.parametrize("n", [2, 11])
+def test_surface_export_repeats_a_composite_cycle_id(n):
+    t = np.arange(n, dtype=float)
+    cycles = [("exp", 4), ("exp", 7)]
+    wash = [dose * np.exp(-0.03 * t) for dose in (0.3, 1.)]
+    fit = KineticsFitter([t] * 2, [t] * 2, [0.3, 1.], [t + n] * 2, wash, cycle_id=cycles)
+    fit.fit_one_site_dissociation()
+    for kind, count in (("raw", 2 * n), ("fit", n)):
+        expected = [cycle for cycle in cycles for _ in range(count)]
+        assert fit.create_export_df(kind)["Cycle_ID"].tolist() == expected

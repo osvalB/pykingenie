@@ -1,11 +1,298 @@
 """Quality checks of the measured and fitted sensorgrams of a KineticsFitter."""
 
+from math import isclose
+
 import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
 
+from .processing import _kinetic_phase_arrays
 from ..qc import _DEFAULT_PREFIT_QC
 from .observations import observed_mask, observed_pairs, phase_origin
+
+
+def _variability_flag(value, warn, fail):
+    """Allow for roundoff at the two inclusive thresholds."""
+    if value >= fail or isclose(value, fail, rel_tol=1e-14):
+        return 'fail'
+    if value >= warn or isclose(value, warn, rel_tol=1e-14):
+        return 'warn'
+    return 'pass'
+
+
+def _posterror_result(parameters):
+    """Only primary failures can fail the overall check."""
+    primary = parameters.loc[parameters['Role'] == 'primary', 'Flag']
+    if not primary.isin(['pass', 'warn', 'fail']).any():
+        overall = 'not_evaluated'
+    elif primary.eq('fail').any():
+        overall = 'fail'
+    elif parameters['Flag'].isin(['warn', 'fail']).any():
+        overall = 'warn'
+    else:
+        overall = 'pass'
+    reasons = [f'{label}: {reason}' for label, reason in zip(parameters['Parameter'], parameters['Reason'])
+               if pd.notna(reason)]
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters}
+
+
+_LOO_TRACE_COLUMNS = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID']
+
+
+def _loo_applicable(fit):
+    """Omitting a fitted curve must leave at least one other fitted curve."""
+    if fit.model == 'one_site_dissociation' and 'S0' in fit.fit_params_kinetics:
+        # Fully trimmed traces have no fitted amplitude and no omission.
+        return fit.fit_params_kinetics['S0'].count() > 1
+    return bool(fit._loo_omissions())
+
+
+def _single_curve_loo(columns, omissions=None):
+    """Preserve each check's table schema when there is nothing to omit."""
+    result = {'flag': 'not_evaluated', 'reasons': ['LOO requires at least two fitted curves.'],
+              'parameters': pd.DataFrame(columns=columns)}
+    if omissions is not None:
+        result['omissions'] = omissions
+    return result
+
+
+def loo_coverage(fit, config):
+    """Score finite, informative estimates over eligible LOO omissions."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'Eligible refits',
+               'Coverage (%)', 'Flag', 'Reason']
+    metadata = [*_LOO_TRACE_COLUMNS, 'Status', 'Reason']
+    empty = pd.DataFrame(columns=['Parameter', *metadata])
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, empty)
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns), 'omissions': empty}
+
+    rows, omissions = [], []
+    for label, role, value, total, missing in fit._loo_coverage_inputs():
+        valid = total - len(missing)
+        coverage = 100 * valid / total if total else np.nan
+        if not total:
+            flag, reason = 'warn', 'No eligible omissions.'
+        elif valid < 2:
+            flag, reason = 'fail', 'Fewer than two valid refits.'
+        elif coverage > config.loo_coverage_pass:
+            flag, reason = 'pass', None
+        else:
+            flag = 'fail' if coverage < config.loo_coverage_fail else 'warn'
+            reason = f'LOO coverage is {valid}/{total} ({coverage:.4g}%).'
+        rows.append([label, role, value, valid, total, coverage, flag, reason])
+        if not missing.empty:
+            omissions.append(missing.reindex(columns=metadata).assign(Parameter=label))
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.concat(omissions, ignore_index=True)[empty.columns] if omissions else empty
+    return result
+
+
+def loo_robustness(fit, config):
+    """Score LOO CV per parameter and limit secondary contributions to warnings."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',
+               'CV (%)', 'Flag', 'Reason']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns)
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.columns.empty:
+        return {'flag': 'not_evaluated', 'reasons': ['No LOO details available.'],
+                'parameters': pd.DataFrame(columns=columns)}
+
+    rows = []
+    for label, role, value, (count, mean, sd) in fit._loo_cv_inputs():
+        cv, flag, reason = np.nan, 'not_evaluated', None
+        if count < 2:
+            reason = 'Fewer than two informative refits.'
+        elif not np.isfinite(mean) or mean == 0 or not np.isfinite(sd):
+            reason = 'CV requires a finite nonzero mean and finite SD.'
+        else:
+            cv = 100 * (sd / abs(mean))
+            flag = _variability_flag(cv, config.loo_cv_warn, config.loo_cv_fail)
+            if flag != 'pass':
+                reason = f'{role.capitalize()} parameter LOO CV is {cv:.4g}% ({flag}).'
+        rows.append([label, role, value, count, mean, sd, cv, flag, reason])
+    return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+def _influence_flag(fold, role, config):
+    """Keep both thresholds in the warning range despite ratio roundoff."""
+    warn, fail = config.loo_influence_warn, config.loo_influence_fail
+    if fold < warn and not isclose(fold, warn, rel_tol=1e-15):
+        return 'pass'
+    if role == 'primary' and fold > fail and not isclose(fold, fail, rel_tol=1e-15):
+        return 'fail'
+    return 'warn'
+
+
+def loo_influence(fit, config):
+    """Identify the largest symmetric fold change for each fitted rate or affinity."""
+    base = ['Parameter', 'Role', 'Full fit']
+    comparison = ['LOO estimate', *_LOO_TRACE_COLUMNS]
+    columns = [*base, 'Usable refits', 'Max fold change', *comparison, 'Flag', 'Reason']
+    omission_columns = [*base, 'Fold change', *comparison, 'Flag']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, pd.DataFrame(columns=omission_columns))
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns),
+                'omissions': pd.DataFrame(columns=omission_columns)}
+
+    rows, omissions = [], []
+    traces = details.reindex(columns=_LOO_TRACE_COLUMNS)
+    for label, role, value, valid in fit._loo_parameter_refits():
+        usable = valid & (details[label] > 0)
+        valid_full_fit = np.isfinite(value) and value > 0
+        if not valid_full_fit or not usable.any():
+            reason = ('No positive, finite, informative LOO estimates.' if valid_full_fit
+                      else 'Full fit must be positive and finite.')
+            rows.append([label, role, value, 0, np.nan, *([None] * len(comparison)), 'warn', reason])
+            continue
+
+        estimates = details.loc[usable, label].to_numpy(dtype=float)
+        with np.errstate(over='ignore'):
+            folds = np.maximum(estimates, value) / np.minimum(estimates, value)
+        metadata = traces.loc[usable].itertuples(index=False, name=None)
+        comparisons = [
+            [fold, estimate, *trace, _influence_flag(fold, role, config)]
+            for fold, estimate, trace in zip(folds, estimates, metadata)
+        ]
+        omissions.extend([label, role, value, *refit] for refit in comparisons)
+
+        # Report the first maximum in the summary and keep ties in the detail table.
+        fold, *refit, flag = comparisons[np.argmax(folds)]
+        reason = None if flag == 'pass' else f'Maximum LOO change is {fold:.4g}-fold ({flag}).'
+        rows.append([label, role, value, len(folds), fold, *refit, flag, reason])
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.DataFrame(omissions, columns=omission_columns)
+    return result
+
+
+def _rss_interval(estimate, lower, upper, lower_status, upper_status, config):
+    """Check endpoint status, containment of the saved estimate and fold width."""
+    statuses = {'lower': lower_status, 'upper': upper_status}
+    for status, flag, reason in (
+        ('target_not_reached', 'fail', 'RSS target not reached'),
+        ('nuisance_bound', 'warn', 'Nuisance parameter reached a bound'),
+    ):
+        sides = [side for side, outcome in statuses.items() if outcome == status]
+        if sides:
+            return np.nan, flag, f"{reason} ({' and '.join(sides)})."
+
+    unresolved = [f'{side} {status}' for side, status in statuses.items() if status != 'resolved']
+    if unresolved:
+        return np.nan, 'warn', 'Unresolved RSS profile: ' + ', '.join(unresolved) + '.'
+    if not 0 < lower <= upper < np.inf:
+        return np.nan, 'warn', 'Width requires positive, finite, ordered limits.'
+
+    width = upper / lower
+    if not np.isfinite(estimate) or estimate <= 0:
+        return width, 'fail', 'The saved estimate must be positive and finite.'
+    # Independent optimizations can differ by roundoff at either endpoint.
+    if ((estimate < lower and not isclose(estimate, lower, rel_tol=1e-6))
+            or (estimate > upper and not isclose(estimate, upper, rel_tol=1e-6))):
+        return width, 'fail', 'The 95% RSS interval excludes the saved estimate.'
+
+    flag = _variability_flag(width, config.rss_width_warn, config.rss_width_fail)
+    reason = None if flag == 'pass' else f'95% interval spans {width:.4g}-fold ({flag}).'
+    return width, flag, reason
+
+
+def rss_precision(fit, config):
+    """Score the saved profile for each eligible kinetic or steady-state parameter."""
+    endpoints = ['95% CI lower', '95% CI upper', 'Lower status', 'Upper status']
+    columns = ['Parameter', 'Role', 'Full fit', *endpoints, 'Width (fold)', 'Flag', 'Reason']
+    details = getattr(fit, 'df_fit_ci95_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No RSS profile details available.'],
+                'parameters': pd.DataFrame(columns=columns)}
+
+    # Match by label because group order and excluded parameters vary by model.
+    profiles = details.set_index('Parameter')
+    rows = []
+    for label, role, value in fit._posterror_parameters(rss=True):
+        if label in profiles.index:
+            lower, upper, left, right = profiles.loc[label, endpoints]
+        else:
+            lower, upper, left, right = np.nan, np.nan, 'not_evaluated', 'not_evaluated'
+        width, flag, reason = _rss_interval(value, lower, upper, left, right, config)
+        rows.append([label, role, value, lower, upper, left, right, width, flag, reason])
+    return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+_POSTERROR_COLUMNS = {
+    'loo_robustness': 'LOO CV',
+    'loo_coverage': 'LOO coverage',
+    'loo_influence': 'LOO influence',
+    'rss_precision': 'RSS precision',
+}
+
+
+def _combined_flag(flags, role='primary'):
+    """Ignore unscored cells and cap secondary failures at a warning."""
+    flags = set(flags)
+    if 'fail' in flags:
+        return 'fail' if role == 'primary' else 'warn'
+    if 'warn' in flags:
+        return 'warn'
+    return 'pass' if 'pass' in flags else 'not_evaluated'
+
+
+def posterror_summary(fit, config):
+    """Combine only methods recorded for this fit, keeping raw check results intact."""
+    checks = {}
+    # An empty table records an attempted calculation. Older fits may have
+    # summaries but lack the per-omission or per-endpoint diagnostics.
+    has_loo = fit.fit_params_kinetics is not None and _loo_applicable(fit) and any(
+        getattr(fit, name, None) is not None for name in ('df_fit_loo_details', 'df_fit_loo'))
+    has_rss = (getattr(fit, 'df_fit_ci95_details', None) is not None
+               or getattr(fit, 'fit_params_kinetics_ci95', None) is not None
+               or (fit.fit_params_ss is not None and any(str(c).endswith('_min95') for c in fit.fit_params_ss)))
+    if has_loo:
+        checks['loo_robustness'] = loo_robustness(fit, config)
+        checks['loo_coverage'] = loo_coverage(fit, config)
+        checks['loo_influence'] = loo_influence(fit, config)
+    if has_rss:
+        checks['rss_precision'] = rss_precision(fit, config)
+
+    rows, reasons = {}, []
+    columns = list(_POSTERROR_COLUMNS.values())
+    for key, check in checks.items():
+        column = _POSTERROR_COLUMNS[key]
+        table = check['parameters']
+        if table.empty:
+            reasons.extend(f'{column}: {reason}' for reason in check['reasons'])
+            continue
+        fields = table[['Parameter', 'Role', 'Full fit', 'Flag', 'Reason']]
+        if key == 'rss_precision':
+            aliases = fit._rss_summary_labels(has_loo=has_loo)
+            if aliases:
+                # Keep the raw profile in affinity order. Only relabel the summary.
+                fields = fields.assign(Parameter=fields['Parameter'].replace(aliases))
+                if not rows:
+                    # No LOO rows established the order, even for some older saves.
+                    order = [label for label, _, _ in fit._posterror_parameters()]
+                    fields = fields.set_index('Parameter', drop=False).loc[order]
+        for label, role, value, flag, reason in fields.itertuples(index=False, name=None):
+            if label not in rows:
+                rows[label] = {'Parameter': label, 'Role': role, 'Full fit': value,
+                               **dict.fromkeys(columns, 'not_evaluated')}
+            rows[label][column] = flag
+            if pd.notna(reason):
+                reasons.append(f'{column}: {label}: {reason}')
+
+    for row in rows.values():
+        row['Flag'] = _combined_flag((row[column] for column in columns), row['Role'])
+    parameters = pd.DataFrame(rows.values(), columns=['Parameter', 'Role', 'Full fit', *columns, 'Flag'])
+    overall = _combined_flag(check['flag'] for check in checks.values())
+    if not checks:
+        reasons.append('No LOO or RSS results available.')
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters, 'checks': checks}
 
 
 def successive_noise(signal):
@@ -262,13 +549,10 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
           'not_evaluated' if an endpoint is missing or not finite, or if the jump is
           above the relative cutoff and the noise could not be estimated.
     """
-    n = len(fit.assoc_lst)
-    time_disso_lst = [[]] * n if fit.disso_lst is None else fit.time_disso_lst
-    disso_lst = [[]] * n if fit.disso_lst is None else fit.disso_lst
-
     rows = []
-    for i, steps in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst, time_disso_lst, disso_lst)):
-        time_assoc, assoc, time_disso, disso = [np.asarray(x, dtype=float) for x in steps]
+    for i in range(len(fit.assoc_lst)):
+        time_assoc, assoc = _kinetic_phase_arrays(fit.time_assoc_lst, fit.assoc_lst, i)
+        time_disso, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         end = assoc[-1] if len(assoc) else np.nan
         start = disso[0] if len(disso) else np.nan
         jump = abs(start - end)
@@ -607,9 +891,11 @@ def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PR
     slow_loss = config.fast_dissociation_slow_phase_loss_fraction
     slow_loss_divisor = 1 / slow_loss if slow_loss else np.inf
     rows = []
-    if fit.disso_lst is not None:
-        for i, (conc, assoc, disso) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst, fit.disso_lst)):
-            assoc, disso = np.asarray(assoc, dtype=float), np.asarray(disso, dtype=float)
+    if fit.disso_lst is not None and len(fit.disso_lst):
+        # Include missing curves so a lower dose cannot stand in for the highest dose.
+        for i, (conc, assoc) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst)):
+            assoc = np.asarray(assoc, dtype=float)
+            _, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
             start, end = np.median(assoc[-5:]), np.nan
             if len(disso):
                 _, disso = observed_pairs(fit.time_disso_lst[i], disso)
@@ -679,8 +965,7 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
 
     evaluable = selected & (association_checks['Equilibrium flag'] != 'not_evaluated')
     for i in np.flatnonzero(evaluable):
-        time = np.asarray(fit.time_disso_lst[i], dtype=float)
-        signal = np.asarray(fit.disso_lst[i], dtype=float)
+        time, signal = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
             continue
         time, signal = observed_pairs(time, signal)
@@ -792,6 +1077,7 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
         - Concentration [µM]: analyte concentration of the curve.
         - Valid association points: distinct positive elapsed times with finite
           responses after trimming.
+        - Untrimmed association points: the same count before kinetic trimming.
         - Association end: median of the last 5 association points.
         - Association noise: noise of the association points.
         - Normalised slope: absolute normalised slope at the end of the association. NaN if
@@ -811,7 +1097,8 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
         time, assoc = observed_pairs(time, assoc)
         elapsed = time - phase_origin(fit.time_assoc_lst[i]) if time.size else time
-        count = np.unique(elapsed[(elapsed > 0) & (elapsed >= fit.trim_time)]).size
+        positive = np.unique(elapsed[elapsed > 0])
+        count = np.count_nonzero(positive >= fit.trim_time)
         end = noise = slope = error = points = np.nan
         flag = 'not_evaluated'
         if len(assoc) >= 10:
@@ -827,11 +1114,12 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
                 start = assoc[0] if fit.is_single_cycle else 0.0
                 if end - start >= min_signal_to_noise * noise:
                     points = points_before(assoc > (start + end) / 2)
-        rows.append((i + 1, conc, end, noise, slope, error, points, flag, count))
+        rows.append((i + 1, conc, end, noise, slope, error, points, flag, count, positive.size))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
                                        'Normalised slope', 'Slope error', 'Points to half',
-                                       'Equilibrium flag', 'Valid association points'])
+                                       'Equilibrium flag', 'Valid association points',
+                                       'Untrimmed association points'])
 
 
 

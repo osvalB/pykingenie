@@ -13,6 +13,13 @@ def _hash_array(digest, value):
     digest.update(array.tobytes())
 
 
+def _cycle_label(value):
+    """Keep composite labels intact and compare NumPy scalars by their Python values."""
+    if isinstance(value, tuple):
+        return tuple(_cycle_label(part) for part in value)
+    return value.item() if isinstance(value, np.generic) else value
+
+
 def surface_seed_fingerprint(fitter):
     """Identify the observations used for cached steady-state and Smax guesses.
 
@@ -54,7 +61,7 @@ def fitting_data_fingerprint(fitter):
     cycle_id = getattr(fitter, 'cycle_id', None)
     if cycle_id is not None:
         digest.update(b'cycle_id')
-        digest.update(repr(tuple(cycle_id)).encode('utf-8'))
+        digest.update(repr(_cycle_label(tuple(cycle_id))).encode('utf-8'))
     cycle_transitions = getattr(fitter, 'cycle_transitions', None)
     if cycle_transitions is not None:
         digest.update(b'cycle_transitions')
@@ -64,10 +71,20 @@ def fitting_data_fingerprint(fitter):
         digest.update(b'phase_switches')
         digest.update(repr(phase_switches).encode('utf-8'))
     initial_state_traces = getattr(fitter, 'initial_state_traces', ())
-    if initial_state_traces:
+    if len(initial_state_traces):
         digest.update(b'initial_state_traces')
         _hash_array(digest, initial_state_traces)
     return digest.hexdigest()
+
+
+def dissociation_window(signal, time, time_limit):
+    """Select each trace's fitted time range before the initial trim."""
+    time = np.asarray(time)
+    signal = np.asarray(signal)
+    if time_limit > 0 and time.size:
+        keep = within_time_limit(time, time_limit)
+        return signal[keep], time[keep]
+    return signal, time
 
 
 def saved_fit_residuals(fitter, state):
@@ -90,6 +107,8 @@ def saved_fit_residuals(fitter, state):
             continue
         if phase == 'steady_state':
             signals, times = state.get(signals_name), state.get(times_name)
+        elif phase == 'dissociation' and state.get('fit_model') == 'one_site_dissociation':
+            signals, times = fitter._dissociation_observations()
         else:
             signals = getattr(fitter, signals_name, None)
             times = getattr(fitter, times_name, None)
@@ -106,9 +125,7 @@ def saved_fit_residuals(fitter, state):
             predicted = np.asarray(predicted, dtype=float)
             if phase == 'dissociation':
                 time_limit = state['fit_settings'].get('time_limit', 0)
-                if time_limit > 0 and time.size:
-                    mask = within_time_limit(time, time_limit)
-                    observed, time = observed[mask], time[mask]
+                observed, time = dissociation_window(observed, time, time_limit)
             if observed.shape != predicted.shape or time.shape != observed.shape:
                 raise ValueError(f'Saved {phase} predictions do not match the fitted time range.')
             if phase == 'steady_state':
@@ -119,6 +136,10 @@ def saved_fit_residuals(fitter, state):
                 trim_time = getattr(fitter, 'trim_time', 0)
                 keep = observed_mask(time, observed, trim_time)
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
+            if (phase == 'dissociation' and state['fit_model'] == 'one_site_dissociation'
+                    and not np.any(observed) and np.isnan(predicted).all()):
+                # All-zero retained responses have no fitted amplitude.
+                continue
             if not (np.isfinite(observed).all() and np.isfinite(predicted).all() and
                     np.isfinite(time).all()):
                 raise ValueError(f'Saved {phase} fit contains non-finite observations or predictions.')

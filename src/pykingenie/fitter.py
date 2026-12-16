@@ -12,6 +12,10 @@ from .utils.fit_results import (
 )
 
 
+class _StaleFitError(ValueError):
+    """A fit no longer matches its observations and must not be auto-saved."""
+
+
 def _same_fit_argument(left, right):
     """Compare scalar or array-valued fit arguments without ambiguous truth values."""
     try:
@@ -51,8 +55,9 @@ def store_fit_result(model, **variants):
             self._fit_in_progress = True
             try:
                 self._clear_active_fit_state()
-                value = method(self, *args, **kwargs)
+                # Let nested initializers distinguish their seed from the requested fit.
                 self.fit_model = key
+                value = method(self, *args, **kwargs)
                 self.fit_settings = copy.deepcopy(settings)
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
@@ -104,11 +109,11 @@ class KineticsFitterGeneral:
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
-        'fit_data_fingerprint', 'fit_parameter_count',
+        'fit_data_fingerprint', 'fit_parameter_count', '_one_site_traces',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
-        'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
+        'fit_params_kinetics_error', 'fit_params_kinetics_ci95', 'df_fit_ci95_details',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
         'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev',
         'Smax', 'fraction_site1', 'signal_ratio', 'shared_smax', 'fixed_t0',
@@ -117,7 +122,7 @@ class KineticsFitterGeneral:
         'heterogeneous_ligand_grid_search', 'best_Kd1_grid', 'best_Kd2_grid',
         'k_obs', 'k_obs_per_prot', 'k_obs_1', 'k_obs_2',
         'k_obs_1_err', 'k_obs_2_err', 'k_obs_1_per_prot', 'k_obs_2_per_prot',
-        'df_fit_loo', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
+        'df_fit_loo', 'df_fit_loo_details', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
     ) + tuple(
         f'{name}_loo{suffix}'
         for name in (
@@ -203,11 +208,13 @@ class KineticsFitterGeneral:
         self.clear_fittings()
 
     def _save_active_fit_result(self):
-        # A data edit must allow a fresh fit without resaving stale predictions
-        # under a new data identity. The old snapshot stays bound to its inputs.
-        if (self.active_fit_result is not None and
-                getattr(self, 'fit_data_fingerprint', None) == fitting_data_fingerprint(self)):
+        if self.active_fit_result is None:
+            return
+        try:
             self.save_fit_result()
+        except _StaleFitError:
+            # Keep the original snapshot intact and allow a fresh fit or restore.
+            return
 
     def save_fit_result(self, name=None, **fit_arguments):
         """Save an independent snapshot of the active fit and return its key.
@@ -242,6 +249,9 @@ class KineticsFitterGeneral:
         self.validate_fit_result()
         self._validate_fit_arguments(self.fit_settings, fit_arguments)
         snapshot = self._capture_fit_state()
+        if self.fit_params_ss is not None and self.fit_params_kinetics is None:
+            # Standalone association rates do not belong to the equilibrium model.
+            snapshot.pop('k_obs', None)
         history = self.fit_result_history.setdefault(self.fit_model, [])
         for i, saved in enumerate(history):
             if _matching_fit_settings(saved['fit_settings'], self.fit_settings):
@@ -288,9 +298,9 @@ class KineticsFitterGeneral:
     def _validate_fit_data(self, state, current_fingerprint=None):
         fingerprint = state.get('fit_data_fingerprint')
         if fingerprint is None:
-            raise ValueError('Saved fit has no data fingerprint. Run the fit again before using it.')
+            raise _StaleFitError('Saved fit has no data fingerprint. Run the fit again before using it.')
         if fingerprint != (current_fingerprint or fitting_data_fingerprint(self)):
-            raise ValueError(
+            raise _StaleFitError(
                 'Fitting data have changed since this result was fitted. '
                 'Restore the original traces, times, concentrations, grouping and trimming, or run a new fit.')
 
@@ -306,7 +316,7 @@ class KineticsFitterGeneral:
             if self.active_fit_result is None:
                 raise ValueError('No active fit result to validate. Run a fit first.')
             self._validate_fit_arguments(self.fit_settings, fit_arguments)
-            state = {'fit_data_fingerprint': getattr(self, 'fit_data_fingerprint', None)}
+            state = vars(self)
         else:
             state = self._select_fit_result(name, fit_arguments)
         self._validate_fit_data(state)
@@ -435,6 +445,7 @@ class KineticsFitterGeneral:
         self.fit_params_ss_bounds = None
         self.fit_params_kinetics_error = None
         self.fit_params_kinetics_ci95 = None
+        self.__dict__.pop('df_fit_ci95_details', None)
         self.fitted_params_boundaries = None
         self.params = None
         self.low_bounds = None

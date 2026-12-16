@@ -895,15 +895,15 @@ class SurfaceBasedExperiment:
     def _association_cycle_start(self, location_loading, location_sample, replicate):
         """Return the first step index of a series of consecutive injections.
 
-        An association without adjacent association/dissociation pairs is
-        independent and has no single-cycle ID.
+        A wash between adjacent injections links them even when the final
+        injection has no recorded wash. Isolated injections have no cycle ID.
         """
         types = self.df_steps['Type'].to_numpy()
         step = self._association_step_index(location_loading, location_sample, replicate)
         start = step
         while start >= 2 and list(types[start - 2:start]) == ['ASSOC', 'DISASSOC']:
             start -= 2
-        if start != step or list(types[step + 1:step + 4]) == ['DISASSOC', 'ASSOC', 'DISASSOC']:
+        if start != step or list(types[step + 1:step + 3]) == ['DISASSOC', 'ASSOC']:
             return start
         return None
 
@@ -916,11 +916,16 @@ class SurfaceBasedExperiment:
     def _recorded_dissociation_start(self, sensor, step):
         return self._phase_start_time(sensor, step)
 
+    def _has_dissociation(self, association_step):
+        """Check whether the immediately following step is a recorded dissociation."""
+        next_step = association_step + 1
+        return next_step < len(self.df_steps) and self.df_steps["Type"].iloc[next_step] == "DISASSOC"
+
     def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):
         """Return the recorded association duration and delay to the first dissociation sample."""
         step = self._association_step_index(loading, sample, replicate)
         sensor = self.sensor_names.index(sensor_name)
-        if self.df_steps['Type'].iloc[step + 1:step + 2].tolist() != ['DISASSOC']:
+        if not self._has_dissociation(step):
             return None
         assoc, disso = self.xs[sensor][step:step + 2]
         boundary = self._recorded_dissociation_start(sensor, step + 1)
@@ -996,6 +1001,8 @@ class SurfaceBasedExperiment:
         -------
         numpy.ndarray
             The x (time) or y (signal) values of the specified step.
+            A dissociation request returns an empty array if the association
+            is not immediately followed by a dissociation step.
             
         Raises
         ------
@@ -1035,7 +1042,10 @@ class SurfaceBasedExperiment:
         sensor = self.sensor_names.index(sensor_name)
 
         step_index = self._association_step_index(location_loading, location_sample, replicate)
-        step_index += step_type == 'DISASSOC'
+        if step_type == 'DISASSOC':
+            if not self._has_dissociation(step_index):
+                return np.empty(0)
+            step_index += 1
 
         if type == 'x':
 
