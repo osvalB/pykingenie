@@ -322,13 +322,6 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         samples = values_per_curve(sample_id, names, "sample_id")
         if any(not isinstance(sample, str) or not sample.strip() for sample in samples):
             raise ValueError("sample_id values must be non-empty strings.")
-        # shortcut: the fitter sorts a sample's injections by time across curves,
-        # so curves sharing a sample_id interleave and share one Smax; allow it
-        # once generate_fittings keeps each sensor's injections together.
-        if single_cycle and len(set(samples)) != len(samples):
-            raise ValueError(
-                "With single_cycle=True each curve needs its own sample_id."
-            )
         if single_cycle and concentrations is None:
             raise ValueError(
                 "single_cycle=True needs concentrations, one per injection."
@@ -481,6 +474,22 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
             self.exp_info.update(single_cycle=True, injection_count=injections)
         if info_record is not None:
             self.exp_info["info_sheet"] = dict(info_record)
+        self._clock_labels = names.copy()
         self.fns = [str(file)]
         self.create_unique_sensor_names()
         self.traces_loaded = True
+
+    def _append_sensor_clock(self, sensor):
+        """Keep the imported phase boundaries through renames and successive copies."""
+        super()._append_sensor_clock(sensor)
+        self._clock_labels.append(self._clock_labels[sensor])
+
+    def _phase_start_time(self, sensor, step):
+        # Unlike the aggregate steps table, the import metadata also retains
+        # each curve's boundaries when the sensor clocks differ.
+        edge = "end" if self.df_steps.at[step, "Type"] == "DISASSOC" else "start"
+        per_curve = self.exp_info.get(f"association_{edge}_seconds_by_curve", {})
+        times = per_curve.get(self._clock_labels[sensor])
+        if times is not None:
+            return times[(step - 1) // 2] if isinstance(times, list) else times
+        return super()._phase_start_time(sensor, step)

@@ -81,6 +81,10 @@ class SurfaceBasedExperiment:
         self.sample_conc         = None
         self.sample_conc_labeled = None
 
+    def _append_sensor_clock(self, sensor):
+        """Copy a sensor's time arrays so later edits cannot affect other traces."""
+        self.xs.append(copy.deepcopy(self.xs[sensor]))
+
     def create_unique_sensor_names(self):
         """Create unique sensor names by adding the experiment name to each sensor name.
         
@@ -108,13 +112,19 @@ class SurfaceBasedExperiment:
         Returns
         -------
         str
-            A unique sensor name, either the original if it doesn't exist 
-            or a modified version with ' rep' appended.
+            The proposed name if available, otherwise the first available
+            name with a suffix of ' rep', ' rep 2', ' rep 3', and so on.
         """
-        if new_sensor_name in self.sensor_names:
-            new_sensor_name += ' rep'
+        used = set(self.sensor_names)
+        if new_sensor_name not in used:
+            return new_sensor_name
 
-        return new_sensor_name
+        candidate = f"{new_sensor_name} rep"
+        number = 2
+        while candidate in used:
+            candidate = f"{new_sensor_name} rep {number}"
+            number += 1
+        return candidate
 
     def subtraction_one_to_one(self, sensor_name1, sensor_name2, inplace=True):
         """Subtract the signal of one sensor from another.
@@ -156,7 +166,7 @@ class SurfaceBasedExperiment:
         Raises
         ------
         ValueError
-            If the target or reference sensor name is unknown.
+            If a sensor is unknown or an in-place target is its own reference.
         RuntimeError
             If no traces are loaded or if sensors are incompatible.
         """
@@ -176,10 +186,15 @@ class SurfaceBasedExperiment:
         ref_interval = np.median(ref_dt)
         interval = min(np.median(dt), ref_interval)
         overhang = max(ref_x[0] - x[0], x[-1] - ref_x[-1])
-        if (overhang >= interval or (len(x) == len(ref_x) and overhang > interval / 2)
-                or x[1] < ref_x[0] or x[-2] > ref_x[-1]):
+        # Account for roundoff in timestamp differences at the scale of the clock.
+        # The full-interval limit is exclusive. Half a step and a double gap are allowed.
+        clock = max(abs(x[0]), abs(x[-1]), abs(ref_x[0]), abs(ref_x[-1]))
+        tol = min(1e-8, 8 * np.spacing(max(clock, interval)))
+        if (overhang >= interval - tol
+                or (len(x) == len(ref_x) and overhang > interval / 2 + tol)
+                or x[1] < ref_x[0] - tol or x[-2] > ref_x[-1] + tol):
             raise RuntimeError(error + " (insufficient overlap)")
-        if np.any(ref_dt > 2 * ref_interval):
+        if np.any(ref_dt > 2 * ref_interval + tol):
             raise RuntimeError(error + " (gap in reference data)")
 
         # Clipping the segment index extends only the first or last segment.
@@ -223,9 +238,15 @@ class SurfaceBasedExperiment:
             raise RuntimeError("No traces loaded. Cannot perform subtraction.")
 
         pending = []
+        seen = set()
         for name, ref_name in pairs:
             target = self._subtraction_sensor_index(name)
             reference = self._subtraction_sensor_index(ref_name)
+            if inplace and target == reference:
+                raise ValueError(f"Cannot subtract {name!r} from itself in place.")
+            if inplace and target in seen:
+                raise ValueError(f"Repeated in-place subtraction target {name!r}.")
+            seen.add(target)
             aligned = self._sensor_on_grid(target, reference)
             signals = [np.subtract(y, ref_y) for y, ref_y in zip(self.ys[target], aligned, strict=True)]
             pending.append((target, name, ref_name, signals))
@@ -237,7 +258,7 @@ class SurfaceBasedExperiment:
                 self.sensor_names[target] = new_name
                 self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
             else:
-                self.xs.append(copy.deepcopy(self.xs[target]))
+                self._append_sensor_clock(target)
                 self.ys.append(signals)
                 self.sensor_names.append(new_name)
                 rows = self.ligand_conc_df[self.ligand_conc_df["Sensor"] == name].copy()
@@ -252,7 +273,8 @@ class SurfaceBasedExperiment:
 
         All pairs must meet the sampling requirements of
         :meth:`subtraction_one_to_one`. If any pair is incompatible, all
-        selected sensors are left unchanged.
+        selected sensors are left unchanged. In-place subtraction requires
+        distinct targets and excludes the reference from the target list.
         
         Parameters
         ----------
@@ -313,6 +335,10 @@ class SurfaceBasedExperiment:
             else:
                 if not rows["SampleID"].equals(first["SampleID"]):
                     raise ValueError(f"Different sample IDs for sensors {first_name!r} and {name!r}")
+                if "Smax" in rows and not rows["Smax"].equals(first["Smax"]):
+                    raise ValueError(
+                        f"Different ligand densities for sensors {first_name!r} and {name!r}"
+                    )
                 # Only allow rounding error, even for very low concentrations.
                 mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0)
                 if mismatch.any():
@@ -327,7 +353,8 @@ class SurfaceBasedExperiment:
         """Average replicate sensors with matching samples and concentrations.
 
         Each association must have the same sample ID and concentration across
-        sensors. The first selected sensor in experiment order supplies the time
+        sensors. If the table includes Smax, the ligand densities must also
+        match at each injection. The first selected sensor in experiment order supplies the time
         grid, independent of the order of the input names. Small clock offsets
         are interpolated separately within each step, as for subtraction.
 
@@ -365,7 +392,7 @@ class SurfaceBasedExperiment:
         metadata["SampleID"] = metadata["SampleID"] + " averaged"
         combined = pd.concat([self.ligand_conc_df, metadata])
 
-        self.xs.append(copy.deepcopy(self.xs[target]))
+        self._append_sensor_clock(target)
         self.ys.append(ys)
         self.sensor_names.append(new_sensor_name)
         self.ligand_conc_df = combined
@@ -433,10 +460,9 @@ class SurfaceBasedExperiment:
         for sensor in sensor_indices:
 
             # Start - Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' aligned' if use_new_names else self.sensor_names[sensor]
-
-            if new_sensor_name in self.sensor_names and not inplace:
-                new_sensor_name += ' rep'
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' aligned')
             # End of - Determine the new sensor name
 
             # Create a copy of the list
@@ -488,7 +514,7 @@ class SurfaceBasedExperiment:
 
             else:
 
-                self.xs.append(self.xs[sensor])
+                self._append_sensor_clock(sensor)
                 self.ys.append(ys)
                 self.sensor_names.append(new_sensor_name)
 
@@ -504,11 +530,62 @@ class SurfaceBasedExperiment:
 
         return None
 
-    def find_experiments_compatibility(self, other_experiment):
+    def _interaction_indices(self):
+        """Include each cycle's alignment baseline and each interaction step once."""
+        types = self.df_steps["Type"].tolist()
+        return [
+            i for i, phase in enumerate(types)
+            if phase in ("ASSOC", "DISASSOC")
+            or (phase == "BASELINE" and i + 1 < len(types) and types[i + 1] == "ASSOC")
+        ]
 
-        """
-        Find if the other experiment can be subtracted from the current one
-        
+    def _experiment_subtraction_plan(self, other):
+        """Match sensors and interaction steps, checking all clocks before subtraction."""
+        targets = sorted(range(len(self.sensor_names)), key=self.sensor_names.__getitem__)
+        references = sorted(range(len(other.sensor_names)), key=other.sensor_names.__getitem__)
+        if len(references) == 1:
+            references *= len(targets)
+        if not targets or len(targets) != len(references):
+            return "none", [], []
+        sensors = list(zip(targets, references))
+
+        steps = self._interaction_indices()
+        ref_steps = other._interaction_indices()
+        types = self.df_steps["Type"].tolist()
+        ref_types = other.df_steps["Type"].tolist()
+        if [types[i] for i in steps] != [ref_types[i] for i in ref_steps]:
+            return "none", [], []
+        interactions = list(zip(steps, ref_steps))
+
+        # A different preparation protocol may shift the whole interaction in time.
+        full_match = types == ref_types
+        for target, reference in sensors:
+            xs, ref_xs = self.xs[target], other.xs[reference]
+            if len(xs) != len(types) or len(ref_xs) != len(ref_types):
+                return "none", [], []
+            for i, j in interactions:
+                x, ref_x = xs[i], ref_xs[j]
+                if np.ndim(x) != 1 or np.shape(x) != np.shape(ref_x):
+                    return "none", [], []
+                if types[i] == "BASELINE" and not len(x):
+                    continue  # Some SPR imports have two empty baseline arrays.
+                if not len(x) or not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
+                    return "none", [], []
+                rtol = 0.0 if types[i] == "BASELINE" else 0.01
+                if not np.allclose(x - np.min(x), ref_x - np.min(ref_x), rtol=rtol):
+                    return "none", [], []
+
+            if full_match:
+                full_match = all(
+                    len(x) == len(ref_x) and np.allclose(x, ref_x, rtol=0.01)
+                    for x, ref_x in zip(xs, ref_xs)
+                )
+
+        return ("all" if full_match else "interaction"), sensors, interactions
+
+    def find_experiments_compatibility(self, other_experiment):
+        """Check whether the other experiment can be subtracted from this one.
+
         Parameters
         ----------
         other_experiment : SurfaceBasedExperiment
@@ -517,72 +594,18 @@ class SurfaceBasedExperiment:
         Returns
         -------
         bool_status : bool
-            Boolean indicating if the experiments are compatible.
+            Whether the experiments are compatible.
         compatibility_type : str
-            Description of the compatibility type. Can be one of the following:
-           'all' if the x-data is exactly the same
-           'interaction' if the x-data is the same (start time is ignored) during the association and dissociation phases only
-           'none' if the x-data is different even during the interaction phases
+            'all' for matching step types and clocks, 'interaction' for matching
+            association, dissociation and immediately preceding cycle baselines
+            on relative clocks, or 'none' for incompatible experiments.
         """
-
-        # Verify that both experiments have the same number of sensors
-        # Or that the reference (other_experiment) has only one sensor
-        c1 = len(self.sensor_names) != len(other_experiment.sensor_names)
-        c2 = len(other_experiment.sensor_names) > 1
-
-        if c1 and c2:
-            return False, 'none'
-
-        # Find the association indexes
-        assoc_ids_1  = [i for i, step in enumerate(self.df_steps['Type']) if step == 'ASSOC']
-        dissoc_ids_1 = [i for i, step in enumerate(self.df_steps['Type']) if step == 'DISASSOC']
-
-        useful_ids_1 = assoc_ids_1 + dissoc_ids_1
-
-        assoc_ids_2  = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'ASSOC']
-        dissoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'DISASSOC']
-
-        useful_ids_2 = assoc_ids_2 + dissoc_ids_2
-
-        # Verify that the number of useful ids is the same for both experiments
-        if len(useful_ids_1) != len(useful_ids_2):
-            return False, 'none'
-
-        for id1, id2 in zip(useful_ids_1, useful_ids_2):
-
-            min_val_1 = np.min(self.xs[0][id1])
-            min_val_2 = np.min(other_experiment.xs[0][id2])
-
-            # Return False if the length of the x-data arrays for the current step is different
-            if len(self.xs[0][id1]) != len(other_experiment.xs[0][id2]):
-                return False, 'none'
-
-            if not np.allclose(self.xs[0][id1]             - min_val_1, 
-                               other_experiment.xs[0][id2] - min_val_2,
-                               rtol=0.01):
-
-                return False, 'none'
-
-        all_ids = [x for x in range(len(self.xs[0])) if x not in useful_ids_1]
-        for id in all_ids:
-
-            # Return only interaction if the length is different
-            if len(self.xs[0][id]) != len(other_experiment.xs[0][id]):
-                return True, 'interaction'
-
-            if not np.allclose(self.xs[0][id], 
-                               other_experiment.xs[0][id],
-                               rtol=0.01):
-                
-                # If we reach this point, the current association/dissociation step is compatible
-                return True, 'interaction'      
-
-        return True, 'all'
+        status, _, _ = self._experiment_subtraction_plan(other_experiment)
+        return status != "none", status
 
     def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False):
-        
         """Subtract another SurfaceBasedExperiment from this one on a sensor-by-sensor basis.
-        
+
         Parameters
         ----------
         other_experiment : SurfaceBasedExperiment
@@ -591,101 +614,56 @@ class SurfaceBasedExperiment:
             If True, the subtraction is done in place, otherwise new sensors
             are created, by default True.
         only_interaction : bool, optional
-            If True, only the interaction part of the signal is subtracted,
-            that is, the association and dissociation phases.
-            by default False.
+            If True, subtract each association and dissociation once, as well
+            as the paired baseline immediately before each association cycle.
+            This keeps the signal used by :meth:`align_association` on the same
+            scale as the interaction. Other preparation steps are unchanged.
+            A missing or incompatible baseline pair prevents subtraction.
+            Defaults to False.
         """
-
-        # Verify that both experiments have the same number of sensors
-        c1 = len(self.sensor_names) != len(other_experiment.sensor_names)
-        c2 = len(other_experiment.sensor_names) > 1
-        
-        if c1 and c2:
+        if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
             raise RuntimeError("Experiments have different number of sensors")
 
-        if only_interaction:
+        status, sensors, steps = self._experiment_subtraction_plan(other_experiment)
+        if status == "none" or (not only_interaction and status != "all"):
+            raise ValueError("Experiments are incompatible for the requested subtraction")
+        if not only_interaction:
+            steps = [(i, i) for i in range(len(self.df_steps))]
 
-            # Verify compatibility check
-            are_compatible, status = self.find_experiments_compatibility(other_experiment)
+        # Validate signal lengths up front, including later sensors and washes.
+        for sensor, reference in sensors:
+            signals, ref_signals = self.ys[sensor], other_experiment.ys[reference]
+            if len(signals) != len(self.df_steps) or len(ref_signals) != len(other_experiment.df_steps):
+                raise ValueError("Signal and step counts are incompatible for subtraction")
+            for i, j in steps:
+                if not (np.shape(signals[i]) == np.shape(self.xs[sensor][i]) == np.shape(ref_signals[j])):
+                    raise ValueError("Signal and time lengths are incompatible for subtraction")
 
-            assert are_compatible
-            assert status == "interaction"
+        for sensor, reference in sensors:
+            name = self.sensor_names[sensor]
+            ref_name = other_experiment.sensor_names[reference]
+            new_name = self.check_sensor_name(name + " - " + ref_name)
 
-            # Find the association and dissociation step indexes
-            assoc_ids_1  = [i for i, step in enumerate(self.df_steps['Type']) if step == 'ASSOC']
-            dissoc_ids_1 = [i for i, step in enumerate(self.df_steps['Type']) if step == 'DISASSOC']
+            ys = self.ys[sensor]
+            if not inplace:
+                ys = [signal.copy() for signal in ys]
+            for i, j in steps:
+                ys[i] = ys[i] - other_experiment.ys[reference][j]
 
-            baseline_ids_1 = [i - 1 for i in assoc_ids_1]
-
-            useful_ids_1 = baseline_ids_1 + assoc_ids_1 + dissoc_ids_1
-
-            assoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'ASSOC']
-            dissoc_ids_2 = [i for i, step in enumerate(other_experiment.df_steps['Type']) if step == 'DISASSOC']
-
-            baseline_ids_2 = [i - 1 for i in assoc_ids_2]
-
-            useful_ids_2 = baseline_ids_2 + assoc_ids_2 + dissoc_ids_2
-
-        else:
-
-            # Verify compatibility check
-            are_compatible, status = self.find_experiments_compatibility(other_experiment)
-
-            assert are_compatible
-            assert status == "all"
-
-            # Exact time matching for the whole experiment
-            useful_ids_1 = [i for i in range(len(self.xs[0]))]
-            useful_ids_2 = [i for i in range(len(self.xs[0]))]
-
-        # Sort sensor names alphanumerically
-        self_sensor_names_sorted = sorted(self.sensor_names)
-        other_sensor_names_sorted = sorted(other_experiment.sensor_names)
-
-        for j,sensor_name1 in enumerate(self_sensor_names_sorted):
-
-            # we will use the first sensor of the other experiment if it has only one sensor
-            idx2 = j if c2 else 0
-            sensor_name2 = other_sensor_names_sorted[idx2]
-
-            new_sensor_name = sensor_name1 + ' - ' + sensor_name2
-
-            new_sensor_name = self.check_sensor_name(new_sensor_name)
-
-            sensor1 = self.sensor_names.index(sensor_name1)
-            sensor2 = other_experiment.sensor_names.index(sensor_name2)
-
-            # Subtract
             if inplace:
-
-                for i,ii in zip(useful_ids_1,useful_ids_2):
-                    self.ys[sensor1][i] -= other_experiment.ys[sensor2][ii]
-
-                self.sensor_names[sensor1] = new_sensor_name
-
-                self.ligand_conc_df['Sensor'] = self.ligand_conc_df['Sensor'].replace(sensor_name1,new_sensor_name)
-
+                self.sensor_names[sensor] = new_name
+                self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
             else:
-                ys = []
-                for i,ii in zip(useful_ids_1,useful_ids_2):
-                    ys.append(self.ys[sensor1][i] - other_experiment.ys[sensor2][ii])
-
-                # Fill instance
-                self.xs.append(self.xs[sensor1])
+                self._append_sensor_clock(sensor)
                 self.ys.append(ys)
-                self.sensor_names.append(new_sensor_name)
+                self.sensor_names.append(new_name)
 
-                # Add new sensor name to the ligand conc df
-                previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == sensor_name1]
-                new_row             = previous_row.copy()
-                new_row['Sensor']   = new_sensor_name
-                new_row['SampleID'] = new_row['SampleID'] + ' bl subtracted'
+                new_rows = self.ligand_conc_df[self.ligand_conc_df["Sensor"] == name].copy()
+                new_rows["Sensor"] = new_name
+                new_rows["SampleID"] = new_rows["SampleID"] + " bl subtracted"
+                self.ligand_conc_df = pd.concat([self.ligand_conc_df, new_rows])
 
-                self.ligand_conc_df = pd.concat([self.ligand_conc_df,new_row])
-
-            self.create_unique_sensor_names()
-
-        return None
+        self.create_unique_sensor_names()
 
     def subtraction_by_column(self,sensors_column_one,sensors_column_two,inplace=True):
         
@@ -770,9 +748,9 @@ class SurfaceBasedExperiment:
             ys = copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' inter-step corr.' if use_new_names else self.sensor_names[sensor]
-
-            new_sensor_name = new_sensor_name + ' rep' if new_sensor_name in self.sensor_names and not inplace else new_sensor_name
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' inter-step corr.')
 
             for diss_step_index in dissociation_steps_indices:
 
@@ -801,9 +779,9 @@ class SurfaceBasedExperiment:
 
             else:
 
-                self.xs.append(self.xs[sensor])
+                self._append_sensor_clock(sensor)
                 self.ys.append(ys)
-                self.sensor_names.append(self.sensor_names[sensor] + ' inter-step corr.')
+                self.sensor_names.append(new_sensor_name)
 
                 # Add the new sensor name to the ligand conc df
                 previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == self.sensor_names[sensor]]
@@ -865,10 +843,9 @@ class SurfaceBasedExperiment:
             ys = copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
-            new_sensor_name = self.sensor_names[sensor] + ' diss. aligned' if use_new_names else self.sensor_names[sensor]
-
-            if new_sensor_name in self.sensor_names and not inplace:
-                new_sensor_name += ' rep'
+            new_sensor_name = self.sensor_names[sensor]
+            if use_new_names:
+                new_sensor_name = self.check_sensor_name(new_sensor_name + ' diss. aligned')
 
             for diss_step_index in dissociation_steps_indices:
 
@@ -897,9 +874,9 @@ class SurfaceBasedExperiment:
 
             else:
 
-                self.xs.append(self.xs[sensor])
+                self._append_sensor_clock(sensor)
                 self.ys.append(ys)
-                self.sensor_names.append(self.sensor_names[sensor] + ' diss. aligned')
+                self.sensor_names.append(new_sensor_name)
 
                 # Add the new sensor name to the ligand conc df
                 previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == self.sensor_names[sensor]]
@@ -962,6 +939,62 @@ class SurfaceBasedExperiment:
             selected &= self.df_steps['Loading_location'] == str(location_loading)
         return self.df_steps.index[selected][replicate - 1]
 
+    def _association_cycle_start(self, location_loading, location_sample, replicate):
+        """Return the first step index of a series of consecutive injections.
+
+        A wash between adjacent injections links them even when the final
+        injection has no recorded wash. Isolated injections have no cycle ID.
+        """
+        types = self.df_steps['Type'].to_numpy()
+        step = self._association_step_index(location_loading, location_sample, replicate)
+        start = step
+        while start >= 2 and list(types[start - 2:start]) == ['ASSOC', 'DISASSOC']:
+            start -= 2
+        if start != step or list(types[step + 1:step + 3]) == ['DISASSOC', 'ASSOC']:
+            return start
+        return None
+
+    def _phase_start_time(self, sensor, step):
+        """Return the recorded phase boundary on the sensor's acquisition clock."""
+        if 'Start' in self.df_steps:
+            return self.df_steps.at[step, 'Start']
+        return None
+
+    def _recorded_dissociation_start(self, sensor, step):
+        return self._phase_start_time(sensor, step)
+
+    def _has_dissociation(self, association_step):
+        """Check whether the immediately following step is a recorded dissociation."""
+        next_step = association_step + 1
+        return next_step < len(self.df_steps) and self.df_steps["Type"].iloc[next_step] == "DISASSOC"
+
+    def _association_dissociation_switch(self, sensor_name, loading, sample, replicate):
+        """Return the recorded association duration and delay to the first dissociation sample."""
+        step = self._association_step_index(loading, sample, replicate)
+        sensor = self.sensor_names.index(sensor_name)
+        if not self._has_dissociation(step):
+            return None
+        assoc, disso = self.xs[sensor][step:step + 2]
+        boundary = self._recorded_dissociation_start(sensor, step + 1)
+        if len(assoc) and len(disso) and pd.notna(boundary) and assoc[-1] <= boundary <= disso[0]:
+            return float(boundary - assoc[0]), float(disso[0] - boundary)
+        return None
+
+    def _sck_transition(self, sensor_name, step):
+        """Return the SCK sampling gaps in seconds, or None when either phase is empty."""
+        sensor = self.sensor_names.index(sensor_name)
+        disso, assoc = self.xs[sensor][step - 1:step + 1]
+        if not len(disso) or not len(assoc):
+            return None
+        before, after = disso[-1], assoc[0]
+        boundary = self._phase_start_time(sensor, step)
+        if before > after:
+            # The injection order is known, but these timestamps cannot time the gap.
+            return 0.0, 0.0
+        if boundary is None or not before <= boundary <= after:
+            boundary = after
+        return float(boundary - before), float(after - boundary)
+
     def get_dissociation_baseline(self, sensor_name, location_loading, location_sample, replicate):
         """Return (reference response, recorded) for the final dissociation of a cycle.
 
@@ -1015,6 +1048,8 @@ class SurfaceBasedExperiment:
         -------
         numpy.ndarray
             The x (time) or y (signal) values of the specified step.
+            A dissociation request returns an empty array if the association
+            is not immediately followed by a dissociation step.
             
         Raises
         ------
@@ -1054,7 +1089,10 @@ class SurfaceBasedExperiment:
         sensor = self.sensor_names.index(sensor_name)
 
         step_index = self._association_step_index(location_loading, location_sample, replicate)
-        step_index += step_type == 'DISASSOC'
+        if step_type == 'DISASSOC':
+            if not self._has_dissociation(step_index):
+                return np.empty(0)
+            step_index += 1
 
         if type == 'x':
 

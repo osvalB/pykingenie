@@ -193,7 +193,7 @@ def test_subtract_only_interaction():
     bli1.subtract_experiment(bli2, only_interaction=True)
 
     # assert equal to zero, for assoc and dissoc phase
-    interactions_ids = [i for i, step in enumerate(bli1.df_steps['Type']) if step in ['ASSOC', 'DISSOC']]
+    interactions_ids = [i for i, step in enumerate(bli1.df_steps['Type']) if step in ['ASSOC', 'DISASSOC']]
 
     for sensor in range(4):
         for step_id in interactions_ids:

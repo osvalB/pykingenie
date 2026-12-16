@@ -125,3 +125,21 @@ def test_incompatible_last_phase_is_atomic():
     with pytest.raises(RuntimeError, match="Incompatible sampling times"):
         exp.average(["A1", "B1"])
     assert_unchanged(exp, before)
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_averaging_rejects_mixed_ligand_densities_before_changes(reverse):
+    exp = load(concentrations=concs)
+    table = exp.ligand_conc_df
+    table["Smax"] = np.where(table.Sensor == "A1", 5., 1.25)
+    names = ["B1", "A1"] if reverse else ["A1", "B1"]
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="densities"):
+        exp.average(names)
+    assert_unchanged(exp, before)
+
+    exp.ligand_conc_df["Smax"] = 5.
+    exp.average(names)
+    averaged = exp.ligand_conc_df.query("Sensor == 'Average'")
+    assert len(averaged) == len(concs)
+    assert (averaged.Smax == 5.).all()
+    assert not np.shares_memory(exp.xs[0][3], exp.xs[-1][3])

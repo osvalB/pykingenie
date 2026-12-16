@@ -157,3 +157,48 @@ def test_matched_sensors_keep_step_order_and_metadata(inplace):
             if not inplace:
                 np.testing.assert_array_equal(exp.ys[i][step], signal)
                 assert not np.shares_memory(exp.xs[i][step], exp.xs[result][step])
+
+
+@pytest.mark.parametrize("start, shift, drop", [
+    (0., .05, False), (3600., -.05, False), (0., .02, True),
+])
+def test_decimal_clocks_accept_inclusive_limits(start, shift, drop):
+    exp = load(concentrations=concs)
+    x = start + np.arange(21) * .1
+    ref = x + shift
+    if drop:
+        ref = np.delete(ref, 9)
+    exp.xs[0][-1], exp.xs[1][-1] = x, ref
+    exp.ys[0][-1], exp.ys[1][-1] = 2 * x + 3, 2 * ref
+    exp.subtraction_one_to_one("A1", "B1")
+    np.testing.assert_allclose(exp.ys[0][-1], 3., atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("shift", [.05001, .1])
+def test_decimal_clocks_preserve_overlap_limits(shift):
+    exp = load(concentrations=concs)
+    x = 3600. + np.arange(21) * .1
+    ref = x + shift if shift < .1 else x[1:]
+    exp.xs[0][-1], exp.xs[1][-1] = x, ref
+    exp.ys[0][-1], exp.ys[1][-1] = x.copy(), ref.copy()
+    before = deepcopy(exp)
+    with pytest.raises(RuntimeError, match="insufficient overlap"):
+        exp.subtraction_one_to_one("A1", "B1")
+    assert_unchanged(exp, before)
+
+
+@pytest.mark.parametrize("targets", [["A1", "A1"], ["B1"], ["A1", "B1"]])
+def test_inplace_batch_cannot_overwrite_a_target_twice_or_subtract_itself(targets):
+    exp = load(concentrations=concs)
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="in.place"):
+        exp.subtraction(targets, "B1")
+    assert_unchanged(exp, before)
+
+
+def test_self_comparison_can_be_written_to_a_copy():
+    exp = load(concentrations=concs)
+    original = exp.ys[0][3].copy()
+    exp.subtraction_one_to_one("A1", "A1", inplace=False)
+    np.testing.assert_array_equal(exp.ys[0][3], original)
+    np.testing.assert_array_equal(exp.ys[-1][3], 0.)

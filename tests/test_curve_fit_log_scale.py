@@ -6,7 +6,7 @@ linear-scale fit; the fit only needs fewer evaluations.
 """
 import numpy as np
 import pytest
-from scipy.optimize import curve_fit
+from scipy.optimize import OptimizeWarning, curve_fit
 
 import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie.kingenie_surface import KinGenieCsv
@@ -74,6 +74,38 @@ def test_start_outside_the_bounds_raises_as_curve_fit(p0):
         curve_fit_log_scale(_rise, T, y, p0=p0, bounds=([0.1, 1e-4, -10.0], [50.0, 1.0, 10.0]))
 
 
+# Added with AI assistance.
+def test_only_local_smax_in_the_discarded_subspace_loses_covariance():
+    # The first capacity and a trailing initial state enter only as a sum.
+    def response(t, rate, cap1, cap2, initial):
+        return (cap1 + initial) * np.exp(-rate * t) + cap2
+
+    def jac(t, rate, cap1, cap2, initial):
+        decay = np.exp(-rate * t)
+        return np.column_stack((-(cap1 + initial) * t * decay, decay, np.ones_like(t), decay))
+
+    y = _noisy(response, 0.1, 2., 5., 2.)
+    args = dict(p0=[0.1, 2., 5., 2.], bounds=(1e-6, 10.), jac=jac)
+    expected, cov = curve_fit_log_scale(response, T, y, **args)
+    params, actual = curve_fit_log_scale(response, T, y, local_smax=slice(1, 3), **args)
+    np.testing.assert_array_equal(params, expected)
+    assert np.isfinite(cov).all()
+    cov[1, :] = cov[:, 1] = np.nan
+    np.testing.assert_array_equal(actual, cov)
+
+
+def test_local_smax_preserves_solver_failure_and_missing_degrees_of_freedom():
+    args = dict(p0=[5., 0.1, 0.], bounds=([0.01, 0.01, -1.], [10., 1., 1.]),
+                local_smax=slice(0, 1))
+    with pytest.raises(ValueError, match="empty"):
+        curve_fit_log_scale(_rise, T[:0], T[:0], **args)
+    with pytest.raises(RuntimeError, match="Optimal parameters not found"):
+        curve_fit_log_scale(_rise, T, _noisy(_rise, 4., 0.2, 0.), max_nfev=1, **args)
+    with pytest.warns(OptimizeWarning, match="Covariance"):
+        _, cov = curve_fit_log_scale(_rise, T[:3], _rise(T[:3], *args['p0']), **args)
+    assert np.isinf(cov).all()
+
+
 # Global fits of the surface models, compared with the same fits on a linear scale
 
 FILES = {
@@ -121,7 +153,12 @@ def _counting(fit_function, counter):
 
 def _run(name, monkeypatch, linear):
     counter = [0]
-    fit_function = (lambda f, *args, **kwargs: curve_fit(f, *args, **kwargs)) if linear else curve_fit_log_scale
+
+    def linear_fit(f, *args, local_smax=None, **kwargs):
+        # The linear reference uses plain SciPy, which has no local Smax slice.
+        return curve_fit(f, *args, **kwargs)
+
+    fit_function = linear_fit if linear else curve_fit_log_scale
     monkeypatch.setattr(fitting_surface, "curve_fit_log_scale", _counting(fit_function, counter))
     fitter = _noisy_fitter(FILES[name.split(" ")[0]])
     FITS[name](fitter)
