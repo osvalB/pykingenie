@@ -188,11 +188,14 @@ def test_small_local_rmax_recovers_bivalent_rates_and_profile_intervals():
 
 # Added with AI assistance.
 @pytest.mark.parametrize('profile', [False, True])
-def test_unresolved_local_rmax_masks_only_its_own_covariance(profile):
-    # Give the fit nonzero RSS at the start of an empty trace.
+def test_unresolved_local_rmax_masks_only_its_own_covariance(profile, monkeypatch):
+    import pykingenie.utils.fitting_surface as surface
+
     capacities = [1e-14, 40., 40., 40.]
     ta, assoc, td, disso = _simulate(rmax_values=capacities)
-    assoc[1][0] += 0.001
+    # Opposite errors at the same time give nonzero RSS without favoring a t0 shift.
+    ta[1] = np.r_[ta[1][0], ta[1]]
+    assoc[1] = np.r_[-0.001, 0.001, assoc[1][1:]]
     rates = [TRUTH['Kd1'], TRUTH['koff1'], TRUTH['ka2'], TRUTH['kd2']]
     options = {}
     if profile:
@@ -202,20 +205,30 @@ def test_unresolved_local_rmax_masks_only_its_own_covariance(profile):
         rates = rates[:3] + [0., 0.]
     p0 = rates + capacities
     lower = [1e-16 if x else -0.1 for x in p0]
-    params, cov, *_ = fit_bivalent_analyte_assoc_and_disso(
-        assoc, ta, CONCS, disso, td, p0, lower, [100.] * len(p0),
-        smax_idx=[0, 0, 1, 1], shared_smax=False, **options,
-    )
 
+    def fit():
+        return fit_bivalent_analyte_assoc_and_disso(
+            assoc, ta, CONCS, disso, td, p0, lower, [100.] * len(p0),
+            smax_idx=[0, 0, 1, 1], shared_smax=False, **options,
+        )
+
+    # Compare against the same fit using the original SciPy covariance.
+    original = surface.curve_fit_log_scale
+
+    def without_mask(*args, local_smax=None, **kwargs):
+        return original(*args, **kwargs)
+
+    params, cov, *_ = fit()
+    monkeypatch.setattr(surface, 'curve_fit_log_scale', without_mask)
+    reference, expected, *_ = fit()
+    np.testing.assert_array_equal(params, reference)
     assert len(params) == len(p0) + (2 if profile else 0)
     unresolved = len(rates)
-    np.testing.assert_allclose(params[:unresolved], rates, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(params[unresolved + 1:len(p0)], capacities[1:], rtol=1e-6)
     assert 0 < params[unresolved] < 1e-12
-    assert np.isnan(cov[unresolved, :]).all() and np.isnan(cov[:, unresolved]).all()
-    supported = np.arange(len(params)) != unresolved
-    assert np.isfinite(cov[np.ix_(supported, supported)]).all()
-    assert (np.diag(cov)[unresolved + 1:unresolved + 4] > 0).all()
+    assert np.isfinite(expected).all()
+    assert (np.diag(expected)[unresolved + 1:unresolved + 4] > 0).all()
+    expected[unresolved, :] = expected[:, unresolved] = np.nan
+    np.testing.assert_array_equal(cov, expected)
 
 
 def test_fit_shared_t0_without_steady_state():
