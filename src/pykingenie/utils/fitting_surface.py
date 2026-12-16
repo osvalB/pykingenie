@@ -475,6 +475,10 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
                               low_bounds, high_bounds, fixed_Kd=False, Kd_value=None):
     """
     Fit a one-site binding model to a set of steady state signals.
+
+    If the largest absolute response across groups is positive and below
+    0.0005 signal units, fit at unit peak magnitude. Returned amplitudes,
+    predictions and covariance use the original response units.
     
     Parameters
     ----------
@@ -532,9 +536,24 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
             out[_offsets[_k]:_offsets[_k + 1]] = steady_state_one_site(C, Rmax, Kd)
         return out
 
+    # Tiny residuals can satisfy the gradient tolerance at the starting Kd.
+    # One scale preserves group weights. Only the amplitudes change units.
+    peak = np.max(np.abs(all_signal), initial=0.)
+    units = None
+    if 0 < peak < 0.0005:
+        units = np.ones(len(initial_parameters))
+        units[start:] = peak
+        all_signal = all_signal / peak
+        initial_parameters = np.asarray(initial_parameters) / units
+        low_bounds = np.asarray(low_bounds) / units
+        high_bounds = np.asarray(high_bounds) / units
+
     global_fit_params, cov = curve_fit(fit_fx, 1, all_signal,
                                        p0=initial_parameters,
                                        bounds=(low_bounds, high_bounds))
+    if units is not None:
+        global_fit_params *= units
+        cov *= np.outer(units, units)
 
     Kd = Kd_value if fixed_Kd else global_fit_params[0]
 
