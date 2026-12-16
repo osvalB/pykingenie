@@ -315,15 +315,13 @@ def test_submit_kinetics_fitting():
     assert isinstance(df, pd.DataFrame), "Fitting results should be a dataframe."
     assert not df.empty, "Fitting results dataframe should not be empty."
 
-    # Now we trigger fitting_model == 'one_to_one' and fitting_region == 'association'
-    pyKinetics.submit_kinetics_fitting(fitting_model='one_to_one',
-                                       fitting_region='association',
-                                       shared_smax=True)
-
-    pyKinetics.get_fitting_results()
-    df = pyKinetics.fit_params_kinetics_all
-    assert isinstance(df, pd.DataFrame), "Fitting results should be a dataframe."
-    assert not df.empty, "Fitting results dataframe should not be empty."
+    # This single Octet trace can give k_obs, but cannot separate Kd and k_off.
+    with pytest.warns(UserWarning, match="two distinct positive concentrations"):
+        successful, failed = pyKinetics.submit_kinetics_fitting(
+            fitting_model='one_to_one', fitting_region='association', shared_smax=True)
+    assert not successful and len(failed) == 1
+    assert np.isfinite(failed[0].k_obs[0])
+    assert pyKinetics.get_fitting_results().empty
 
     # Now we trigger kf.fit_one_site_if_assoc_and_disso(shared_smax=shared_smax)
     pyKinetics.submit_kinetics_fitting(fitting_model='one_to_one_if',

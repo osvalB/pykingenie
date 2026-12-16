@@ -82,3 +82,27 @@ def test_fitting_uses_only_selected_subtraction_copy():
     fit, = analyzer.fittings.values()
     assert len(fit.assoc_lst) == len(concs)
     np.testing.assert_array_equal(fit.assoc_lst[0], exp.ys[-1][3])
+
+
+@pytest.mark.parametrize("method", ["average", "align_association", "align_dissociation",
+                                    "assoc_inter_step_correction", "subtraction", "cross"])
+def test_derived_clock_edits_leave_source_and_other_copies_unchanged(method):
+    exp = load(concentrations=concs)
+    original = deepcopy(exp.xs[0])
+    copies = []
+    for _ in range(2):
+        copies.append(len(exp.xs))
+        if method == "average":
+            exp.average(["A1", "B1"])
+        elif method == "subtraction":
+            exp.subtraction_one_to_one("A1", "B1", inplace=False)
+        elif method == "cross":
+            exp.subtract_experiment(deepcopy(exp), inplace=False)
+        else:
+            getattr(exp, method)("A1", inplace=False)
+    first, second = copies
+    for i, times in enumerate(original):
+        assert not np.shares_memory(exp.xs[second][i], exp.xs[0][i])
+        exp.xs[second][i][:] *= 1.01
+        np.testing.assert_array_equal(exp.xs[0][i], times)
+        np.testing.assert_array_equal(exp.xs[first][i], times)

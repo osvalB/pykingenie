@@ -108,10 +108,11 @@ def test_existing_fitter_recovers_single_cycle_parameters(tmp_path):
     assert fitter.k_off == pytest.approx(0.02, rel=0.05)
     assert fitter.Smax[0] == pytest.approx(10, rel=0.05)
     assert fitter.signal_assoc_fit[0][0] == pytest.approx(0)
-    for association, previous_dissociation in zip(
-        fitter.signal_assoc_fit[1:], fitter.signal_disso_fit
-    ):
-        assert association[0] == pytest.approx(previous_dissociation[-1], abs=1e-12)
+    for i, (tail, head) in enumerate(fitter.cycle_transitions[1:], start=1):
+        assert tail == pytest.approx(0.1)
+        assert head == 0.0
+        expected = fitter.signal_disso_fit[i - 1][-1] * np.exp(-fitter.k_off * tail)
+        assert fitter.signal_assoc_fit[i][0] == pytest.approx(expected, abs=1e-12)
 
 
 def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkeypatch):
@@ -172,9 +173,10 @@ def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkey
             elif i == 0:
                 assert associations[i][0] == pytest.approx(0)
             else:
-                assert associations[i][0] == pytest.approx(
-                    dissociations[i - 1][-1], abs=1e-12
-                )
+                tail, head = inputs["cycle_transitions"][i]
+                assert head == 0.0
+                expected = dissociations[i - 1][-1] * np.exp(-params[1] * tail)
+                assert associations[i][0] == pytest.approx(expected, abs=1e-12)
 
 
 @pytest.mark.parametrize("period", [None, 0, -1, np.nan, "unknown", 10])

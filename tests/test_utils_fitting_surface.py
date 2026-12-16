@@ -457,8 +457,9 @@ def _one_site_traces(continuous):
 @pytest.mark.parametrize('shared_smax', [True, False])
 @pytest.mark.parametrize('fixed_t0', [True, False])
 @pytest.mark.parametrize('fixed', [None, 'Kd', 'koff'])
+@pytest.mark.parametrize('phase_switches', [None, ((204., 3.), None, (204., 3.))])
 def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, shared_smax,
-                                                    fixed_t0, fixed):
+                                                    fixed_t0, fixed, phase_switches):
     # This test is AI generated.
     import pykingenie.utils.fitting_surface as fs
 
@@ -472,6 +473,9 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
     monkeypatch.setattr(fs, 'curve_fit_log_scale', capture)
 
     assoc_y, assoc_t, concs, disso_y, disso_t = _one_site_traces(continuous)
+    if phase_switches is not None:
+        # Leave both sides of the recorded switch unobserved.
+        disso_t = [time + 6 if switch is not None else time for time, switch in zip(disso_t, phase_switches)]
     smax_idx = [0, 0, 0]
     n_smax = 1 if shared_smax else 3
     p = ([] if fixed == 'Kd' else [0.12]) + ([] if fixed == 'koff' else [0.012])
@@ -484,7 +488,8 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
         assoc_y, assoc_t, concs, disso_y, disso_t, p, low, high,
         smax_idx=smax_idx, shared_smax=shared_smax, fixed_t0=fixed_t0,
         fixed_Kd=fixed == 'Kd', Kd_value=0.1,
-        fixed_koff=fixed == 'koff', koff_value=0.01)
+        fixed_koff=fixed == 'koff', koff_value=0.01,
+        phase_switches=phase_switches)
 
     analytic = captured['jac'](1, *p)
     numeric = _numeric_jacobian(captured['f'], p)

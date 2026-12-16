@@ -8,11 +8,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.fitter_surface import KineticsFitter, _relative_standard_errors
 from pykingenie.kingenie_surface import KinGenieCsv
 from pykingenie.main import KineticsAnalyzer
 from pykingenie.utils.math import correlation_from_covariance
 from pykingenie.utils.signal_surface import (
+    one_site_association_analytical,
+    one_site_dissociation_analytical,
     solve_induced_fit_association,
     solve_induced_fit_dissociation,
 )
@@ -151,6 +153,51 @@ def test_kinetics_correlation_labels(method, kwargs, path, head, per_group, shar
     else:
         assert list(table.columns)[0] == "Concentration [µM]"
         np.testing.assert_allclose(table["Concentration [µM]"], fitter.lig_conc_lst, rtol=1e-12)
+
+
+def test_relative_standard_errors_use_magnitudes_and_skip_only_exact_zeros():
+    estimates = np.array([-2.0, 2.0, 0.0, -0.0, 1e-12])
+    covariance = np.diag([0.25, 0.25, 0.25, 0.0, 1e-26])
+    with np.errstate(divide="raise", invalid="raise"):
+        errors = _relative_standard_errors(estimates, covariance)
+    np.testing.assert_allclose(errors, [25.0, 25.0, np.nan, np.nan, 10.0])
+
+
+@pytest.mark.parametrize("shared_smax", [True, False])
+def test_relative_errors_preserve_signed_t0_and_group_order(shared_smax):
+    time = np.arange(0.0, 121.0, 0.5)
+    concentrations = [0.15, 0.5, 1.0, 3.0]
+    groups = [0, 1, 0, 1]
+    offsets = [-0.005, 0.005]
+    rng = np.random.default_rng(32)
+    assoc, disso = [], []
+    for dose, group in zip(concentrations, groups):
+        a = one_site_association_analytical(time, 0, 10, 0.05, 0.5, dose, t0=offsets[group])
+        d = one_site_dissociation_analytical(time, a[-1], 0.05)
+        assoc.append(a + rng.normal(0, 0.001, time.size))
+        disso.append(d + rng.normal(0, 0.001, time.size))
+    fitter = KineticsFitter([time] * 4, assoc, concentrations, [time + time[-1]] * 4, disso,
+                            smax_id=groups, cycle_id=(None,) * 4, name_lst=["a", "b"])
+    fitter.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=False)
+
+    expected = offsets if shared_smax else np.array(offsets)[groups]
+    np.testing.assert_allclose(fitter.fit_params_kinetics["t0"], expected, atol=0.002)
+    errors = fitter.fit_params_kinetics_error["t0"].to_numpy()
+    assert np.all(np.isfinite(errors) & (errors > 0))
+    if not shared_smax:
+        np.testing.assert_array_equal(errors[:2], errors[2:])
+
+
+def test_two_site_zero_t0_has_no_relative_error():
+    fitter = _fitter(TWO_SITE)
+    fitter.fit_steady_state()
+    with np.errstate(divide="raise", invalid="raise"):
+        fitter.fit_two_site_assoc_and_disso(fit_sigma=True, fixed_t0=False)
+
+    errors = fitter.fit_params_kinetics_error
+    np.testing.assert_array_equal(errors["t0"].isna(), fitter.fit_params_kinetics["t0"] == 0)
+    assert not np.isinf(errors["t0"]).any()
+    assert np.isfinite(errors.drop(columns="t0").to_numpy()).all()
 
 
 # The dissociation fit has one initial signal per trace, named by concentration,

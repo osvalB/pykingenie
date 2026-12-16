@@ -1,4 +1,6 @@
 # Note: this file contains AI-generated code, written with AI coding assistants (PR #24).
+from copy import deepcopy
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -216,6 +218,42 @@ def test_get_step_xy_single_cycle():
     assert len(y_assoc) == 240
 
 
+@pytest.mark.parametrize("following", ["Regeneration", "Baseline", None])
+def test_missing_final_dissociation_keeps_association_fit(tmp_path, following):
+    steps = pd.read_csv(steps_file, sep="\t")
+    steps.columns = steps.columns.str.strip()
+    traces = traces_file
+    if following is None:
+        steps = steps.iloc[:-1]
+        data = read_traces_file(traces_file)
+        traces = tmp_path / "traces.csv"
+        data[data["X Values"] < steps["Step Time"].sum()].to_csv(traces, index=False)
+    else:
+        steps.loc[steps.index[-1], "Step Type Name"] = following
+    path = tmp_path / "steps.txt"
+    steps.to_csv(path, sep="\t", index=False)
+
+    exp = SurfaceCsvExperiment()
+    exp.read_files(path, traces, concentrations=concs)
+    exp.subtraction(["A1"], "B1", inplace=True)
+    exp.align_association(exp.sensor_names, inplace=True)
+
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(exp, exp.name)
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df.query("Sensor == 'A1 - B1'"))
+    fit = analyzer.fittings["sample"]
+    assert [len(y) for y in fit.assoc_lst] == [240] * 5
+    assert [len(y) for y in fit.disso_lst] == [120] * 4 + [0]
+    assert [len(t) for t in fit.time_disso_lst] == [120] * 4 + [0]
+
+    with pytest.raises(ValueError, match="dissociation times and responses for trace 5"):
+        fit.fit_one_site_assoc_and_disso()
+    fit.fit_one_site_association()
+    assert fit.Kd == pytest.approx(kd_true, rel=0.15)
+    assert fit.k_off == pytest.approx(koff_true, rel=0.15)
+
+
 def test_kinetics_fit_recovers_parameters():
 
     exp = load(concentrations=concs)
@@ -262,6 +300,147 @@ def load_mck():
     return exp
 
 
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("single_cycle", [True, False], ids=["sck", "mck"])
+def test_subtract_interactions_once_in_acquisition_order(single_cycle, inplace):
+    exp = load(concentrations=concs) if single_cycle else load_mck()
+    reference = deepcopy(exp)
+    reference.xs[0][0] = reference.xs[0][0] + 10
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+
+    exp.subtract_experiment(reference, inplace=inplace, only_interaction=True)
+
+    count = len(reference.sensor_names)
+    assert len(exp.sensor_names) == (count if inplace else 2 * count)
+    for sensor in range(count):
+        result = sensor if inplace else count + sensor
+        assert len(exp.xs[result]) == len(exp.ys[result]) == len(exp.df_steps)
+        for i, phase in enumerate(exp.df_steps["Type"]):
+            original = reference.ys[sensor][i]
+            baseline = i in ([2] if single_cycle else [2, 8])
+            expected = np.zeros_like(original) if baseline or phase in ("ASSOC", "DISASSOC") else original
+            np.testing.assert_array_equal(exp.ys[result][i], expected)
+            assert exp.xs[result][i].shape == expected.shape
+            if not inplace:
+                np.testing.assert_array_equal(exp.ys[sensor][i], original)
+                assert not np.shares_memory(exp.ys[result][i], exp.ys[sensor][i])
+
+
+def test_subtract_interactions_from_fully_compatible_experiment():
+    exp = load(concentrations=concs)
+    reference = deepcopy(exp)
+    exp.subtract_experiment(reference, only_interaction=True)
+    np.testing.assert_array_equal(exp.ys[0][0], reference.ys[0][0])
+    np.testing.assert_array_equal(exp.ys[0][2], 0)
+    np.testing.assert_array_equal(exp.ys[0][3], 0)
+    np.testing.assert_array_equal(exp.ys[0][4], 0)
+
+
+def test_subtract_interactions_with_different_preparation_steps():
+    exp = load(concentrations=concs)
+    reference = deepcopy(exp)
+    # The reference omits loading, but retains the baseline used for alignment.
+    reference.df_steps = reference.df_steps.iloc[2:].reset_index(drop=True)
+    for times, signals in zip(reference.xs, reference.ys):
+        del times[:2]
+        del signals[:2]
+
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+    exp.subtract_experiment(reference, only_interaction=True)
+    for signal in exp.ys[0][2:]:
+        np.testing.assert_array_equal(signal, 0)
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("single_cycle", [True, False], ids=["sck", "mck"])
+@pytest.mark.parametrize("shift", [0., 0.5])
+def test_interaction_subtraction_then_alignment_removes_reference_offset(single_cycle, inplace, shift):
+    exp = load(concentrations=concs) if single_cycle else load_mck()
+    reference = deepcopy(exp)
+    reference.xs[0][0] = reference.xs[0][0] + 10
+    reference.ys = [[y + shift for y in sensor] for sensor in reference.ys]
+    assert exp.find_experiments_compatibility(reference) == (True, "interaction")
+
+    exp.subtract_experiment(reference, inplace=inplace, only_interaction=True)
+    first = 0 if inplace else len(reference.sensor_names)
+    exp.align_association(exp.sensor_names[first:])
+    for sensor in exp.ys[first:]:
+        for phase, signal in zip(exp.df_steps.Type, sensor, strict=True):
+            if phase in ("ASSOC", "DISASSOC"):
+                np.testing.assert_allclose(signal, 0., atol=1e-12)
+
+
+@pytest.mark.parametrize("problem", ["missing", "clock", "nonfinite", "length", "signal"])
+def test_unmatched_cycle_baseline_rejects_whole_subtraction(problem):
+    exp = load_mck()
+    original = deepcopy(exp)
+    reference = deepcopy(exp)
+    if problem == "missing":
+        reference.df_steps.loc[8, "Type"] = "LOADING"
+    elif problem == "clock":
+        reference.xs[-1][8][5] += 0.2
+    elif problem == "nonfinite":
+        reference.xs[-1][8][5] = np.nan
+    elif problem == "length":
+        reference.xs[-1][8] = reference.xs[-1][8][:-1]
+    else:
+        reference.ys[-1][8] = reference.ys[-1][8][:-1]
+    if problem != "signal":
+        assert exp.find_experiments_compatibility(reference) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible"):
+        exp.subtract_experiment(reference, only_interaction=True)
+    assert exp.sensor_names == original.sensor_names
+    pd.testing.assert_frame_equal(exp.ligand_conc_df, original.ligand_conc_df)
+    for actual, expected in zip(exp.ys, original.ys, strict=True):
+        np.testing.assert_array_equal(np.concatenate(actual), np.concatenate(expected))
+
+
+def test_matching_empty_baselines_and_first_step_associations():
+    exp = load(concentrations=concs)
+    for times, signals in zip(exp.xs, exp.ys):
+        times[2] = times[2][:0]
+        signals[2] = signals[2][:0]
+    exp.subtract_experiment(deepcopy(exp), only_interaction=True)
+    assert exp.ys[0][2].size == 0
+    exp = load(concentrations=concs)
+    exp.df_steps = exp.df_steps.iloc[3:].reset_index(drop=True)
+    for times, signals in zip(exp.xs, exp.ys):
+        del times[:3]
+        del signals[:3]
+    exp.subtract_experiment(deepcopy(exp), only_interaction=True)
+    np.testing.assert_array_equal(exp.ys[0][-1], 0.)
+
+
+@pytest.mark.parametrize("mismatch", ["clock", "signal", "phase", "missing_clock", "missing_signal"])
+def test_incompatible_late_interaction_leaves_experiment_intact(mismatch):
+    exp = load(concentrations=concs)
+    original = deepcopy(exp)
+    reference = deepcopy(exp)
+    if mismatch == "clock":
+        reference.xs[1][-1] = reference.xs[1][-1] * 2
+    elif mismatch == "signal":
+        reference.ys[1][-1] = reference.ys[1][-1][:-1]
+    elif mismatch == "missing_clock":
+        reference.xs[1].pop()
+    elif mismatch == "missing_signal":
+        reference.ys[1].pop()
+    else:
+        reference.df_steps.loc[len(reference.df_steps) - 1, "Type"] = "ASSOC"
+
+    if mismatch in ("signal", "missing_signal"):
+        # Compatibility checks the clocks. Subtraction also validates the signals.
+        assert exp.find_experiments_compatibility(reference) == (True, "all")
+    else:
+        assert exp.find_experiments_compatibility(reference) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible"):
+        exp.subtract_experiment(reference, only_interaction=True)
+    assert exp.sensor_names == original.sensor_names
+    pd.testing.assert_frame_equal(exp.ligand_conc_df, original.ligand_conc_df)
+    for actual, expected in zip(exp.ys, original.ys):
+        for signal, before in zip(actual, expected):
+            np.testing.assert_array_equal(signal, before)
+
+
 def test_read_mck_files():
 
     exp = load_mck()
@@ -300,6 +479,14 @@ def test_mck_get_step_xy_uses_loading_location():
     y1 = exp.get_step_xy('A1', 2, 4, 'ASSOC', 1, 'y')
     y2 = exp.get_step_xy('A1', 5, 4, 'ASSOC', 1, 'y')
     assert not np.allclose(y1, y2)
+
+
+def test_missing_mck_dissociation_does_not_borrow_the_next_cycle():
+    exp = load_mck()
+    exp.df_steps.loc[4, "Type"] = "KREGENERATION"
+    for axis in ("x", "y"):
+        assert exp.get_step_xy("A1", 2, 4, "DISASSOC", type=axis).size == 0
+        assert exp.get_step_xy("A1", 5, 4, "DISASSOC", type=axis).size == 300
 
 
 def test_single_loading_id_is_not_appended(tmp_path):
