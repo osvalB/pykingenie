@@ -1,10 +1,57 @@
 """Quality checks of the measured and fitted sensorgrams of a KineticsFitter."""
 
+from math import isclose
+
 import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
 
 from ..qc import _DEFAULT_PREFIT_QC
+
+
+def loo_robustness(fit, config):
+    """Score LOO CV per parameter and limit secondary contributions to warnings."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',
+               'CV (%)', 'Flag', 'Reason']
+    if getattr(fit, 'df_fit_loo_details', None) is None:
+        return {'flag': 'not_evaluated', 'reasons': ['No LOO details available.'],
+                'parameters': pd.DataFrame(columns=columns)}
+
+    rows, reasons = [], []
+    primary_flags = set()
+    for label, role, value, (count, mean, sd) in fit._loo_cv_inputs():
+        cv, flag, reason = np.nan, 'not_evaluated', None
+        if count < 2:
+            reason = 'Fewer than two informative refits.'
+        elif not np.isfinite(mean) or mean == 0 or not np.isfinite(sd):
+            reason = 'CV requires a finite nonzero mean and finite SD.'
+        else:
+            cv = 100 * (sd / abs(mean))
+            # Unit scaling can put an exact threshold a few ulps below it.
+            if cv >= config.loo_cv_fail or isclose(cv, config.loo_cv_fail, rel_tol=1e-14):
+                flag = 'fail'
+            elif cv >= config.loo_cv_warn or isclose(cv, config.loo_cv_warn, rel_tol=1e-14):
+                flag = 'warn'
+            else:
+                flag = 'pass'
+            if flag != 'pass':
+                reason = f'{role.capitalize()} parameter LOO CV is {cv:.4g}% ({flag}).'
+        rows.append([label, role, value, count, mean, sd, cv, flag, reason])
+        if role == 'primary':
+            primary_flags.add(flag)
+        if reason:
+            reasons.append(f'{label}: {reason}')
+
+    parameters = pd.DataFrame(rows, columns=columns)
+    if not primary_flags - {'not_evaluated'}:
+        overall = 'not_evaluated'
+    elif 'fail' in primary_flags:
+        overall = 'fail'
+    elif parameters['Flag'].isin(['warn', 'fail']).any():
+        overall = 'warn'
+    else:
+        overall = 'pass'
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters}
 
 
 def successive_noise(signal):

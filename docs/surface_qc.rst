@@ -529,6 +529,81 @@ The summary applies the following rules.
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
+Checking LOO robustness
+~~~~~~~~~~~~~~~~~~~~~~~
+
+After calculating LOO estimates, call ``check_loo_robustness()`` to see
+how much each fitted rate or affinity varies across omissions. The check
+reads the active surface kinetic fit's LOO details. It performs no refits
+and leaves the existing post-fit verdict unchanged.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()
+   results = analysis.check_loo_robustness()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+The parameters table gives the full-fit value, role, number of informative
+refits, LOO mean, population standard deviation, coefficient of variation
+(CV), flag and reason. CV is 100 times the population standard deviation
+divided by the absolute mean. The default thresholds are inclusive.
+
+* Below 30% the parameter passes.
+* From 30% up to 60% the parameter warns.
+* At 60% or above the parameter fails.
+
+A primary failure fails the overall check. A primary warning or a secondary
+warning or failure gives an overall warning unless a primary parameter fails.
+For example, a 70% CV for the induced-fit conformational rate k_c gives
+that rate a failure and the overall fit a warning if k_on and k_off pass.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Model
+     - Primary
+     - Secondary
+   * - 1:1 joint or association only
+     - Kd, k_off
+     - None
+   * - Dissociation only
+     - k_off
+     - None
+   * - Mass transport
+     - Kd, k_off
+     - Each Ktr group separately
+   * - 2:1
+     - Kd, k_off
+     - Fitted sigma
+   * - Heterogeneous ligand
+     - Kd1, k_off1, Kd2, k_off2
+     - None
+   * - Induced fit
+     - k_on, k_off
+     - k_c, k_rev
+   * - Bivalent analyte
+     - Kd1, k_off1
+     - k_a2, k_d2
+
+The check excludes site fraction, signal ratio, derived quantities and
+response or timing parameters. It uses only finite, informative estimates
+for each parameter. A missing Ktr group or a non-finite estimate for another
+parameter does not invalidate the remaining values. A parameter with fewer
+than two estimates, zero mean or non-finite statistics is ``not_evaluated``.
+The overall verdict is ``not_evaluated`` if LOO details are unavailable
+or no primary parameter can be scored. Otherwise unscored parameters do
+not contribute to the verdict.
+
+Use ``PostErrorQCConfig(loo_cv_warn=30, loo_cv_fail=60)`` as the
+``posterror_qc`` argument to ``KineticsAnalyzer``, or change the settings
+on an existing analyzer with ``analysis.set_posterror_qc(loo_cv_warn=35)``.
+Both thresholds are percentages and must satisfy
+``0 < loo_cv_warn < loo_cv_fail``. Pass either setting directly to
+``check_loo_robustness()`` for a single call. When ``posterror_qc=False``,
+the check returns an empty dictionary.
+
 RSS profile diagnostics
 -----------------------
 
