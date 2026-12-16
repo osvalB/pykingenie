@@ -58,6 +58,15 @@ from .qc import _DEFAULT_POSTFIT_QC
 _DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
 
 
+def _relative_standard_errors(fit, cov):
+    """Return percentage standard errors, undefined for zero estimates."""
+    magnitude = np.abs(np.asarray(fit, dtype=float))
+    standard_error = np.sqrt(np.diag(cov))
+    relative = np.full_like(magnitude, np.nan)
+    np.divide(standard_error, magnitude, out=relative, where=magnitude != 0)
+    return relative * 100
+
+
 def _dissociation_fit_start(signals):
     """Return the starting values and bounds for a shared rate and local responses."""
     amplitudes = [np.max(signal) for signal in signals]
@@ -282,6 +291,10 @@ class KineticsFitter(KineticsFitterGeneral):
         Smax guesses per association signal, in trace order.
     fit_params_kinetics : pd.DataFrame
         DataFrame with the fitted parameters for the association/dissociation kinetics.
+    fit_params_kinetics_error : pd.DataFrame
+        Relative standard errors in percent. Each standard error is divided by
+        the absolute fitted value. A zero estimate has an undefined percentage
+        error (NaN). Fitted time offsets retain their sign.
     fit_params_ss : pd.DataFrame
         DataFrame with the values of the fitted parameters - steady state.
     steady_state_excluded : list of int
@@ -1301,8 +1314,7 @@ class KineticsFitter(KineticsFitterGeneral):
                                'k_off [1/s]': self.k_off,
                                'Smax': self.Smax})
 
-        error     = np.sqrt(np.diag(cov))
-        rel_error = error/fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         df_error = pd.DataFrame({'Kd [µM]':   rel_error[0],
                                  'k_off': rel_error[1],
@@ -1605,7 +1617,7 @@ class KineticsFitter(KineticsFitterGeneral):
         s0[indices] = fit[1:]
         self.fit_params_kinetics = pd.DataFrame({'k_off': self.k_off, 'S0': s0})
 
-        rel_error = np.sqrt(np.diag(cov)) / fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
         s0_error = np.full(len(s0), np.nan)
         s0_error[indices] = rel_error[1:]
         self.fit_params_kinetics_error = pd.DataFrame({'k_off [1/s]': rel_error[0], 'S0': s0_error})
@@ -1868,8 +1880,7 @@ class KineticsFitter(KineticsFitterGeneral):
         # Include the Kon, derived from the Kd and Koff
         df_fit['(Derived) k_on [1/µM/s]'] = df_fit['k_off [1/s]'] / df_fit['Kd [µM]']
 
-        error     = np.sqrt(np.diag(cov))
-        rel_error = error/fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         df_error = pd.DataFrame({'Kd [µM]':   rel_error[0],
                                  'k_off [1/s]': rel_error[1],
@@ -2193,9 +2204,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         df_fit['(Derived) k_on [1/µM/s]'] = df_fit['k_off [1/s]'] / df_fit['Kd [µM]']
 
-        # Relative errors (in %) from covariance diagonal
-        error = np.sqrt(np.diag(cov))
-        rel_error = error / fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         idx_err = 2
         sigma_err = None
@@ -2580,9 +2589,7 @@ class KineticsFitter(KineticsFitterGeneral):
         df_fit['(Derived) k_on1 [1/µM/s]'] = df_fit['k_off1 [1/s]'] / df_fit['Kd1 [µM]']
         df_fit['(Derived) k_on2 [1/µM/s]'] = df_fit['k_off2 [1/s]'] / df_fit['Kd2 [µM]']
 
-        error = np.sqrt(np.diag(cov))
-        with np.errstate(divide='ignore', invalid='ignore'):
-            rel_error = error / fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         idx_err = 5
         t0_err_vals = None
@@ -2947,8 +2954,7 @@ class KineticsFitter(KineticsFitterGeneral):
         df_fit['(Derived) k_on1 [1/µM/s]'] = df_fit['k_off1 [1/s]'] / df_fit['Kd1 [µM]']
         df_fit['(Derived) Kd2 [signal]'] = df_fit['k_d2 [1/s]'] / df_fit['k_a2 [1/(signal·s)]']
 
-        with np.errstate(divide='ignore', invalid='ignore'):
-            rel_error = np.sqrt(np.diag(cov)) / fit * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         df_error = pd.DataFrame({
             'Kd1 [µM]': [rel_error[0]] * rows,
@@ -3452,8 +3458,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         # Relative errors (%) of this fit, replacing the table left by the
         # one-to-one fit used for the starting values (AI generated, PR #19).
-        with np.errstate(divide='ignore', invalid='ignore'):
-            rel_error = np.sqrt(np.diag(cov)) / np.abs(fit) * 100
+        rel_error = _relative_standard_errors(fit, cov)
 
         error_columns = {'k_on [1/(s*µM)]': rel_error[0],
                          'k_off [1/s]':     rel_error[1],
