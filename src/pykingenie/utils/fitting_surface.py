@@ -471,6 +471,47 @@ def get_smax_upper_bound_factor(Kd_ss):
         if low <= Kd_ss < high:
             return factor
 
+class _UnidentifiableSteadyState(ValueError):
+    """The retained doses cannot separate binding parameters from amplitudes."""
+
+
+def _check_steady_state_doses(ligand_lst, amplitudes, shared):
+    """Check for enough independent dose comparisons after fitting group amplitudes.
+
+    Each group is sampled once per distinct positive dose, regardless of the
+    number of replicate measurements. This is a necessary design check only.
+    """
+    groups = []
+    for concentrations in ligand_lst:
+        values = np.asarray(concentrations, dtype=float)
+        doses = set(values[np.isfinite(values) & (values > 0)])
+        if len(doses) < amplitudes:
+            raise _UnidentifiableSteadyState(
+                "too few distinct positive concentrations in an Smax group "
+                f"(minimum {amplitudes})")
+        groups.append(doses)
+
+    if amplitudes == 1:
+        # Every group scales the same response curve. Overlapping dose sets
+        # can be aligned at their common dose, so repeated ratios count once.
+        components = []
+        for doses in groups:
+            separate = []
+            for component in components:
+                if doses.isdisjoint(component):
+                    separate.append(component)
+                else:
+                    doses.update(component)
+            components = separate + [doses]
+        groups = components
+
+    available = sum(len(group) - amplitudes for group in groups)
+    if available < shared:
+        raise _UnidentifiableSteadyState(
+            "too few distinct positive concentrations within Smax groups "
+            f"(independent dose comparisons available {available}, required {shared})")
+
+
 def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
                               low_bounds, high_bounds, fixed_Kd=False, Kd_value=None):
     """
@@ -502,6 +543,7 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
     list
         Fitted values for each signal, same dimensions as signal_lst.
     """
+    _check_steady_state_doses(ligand_lst, amplitudes=1, shared=int(not fixed_Kd))
     all_signal = concat_signal_lst(signal_lst)
 
     start = 1
@@ -604,6 +646,8 @@ def fit_steady_state_two_site(
     list
         Fitted values for each trace, same dimensions as signal_lst.
     """
+    shared = int(not fixed_Kd) + int(fit_sigma and not fixed_sigma)
+    _check_steady_state_doses(ligand_lst, amplitudes=2, shared=shared)
     all_signal = concat_signal_lst(signal_lst)
 
     # Pre-compute slice boundaries for output array
@@ -740,6 +784,8 @@ def fit_steady_state_two_site_heterogeneous_ligand(
     list
         Fitted values for each trace, same dimensions as signal_lst.
     """
+    shared = 3 - sum((fixed_Kd1, fixed_Kd2, fixed_fraction_site1))
+    _check_steady_state_doses(ligand_lst, amplitudes=1, shared=shared)
     all_signal = concat_signal_lst(signal_lst)
 
     _lengths = [len(C) for C in ligand_lst]
