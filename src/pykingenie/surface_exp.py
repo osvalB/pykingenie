@@ -895,15 +895,15 @@ class SurfaceBasedExperiment:
     def _association_cycle_start(self, location_loading, location_sample, replicate):
         """Return the first step index of a series of consecutive injections.
 
-        An association without adjacent association/dissociation pairs is
-        independent and has no single-cycle ID.
+        A wash between adjacent injections links them even when the final
+        injection has no recorded wash. Isolated injections have no cycle ID.
         """
         types = self.df_steps['Type'].to_numpy()
         step = self._association_step_index(location_loading, location_sample, replicate)
         start = step
         while start >= 2 and list(types[start - 2:start]) == ['ASSOC', 'DISASSOC']:
             start -= 2
-        if start != step or list(types[step + 1:step + 4]) == ['DISASSOC', 'ASSOC', 'DISASSOC']:
+        if start != step or list(types[step + 1:step + 3]) == ['DISASSOC', 'ASSOC']:
             return start
         return None
 
