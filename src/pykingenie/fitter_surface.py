@@ -190,14 +190,14 @@ class KineticsFitter(KineticsFitterGeneral):
         DataFrame with the fitted parameters for the association/dissociation kinetics.
     fit_params_ss : pd.DataFrame
         DataFrame with the values of the fitted parameters - steady state.
-    Kd_app : float, numpy.ndarray or None
-        Free analyte concentration (µM) at half surface-site occupancy.
-        None before fitting or for dissociation alone. See get_apparent_Kd.
     steady_state_excluded : list of int
         Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
 
     steady_state_excluded = ()
+    #: Free analyte concentration in µM at half surface-site occupancy.
+    #: One value per fitted Rmax for bivalent analytes. None before
+    #: fitting or for dissociation alone. See :meth:`get_apparent_Kd`.
     Kd_app = None
     _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app',)
 
@@ -286,7 +286,11 @@ class KineticsFitter(KineticsFitterGeneral):
         Parameters
         ----------
         name : str, optional
-            Saved fit name. Defaults to the active fit and never switches it.
+            Defaults to the active fit. A model name selects its latest saved
+            result. To retrieve a particular configuration, pass the alias
+            given to ``save_fit_result`` or read the ``Kd_app`` column directly
+            from ``compare_saved_fits()`` for the site midpoint. Numbered row
+            labels are for display only. The active fit stays unchanged.
         midpoint : {'sites', 'proteins'}, optional
             'sites' gives the free analyte concentration at half occupancy of
             the immobilized sites, as stored in Kd_app. 'proteins' counts each

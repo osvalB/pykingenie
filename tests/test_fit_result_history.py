@@ -503,6 +503,23 @@ def test_comparison_scores_and_optional_bic_sorting_preserve_active_fit(fitter):
     np.testing.assert_array_equal(fitter.params, params)
 
 
+def test_ranked_apparent_kd_uses_the_settings_of_each_row(fitter):
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    fitter.save_fit_result('shared')
+    shared_kd = fitter.Kd_app
+    fitter.fit_one_site_assoc_and_disso(shared_smax=False)
+    local_kd = fitter.Kd_app
+    assert shared_kd != local_kd
+
+    ranked = fitter.compare_saved_fits(sort_by='BIC')
+    by_setting = {row['Fit settings']['shared_smax']: row['Kd_app']
+                  for _, row in ranked.iterrows()}
+    assert by_setting == {True: shared_kd, False: local_kd}
+    assert fitter.get_apparent_Kd('shared') == shared_kd
+    assert fitter.get_apparent_Kd(ONE_SITE) == local_kd
+    assert fitter.Kd_app == local_kd
+
+
 def test_default_comparison_includes_each_configuration_once(fitter):
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
     fitter.save_fit_result('alias')
