@@ -1234,7 +1234,9 @@ class KineticsFitter(KineticsFitterGeneral):
             qualifying dose needs a trace with at least two distinct positive
             elapsed times. For insufficient data, use
             ``fit_single_exponentials()`` for k_obs or fit both phases. A linked
-            SCK transition across a nonzero dissociation can also constrain k_off.
+            SCK transition across a nonzero dissociation can also constrain k_off
+            if both injections provide enough observations for the fitted rates
+            and Smax values.
         """
         # This function contains AI-generated changes (PR #19).
 

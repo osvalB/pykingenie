@@ -1180,22 +1180,28 @@ def _distinct_dose_times(points):
 
 def _check_association_doses(concentrations, times, masks, chained, disso_durations, smax_groups):
     """Check the dose information actually retained in this fit or refit."""
-    # An observed SCK transition across a dissociation also constrains k_off.
-    previous_positive = False
+    previous_samples = 0
     by_smax = {}
     for i, (dose, t) in enumerate(zip(concentrations, times)):
         retained = t if masks is None else t[np.asarray(masks[i], dtype=bool)]
         positive = retained[np.isfinite(retained) & (retained > 0)]
-        observed = positive.size > 0
-        if previous_positive and chained[i] and observed and disso_durations[i - 1] > 0:
-            return
-        previous_positive = observed and np.isfinite(dose) and dose > 0
-        if previous_positive:
+        if previous_samples and chained[i] and positive.size and disso_durations[i - 1] > 0:
+            # The first injection supplies at most a plateau and k_obs.
+            # The second can measure carryover directly at t=0. The pair
+            # needs one observation per Smax plus two for the rates.
+            current_samples = np.unique(positive).size + int(np.any(retained == 0))
+            n_scales = 1 if smax_groups[i - 1] == smax_groups[i] else 2
+            if previous_samples + current_samples >= n_scales + 2:
+                return
+        previous_samples = 0
+        if positive.size and np.isfinite(dose) and dose > 0:
             # Endpoints suffice to distinguish one elapsed time from two or more.
+            first, last = positive.min(), positive.max()
+            previous_samples = 1 if first == last else 2
             points = by_smax.setdefault(smax_groups[i], set())
             dose = np.asarray(dose).item()
-            points.add((dose, positive.min()))
-            points.add((dose, positive.max()))
+            points.add((dose, first))
+            points.add((dose, last))
 
     # One observation per fitted Smax determines only its scale. Independent
     # traces need two distinct positive times each. A shared scale can also
@@ -1208,8 +1214,9 @@ def _check_association_doses(concentrations, times, masks, chained, disso_durati
 
     raise _UnidentifiableAssociation(
         "A 1:1 association-only fit with free Smax requires two distinct positive "
-        "concentrations or SCK carryover across a dissociation to estimate Kd and k_off. "
-        "With local Smax, each qualifying trace needs two distinct positive elapsed times. "
+        "concentrations or sufficiently sampled SCK carryover to estimate Kd and k_off. "
+        "With local Smax, independent traces need two distinct positive elapsed times "
+        "to qualify and one point after a wash cannot establish carryover. "
         "Fit both phases or use fit_single_exponentials() for k_obs."
     )
 
@@ -1290,8 +1297,8 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
         When Kd and k_off are both free, independent association curves
         require two distinct positive concentrations after masking. With local
         Smax, at least one trace per qualifying dose must retain two distinct
-        positive elapsed times. A linked SCK transition across a nonzero
-        dissociation can supply the additional information at one dose.
+        positive elapsed times. A linked SCK pair across a nonzero dissociation
+        must supply two rate constraints in addition to its fitted Smax values.
     """
     all_signal = concat_signal_lst(signal_lst)
 

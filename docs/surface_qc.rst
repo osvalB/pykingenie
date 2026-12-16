@@ -378,6 +378,24 @@ can also constrain the off-rate when the model carries the response across
 a nonzero dissociation between observed injections. Starting a new cycle
 or estimating a new initial response breaks that link.
 
+For the SCK exception, check each linked pair after trimming. Both
+injections must retain a sample at a positive elapsed time and the first
+must have a positive dose. Count distinct elapsed times within each
+injection. The first contributes at most two positive times because it
+can determine a plateau and an observed rate. The second can also count
+a retained sample at time zero because it directly measures carryover.
+
+* With **separate Smax values**, the pair needs four observations under
+  this counting rule. A well-sampled first injection and only one point
+  after the wash cannot qualify. Adjusting the second Smax alone can
+  reproduce that point for different off-rates.
+* With **the same fitted Smax**, three observations suffice for this check.
+  One point after the wash can qualify if the first injection contributes
+  two. Sharing within different Smax groups still gives separate values.
+
+The fit can proceed if another pair qualifies or the independent dose
+requirement is met. This sampling check does not guarantee a precise fit.
+
 This requirement applies even with ``force=True`` or pre-fit QC disabled.
 If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,

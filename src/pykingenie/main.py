@@ -1199,7 +1199,9 @@ class KineticsAnalyzer:
         positive concentrations after trimming, even with ``force=True``.
         With local Smax, each qualifying dose needs at least one trace
         retaining two distinct times after the modeled association start.
-        SCK carryover across a dissociation can supply the extra information.
+        A sufficiently sampled SCK pair can use carryover across a dissociation.
+        With separate Smax values, one retained point after the wash cannot
+        distinguish the new amplitude from the remaining response.
         If the requirement fails, the fitter is returned in the failed list
         with a warning. It still gets per-trace ``k_obs`` when requested.
 
