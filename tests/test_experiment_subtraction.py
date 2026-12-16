@@ -145,3 +145,15 @@ def test_unsafe_late_interpolation_is_atomic(only_interaction, inplace, problem)
     with pytest.raises(ValueError, match="incompatible"):
         exp.subtract_experiment(ref, inplace=inplace, only_interaction=only_interaction)
     assert_unchanged(exp, before)
+
+@pytest.mark.parametrize("only_interaction", [True, False])
+def test_self_subtraction_requires_copy_mode(only_interaction):
+    exp = load(concentrations=concs)
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="itself in place"):
+        exp.subtract_experiment(exp, only_interaction=only_interaction)
+    assert_unchanged(exp, before)
+
+    exp.subtract_experiment(exp, inplace=False, only_interaction=only_interaction)
+    np.testing.assert_array_equal(exp.ys[0][3], before.ys[0][3])
+    np.testing.assert_array_equal(exp.ys[len(before.ys)][3], np.zeros_like(exp.ys[0][3]))

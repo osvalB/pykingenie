@@ -156,7 +156,7 @@ class SurfaceBasedExperiment:
         Raises
         ------
         ValueError
-            If the target or reference sensor name is unknown.
+            If a sensor is unknown or an in-place target is its own reference.
         RuntimeError
             If no traces are loaded or if sensors are incompatible.
         """
@@ -182,10 +182,15 @@ class SurfaceBasedExperiment:
         ref_interval = np.median(ref_dt)
         interval = min(np.median(dt), ref_interval)
         overhang = max(ref_x[0] - x[0], x[-1] - ref_x[-1])
-        if (overhang >= interval or (len(x) == len(ref_x) and overhang > interval / 2)
-                or x[1] < ref_x[0] or x[-2] > ref_x[-1]):
+        # Account for roundoff in timestamp differences at the scale of the clock.
+        # The full-interval limit is exclusive. Half a step and a double gap are allowed.
+        clock = max(abs(x[0]), abs(x[-1]), abs(ref_x[0]), abs(ref_x[-1]))
+        tol = min(1e-8, 8 * np.spacing(max(clock, interval)))
+        if (overhang >= interval - tol
+                or (len(x) == len(ref_x) and overhang > interval / 2 + tol)
+                or x[1] < ref_x[0] - tol or x[-2] > ref_x[-1] + tol):
             raise RuntimeError(error + " (insufficient overlap)")
-        if np.any(ref_dt > 2 * ref_interval):
+        if np.any(ref_dt > 2 * ref_interval + tol):
             raise RuntimeError(error + " (gap in reference data)")
 
         # Clipping the segment index extends only the first or last segment.
@@ -238,9 +243,15 @@ class SurfaceBasedExperiment:
             raise RuntimeError("No traces loaded. Cannot perform subtraction.")
 
         pending = []
+        seen = set()
         for name, ref_name in pairs:
             target = self._subtraction_sensor_index(name)
             reference = self._subtraction_sensor_index(ref_name)
+            if inplace and target == reference:
+                raise ValueError(f"Cannot subtract {name!r} from itself in place.")
+            if inplace and target in seen:
+                raise ValueError(f"Repeated in-place subtraction target {name!r}.")
+            seen.add(target)
             signals = self._sensor_difference(target, reference)
             pending.append((target, name, ref_name, signals))
 
@@ -266,7 +277,8 @@ class SurfaceBasedExperiment:
 
         All pairs must meet the sampling requirements of
         :meth:`subtraction_one_to_one`. If any pair is incompatible, all
-        selected sensors are left unchanged.
+        selected sensors are left unchanged. In-place subtraction requires
+        distinct targets and excludes the reference from the target list.
         
         Parameters
         ----------
@@ -590,7 +602,8 @@ class SurfaceBasedExperiment:
         the target sensor's clock. Full subtraction uses absolute times.
         Interaction-only subtraction uses elapsed time from the first reading
         of each paired step. Unsafe gaps or inadequate overlap prevent subtraction
-        before any sensor is modified.
+        before any sensor is modified. To subtract an experiment from
+        itself as a zero control, use ``inplace=False``.
 
         Parameters
         ----------
@@ -607,6 +620,8 @@ class SurfaceBasedExperiment:
             A missing or incompatible baseline pair prevents subtraction.
             Defaults to False.
         """
+        if inplace and other_experiment is self:
+            raise ValueError("Cannot subtract an experiment from itself in place.")
         if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
             raise RuntimeError("Experiments have different number of sensors")
 
