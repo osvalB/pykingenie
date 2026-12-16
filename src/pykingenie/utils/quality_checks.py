@@ -239,14 +239,21 @@ def posterror_summary(fit, config):
     columns = list(_POSTERROR_COLUMNS.values())
     for key, check in checks.items():
         column = _POSTERROR_COLUMNS[key]
-        aliases = fit._rss_to_loo_labels() if key == 'rss_precision' and has_loo else {}
         table = check['parameters']
         if table.empty:
             reasons.extend(f'{column}: {reason}' for reason in check['reasons'])
             continue
         fields = table[['Parameter', 'Role', 'Full fit', 'Flag', 'Reason']]
+        if key == 'rss_precision':
+            aliases = fit._rss_summary_labels(has_loo=has_loo)
+            if aliases:
+                # Keep the raw profile in affinity order. Only relabel the summary.
+                fields = fields.assign(Parameter=fields['Parameter'].replace(aliases))
+                if not rows:
+                    # No LOO rows established the order, even for some older saves.
+                    order = [label for label, _, _ in fit._posterror_parameters()]
+                    fields = fields.set_index('Parameter', drop=False).loc[order]
         for label, role, value, flag, reason in fields.itertuples(index=False, name=None):
-            label = aliases.get(label, label)
             if label not in rows:
                 rows[label] = {'Parameter': label, 'Role': role, 'Full fit': value,
                                **dict.fromkeys(columns, 'not_evaluated')}

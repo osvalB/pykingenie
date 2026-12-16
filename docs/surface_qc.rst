@@ -741,6 +741,12 @@ both methods are present, the summary uses LOO group labels. The bivalent
 second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
 remain excluded.
 
+For kinetic heterogeneous-ligand fits, the combined table and its reasons
+use the site numbers from the saved fit, even when only RSS is available.
+Each off-rate stays paired with its Kd. The raw RSS table in
+``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
+can differ from those of an older fit.
+
 * A primary failure gives ``fail``.
 * Otherwise, any warning or secondary failure gives ``warn``. For example,
   if Ktr fails the CV check, its ``LOO CV`` cell still reads ``fail`` and
