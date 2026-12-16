@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from pykingenie import KineticsAnalyzer, KineticsFitter
+from pykingenie.utils import plotting, plotting_xy
 from pykingenie.utils.signal_surface import one_site_association_analytical
 
 
@@ -58,3 +59,55 @@ def test_missing_dissociation_preserves_curve_numbers_and_highest_dose(missing):
     frame = analyzer.create_export_df()
     np.testing.assert_array_equal(frame.loc[frame["Type"] == "Association", "Trace"], np.repeat([1, 2, 3], 601))
     np.testing.assert_array_equal(frame.loc[frame["Type"] == "Dissociation", "Trace"], np.repeat(retained, 601))
+
+
+@pytest.mark.parametrize("shorter", ["time", "signal"])
+@pytest.mark.parametrize("trim_time", [0., 1.])
+def test_unpaired_wash_has_no_decay_score_and_keeps_valid_phases(shorter, trim_time):
+    analyzer, fit = _sample()
+    fit.trim_time = trim_time
+    values = fit.time_disso_lst if shorter == "time" else fit.disso_lst
+    values[2] = values[2][:-1]
+    with pytest.warns(UserWarning, match="Trace 3.*unpaired"):
+        assert analyzer.check_fast_decay()["sample"]["flag"] == "not_evaluated"
+        assert analyzer.check_dissociation_fraction()["sample"]["flag"] == "not_evaluated"
+        assert analyzer.check_inter_step_correction()["sample"]["traces"].iloc[2]["Flag"] == "not_evaluated"
+    with pytest.warns(UserWarning, match="Trace 3.*unpaired"):
+        frame = analyzer.create_export_df()
+    assert frame.loc[frame["Type"] == "Dissociation", "Trace"].unique().tolist() == [1, 2]
+    assert frame.loc[frame["Type"] == "Association", "Trace"].unique().tolist() == [1, 2, 3]
+
+    with pytest.warns(UserWarning, match="Trace 3.*unpaired"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="association") == ([fit], [])
+    assert fit.Kd == pytest.approx(0.5)
+    assert fit.k_off == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("backend", ["plotly", "xy"])
+def test_plots_skip_only_the_unpaired_middle_wash(backend):
+    analyzer, fit = _sample()
+    fit.disso_lst[1] = fit.disso_lst[1][:-1]
+    with pytest.warns(UserWarning, match="Trace 2.*unpaired"):
+        if backend == "plotly":
+            figure = plotting.plot_association_dissociation(analyzer)
+            pairs = [(t.x, t.y) for t in figure.data if t.name]
+        else:
+            figure = plotting_xy.plot_association_dissociation(analyzer)
+            pairs = [(t.x.values, t.y.values) for t in figure.figures[0].traces]
+
+    expected = []
+    for i in range(3):
+        expected.append((fit.time_assoc_lst[i], fit.assoc_lst[i]))
+        if i != 1:
+            expected.append((fit.time_disso_lst[i], fit.disso_lst[i]))
+    for (x, y), (times, signals) in zip(pairs, expected, strict=True):
+        np.testing.assert_array_equal(x, times)
+        np.testing.assert_array_equal(y, signals)
+
+
+def test_matching_column_vectors_are_not_one_dimensional_wash_samples():
+    analyzer, fit = _sample()
+    fit.time_disso_lst[2] = fit.time_disso_lst[2][:, None]
+    fit.disso_lst[2] = fit.disso_lst[2][:, None]
+    with pytest.warns(UserWarning, match="Trace 3.*unpaired"):
+        assert analyzer.check_fast_decay()["sample"]["flag"] == "not_evaluated"
