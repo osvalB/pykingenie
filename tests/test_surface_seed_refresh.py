@@ -353,3 +353,20 @@ def test_single_cycle_analyzer_preserves_explicit_smax_factor():
     analyzer.add_fitting(fit, "sample")
     analyzer.submit_steady_state_fitting(force=True)
     assert fit.Smax_upper_bound_factor == 30.
+
+
+@pytest.mark.parametrize("doses,trim,weak", [
+    ([.3, .3, .3], 61., True),
+    ([.3, .3, .3], 0., False),
+    ([.1, .3, .6], 61., False),
+])
+def test_wash_only_single_dose_qc_explains_weak_affinity(doses, trim, weak):
+    fit = series(doses, linked=True, gap=90., trim_time=trim)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    fit.fit_one_site_assoc_and_disso()
+    qc = analyzer.classify_kinetics_fits()["sample"]
+    assert any("Kd and Smax" in message for message in qc["reasons"]) is weak
+    if weak:
+        assert qc["flag"] == "warn"
+        assert "the fit error could not be evaluated" in qc["reasons"]

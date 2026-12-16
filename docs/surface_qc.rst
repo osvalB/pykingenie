@@ -131,7 +131,10 @@ bound still use the observed scale. An explicit
 ``Smax_upper_bound_factor`` always applies to the starting value directly.
 This change does not supply missing information about Kd. With only late
 washes at one repeated dose, different Kd and Smax combinations may
-produce nearly indistinguishable predictions.
+produce nearly indistinguishable predictions. For a joint one-site fit
+with no scorable curves and washes at just one positive dose, post-fit
+QC reports this limitation alongside the fit error warning. Parameter
+bound checks still apply.
 
 If trimming overlaps the window used for steady-state fitting, the kinetic
 fit uses the median positive concentration for its initial Kd and the
