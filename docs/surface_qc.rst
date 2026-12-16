@@ -83,6 +83,12 @@ cycle. The fit and RSS profile use only retained observations. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
+Exclude an injection with no association readings before fitting. If an
+excluded injection lacks association timestamps, the recorded acquisition
+order determines its position within that cycle. If the first association
+is empty, the cycle clock uses its recorded start or, when unavailable,
+the first measured time in the cycle. No observations are added.
+
 In joint MCK and SCK fits, a recorded association-to-dissociation switch
 is used when it lies between the last association sample and the first
 dissociation sample, inclusive. The association model advances the bound

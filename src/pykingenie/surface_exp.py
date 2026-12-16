@@ -1148,9 +1148,10 @@ class SurfaceBasedExperiment:
             
         Notes
         -----
-        For 'x' type data, time values are processed to start from zero for each step.
-        For association steps, time starts at the beginning of the step.
-        For dissociation steps, time continues from the association step.
+        Association and dissociation times share the first association
+        reading of each cycle as their origin.
+        If the first association is empty, use its recorded start or the
+        first available measurement in that cycle.
         """
 
         # Try to convert to integer, the variables location_sample, location_loading and Replicate
@@ -1182,58 +1183,28 @@ class SurfaceBasedExperiment:
                 return np.empty(0)
             step_index += 1
 
-        if type == 'x':
+        if type == 'y':
+            return self.ys[sensor][step_index]
 
-            time = self.xs[sensor][step_index]
-
-            try:
-
-                # Find if we have single-cycle kinetics or multi-cycle kinetics
-                previous_type = self.df_steps['Type'][step_index - 2]
-                single_cycle  = previous_type == step_type
-
-            except:
-
-                single_cycle = False
-
-            if not single_cycle:
-
-                # If the step_type is an association step, subtract the first data point
-                if step_type == 'ASSOC':
-
-                    time = time - time[0]
-
-                # If the step_type is a dissociation step, subtract the first data point of the previous step
-                else:
-
-                    time = time - self.xs[sensor][step_index-1][0]
-
-            else:
-
-                # Find the index of the first step_type, from the single cycle
-                # Iterate over the previous steps, two at a time, until we find a step that is not a step of the same type
-                i = find_index_of_previous_step_type(self.df_steps, step_index, step_type)
-                
-                # If we did not find a previous step of a different type
-                # Assign i to the first step index of the same type
-                # This is useful for single-cycle kinetics where we do not have a previous step (e.g., baseline) of a different type
-                if i is None:
-
-                    # Find the index where the step_type matches
-                    i = np.where(self.df_steps['Type'] == step_type)[0][0] - 2
-
-                # If the step_type is an association step, subtract the first data point
-                if step_type == 'ASSOC':
-
-                    time = time - self.xs[sensor][i+2][0]
-
-                # If the step_type is a dissociation step, subtract the first data point of the previous step
-                else:
-
-                    time = time - self.xs[sensor][i+1][0]
-
+        clock = self.xs[sensor]
+        time = clock[step_index]
+        if not len(time):
             return time
 
-        else:
+        first = step_index
+        if step_index >= 2 and self.df_steps['Type'][step_index - 2] == step_type:
+            previous = find_index_of_previous_step_type(self.df_steps, step_index, step_type)
+            first = (previous + 2 if previous is not None
+                     else np.flatnonzero(self.df_steps['Type'] == step_type)[0])
+        if step_type == 'DISASSOC':
+            first -= 1
 
-            return self.ys[sensor][step_index]
+        if len(clock[first]):
+            origin = clock[first][0]
+        else:
+            # An excluded first injection can have no association readings.
+            # Use the same reference for all subsequent phases in the cycle.
+            origin = self._phase_start_time(sensor, first)
+            if pd.isna(origin) or not np.isfinite(origin):
+                origin = next(t[0] for t in clock[first:step_index + 1] if len(t))
+        return time - origin

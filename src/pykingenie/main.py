@@ -711,6 +711,11 @@ class KineticsAnalyzer:
             time_diss  = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'x')
             time_assoc = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'x')
 
+            if not len(time_assoc) and df.at[row, 'Select'] and df.at[row, 'Concentration_micromolar'] > 0:
+                raise ValueError(
+                    f"Selected injection on sensor {sensor!r} at analyte location {analyte_loc} "
+                    "has no association readings. Exclude it before fitting.")
+
             get_baseline = getattr(experiment, 'get_dissociation_baseline', None)
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
@@ -755,10 +760,32 @@ class KineticsAnalyzer:
                 if cycle is not None:
                     cycle_indices.setdefault(cycle, len(cycle_indices))
 
+            # An excluded injection can lack a first association timestamp.
+            # Use step numbers only within a single recorded acquisition.
+            cycle_rows = {cycle: [] for cycle in cycle_indices}
+            for row in sample_rows.index:
+                cycle = cycles_all[row]
+                if cycle in cycle_rows:
+                    cycle_rows[cycle].append(row)
+
+            step_order = set()
+            for cycle, rows in cycle_rows.items():
+                if any(not len(time_assoc_all[row]) for row in rows):
+                    sources = {acquisitions[row][0] for row in rows}
+                    if len(sources) == 1 and None not in sources:
+                        step_order.add(cycle)
+
             def sort_key(row):
                 """Order traces by cycle and then by the first association time within each cycle."""
                 cycle = cycles_all[row]
-                return cycle_indices.get(cycle, len(cycle_indices)), time_assoc_all[row][0]
+                if cycle in step_order:
+                    return cycle_indices[cycle], acquisitions[row][1]
+                times = time_assoc_all[row]
+                if not len(times):
+                    times = time_diss_all[row]
+                if times is None or not len(times):
+                    raise ValueError("Cannot order an injection without timestamps or acquisition order.")
+                return cycle_indices.get(cycle, len(cycle_indices)), times[0]
 
             ids.sort(key=sort_key)
             time_assoc_lst = [time_assoc_all[i] for i in ids]
@@ -768,18 +795,16 @@ class KineticsAnalyzer:
             cycle_transitions = [None] * len(ids)
             if cycle_indices:
                 previous_positive = {}
-                last_positive = {}
                 acquisition_starts = set()
-                for row in sorted(sample_rows.index, key=sort_key):
-                    cycle = cycles_all[row]
-                    if cycle not in cycle_indices:
-                        continue
-                    acquisition, step = acquisitions[row]
-                    if cycle == acquisition and step == acquisition[-1]:
-                        acquisition_starts.add(cycle)
-                    if sample_rows.at[row, 'Concentration_micromolar'] > 0:
-                        previous_positive[row] = last_positive.get(cycle)
-                        last_positive[cycle] = row
+                for cycle, rows in cycle_rows.items():
+                    last_positive = None
+                    for row in sorted(rows, key=sort_key):
+                        acquisition, step = acquisitions[row]
+                        if cycle == acquisition and step == acquisition[-1]:
+                            acquisition_starts.add(cycle)
+                        if sample_rows.at[row, 'Concentration_micromolar'] > 0:
+                            previous_positive[row] = last_positive
+                            last_positive = row
 
                 for index, row in enumerate(ids):
                     cycle = cycles_all[row]
