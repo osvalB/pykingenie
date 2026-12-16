@@ -1372,22 +1372,18 @@ class KineticsAnalyzer:
 
         return successful_fits, failed_fits
 
-    def calculate_leave_one_out_errors(
-            self):
-        """
-        Find the fitted parameters (only the thermodynamic ones) 
-        errors using the leave-one-out method.
+    def calculate_leave_one_out_errors(self):
+        """Estimate uncertainty after fitting by leaving out one curve at a time.
 
-        We leave one curve at a time for a given Sample ID.
+        Each parameter needs two finite refit estimates to report a mean and
+        standard deviation in ``df_fit_loo``. Missing summaries are NaN.
 
-        Notes
-        ----
-
-            - This function must be called after running 'submit_kinetics_fitting'
-            - This function will create 'df_fit_loo' attribute with the mean and std of the leave-one-out method
-            - For 1:1 association-only fits, fewer than two valid refits put the
-              fitter on the failed list and leave the summary as NaN.
-
+        Returns
+        -------
+        successful_fits, failed_fits : tuple of lists
+            A fitter succeeds if at least one parameter has a summary. A
+            failed uncertainty calculation leaves the original fit and its
+            post-fit QC result intact.
         """
 
         successful_fits = []
@@ -1398,13 +1394,12 @@ class KineticsAnalyzer:
             try:
 
                 kf.calc_leave_one_out_errors()
-                if kf.model == 'one_site_association' and len(kf.Kd_loo) < 2:
+                if kf.df_fit_loo.isna().all(axis=None):
                     failed_fits.append(kf)
                     continue
                 successful_fits.append(kf)
 
-            except Exception as e:
-
+            except Exception:
                 failed_fits.append(kf)
 
         return successful_fits, failed_fits

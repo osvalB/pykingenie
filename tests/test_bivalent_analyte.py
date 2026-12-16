@@ -395,6 +395,12 @@ def test_final_fit_failure_raises_and_loo_skips_failed_fits(monkeypatch):
     monkeypatch.setattr(fs, 'fit_bivalent_analyte_assoc_and_disso', fail_without_fixed_ka2)
     fitter.bivalent_analyte_assoc_and_disso_loo()
     assert len(fitter.Kd1_loo) == 0
+    assert fitter.df_fit_loo.isna().all(axis=None)
+    saved = fitter.fit_results[fitter.active_fit_result]
+    for name in ['Kd1', 'k_off1', 'k_a2', 'k_d2']:
+        assert saved[f'{name}_loo'] == []
+        assert np.isnan(saved[f'{name}_loo_mean'])
+        assert np.isnan(saved[f'{name}_loo_std'])
 
 
 def test_bivalent_highest_dose_rise_can_be_missed_at_coarse_cadence():
