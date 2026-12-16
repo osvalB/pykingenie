@@ -217,8 +217,8 @@ def test_uninformative_association_omissions_keep_estimates_without_reporting_sd
             fit.time_assoc_lst[i] = fit.time_assoc_lst[i][:count]
             fit.assoc_lst[i] = fit.assoc_lst[i][:count]
     fit.fit_one_site_association(shared_smax=True, calc_loo=True)
-    # Fully trimmed curves do not contribute an omission of their own.
-    expected = 0 if extra == "trimmed" else 2
+    # Neither fully trimmed curves nor known-empty blanks supply a refit.
+    expected = 0 if extra in ("trimmed", "blank") else 2
     assert len(fit.Kd_loo) == len(fit.k_off_loo) == expected
     assert np.isfinite(fit.Kd_loo).all() and np.isfinite(fit.k_off_loo).all()
     assert np.isnan([fit.Kd_loo_mean, fit.Kd_loo_std, fit.k_off_loo_mean, fit.k_off_loo_std]).all()

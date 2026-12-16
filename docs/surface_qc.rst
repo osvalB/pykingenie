@@ -532,6 +532,12 @@ A curve has an omission row only if it retains observations in a fitted
 phase. For joint fits, either phase counts. For association-only fits,
 dissociation samples alone do not count. Fully trimmed SCK injections
 remain in the timeline to carry binding state into later observations.
+For association and joint fits, a zero-dose control starting empty
+cannot constrain the rates and has no omission of its own. This applies
+to every consecutive blank while the model is known to start empty.
+A zero-dose injection after exposure or with an estimated starting state
+can still measure decay. Eligibility follows the modeled state, even
+when measured blanks contain noise.
 
 In ordinary 1:1 association-only and joint fits, an independent injection
 with no retained measurements contributes no amplitude or timing bound.

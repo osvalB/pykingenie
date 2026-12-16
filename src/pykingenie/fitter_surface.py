@@ -1730,6 +1730,20 @@ class KineticsFitter(KineticsFitterGeneral):
                 observed.update(i for i, t in enumerate(times) if len(t))
             else:
                 observed.update(i for i, mask in enumerate(masks) if mask.any())
+        # Walk the complete timeline, including unobserved injections.
+        # A zero dose cannot create binding. It can still measure a decay
+        # after exposure or when the starting state is estimated.
+        if 0 in self.lig_conc_lst:
+            empty, chained = self._kinetic_state_flags(
+                getattr(self, 'model', None) == 'one_site_association')
+            bound_possible = False
+            for i, dose in enumerate(self.lig_conc_lst):
+                if not chained[i]:
+                    bound_possible = not empty[i]
+                if dose != 0:
+                    bound_possible = True
+                if not bound_possible:
+                    observed.discard(i)
         return sorted(observed) if len(observed) > 1 else []
 
     def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
