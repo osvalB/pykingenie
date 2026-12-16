@@ -122,6 +122,38 @@ alignment change those arrays and can change the flags. For example, aligning
 dissociation to the association endpoint can remove a loss that occurred before
 the first dissociation sample.
 
+Kinetic fitting sets the initial Smax for each group to 1.5 times the
+largest association median in that group. Each median uses the last ten
+retained samples, or all retained samples if fewer remain.
+
+When a group has only dissociation data left, the fitter estimates the
+response at the switch from the fitted off-rate and the fitted amplitude
+at the first retained wash sample. It uses the elapsed time from the switch,
+including any recorded delay before the first measurement. If the decay
+fit is unavailable, a parameter hits a bound or extrapolation would amplify
+the signal more than 100-fold, the fitter uses the largest retained wash
+response for that trace. The group starts at 1.5 times the largest of
+these responses.
+
+For a wash-only group with a reliable decay but more than 100-fold
+extrapolation, the automatic upper bound uses a separate scale. It can
+use up to 100 times the fitted wash amplitude before applying the usual
+1.5 multiplier and upper-bound factor. The starting value and lower
+bound still use the observed scale. An explicit
+``Smax_upper_bound_factor`` always applies to the starting value directly.
+This change does not supply missing information about Kd. With only late
+washes at one repeated dose, different Kd and Smax combinations may
+produce nearly indistinguishable predictions. For a joint one-site fit
+with no scorable curves and washes at just one positive dose, post-fit
+QC reports this limitation alongside the fit error warning. Parameter
+bound checks still apply.
+
+If trimming overlaps the window used for steady-state fitting, the kinetic
+fit uses the median positive concentration for its initial Kd and the
+default Smax upper-bound factor. Explicit overrides still apply.
+Steady-state fitting keeps its original measurements, and kinetic models
+keep the original start time of each phase.
+
 The thresholds below are the defaults used by ``classify_fittings()``. Unless
 otherwise stated, a check uses the highest stored concentration, including every
 replicate tied at that concentration. For a time window such as 75–95%, use the

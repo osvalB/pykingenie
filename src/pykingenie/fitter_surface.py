@@ -63,6 +63,7 @@ from .qc import _DEFAULT_POSTFIT_QC
 
 
 _DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
+_MAX_WASH_GAIN = 100.
 
 
 def _relative_standard_errors(fit, cov):
@@ -213,7 +214,7 @@ def _one_site_subset(fit, indices):
         if view.Kd_ss == seed[0]:
             view.Kd_ss = None
         if view.Smax_upper_bound_factor == seed[1]:
-            view.Smax_upper_bound_factor = 1e2
+            view._set_default_smax_factor()
     return view, groups
 
 
@@ -561,7 +562,7 @@ class KineticsFitter(KineticsFitterGeneral):
     #: One-based curve numbers excluded from steady-state fits. Empty by default.
     steady_state_excluded = ()
     _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + (
-        '_kd_ss_at_bound', '_seed_fingerprint', '_steady_state_seed',
+        '_kd_ss_at_bound', '_seed_fingerprint', '_steady_state_seed', '_manual_smax_factor',
     )
     cycle_id = None
     initial_state_traces = ()
@@ -671,7 +672,24 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_disso_fit = None
         self.signal_ss_fit    = None
 
-        self.Smax_upper_bound_factor = 1e2  # Normal values for lower than micromolar affinity
+        self._manual_smax_factor = False
+        self._set_default_smax_factor()
+
+    @property
+    def Smax_upper_bound_factor(self):
+        """Multiplier for the Smax upper bound, including explicit overrides."""
+        return self.__dict__.get('Smax_upper_bound_factor', 1e2)
+
+    @Smax_upper_bound_factor.setter
+    def Smax_upper_bound_factor(self, value):
+        # An explicit factor of 100 must remain distinct from the default 100.
+        self.__dict__['Smax_upper_bound_factor'] = value
+        self._manual_smax_factor = True
+
+    def _set_default_smax_factor(self, factor=1e2):
+        """Keep manual limits through automatic initialization and refits."""
+        if not getattr(self, '_manual_smax_factor', False):
+            self.__dict__['Smax_upper_bound_factor'] = factor
 
     @property
     def Kd_ss(self):
@@ -946,7 +964,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 if self.Kd_ss == kd:
                     self.Kd_ss = None
                 if self.Smax_upper_bound_factor == factor:
-                    self.Smax_upper_bound_factor = 1e2
+                    self._set_default_smax_factor()
                 self._steady_state_seed = None
         self._seed_fingerprint = fingerprint
 
@@ -957,7 +975,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def _record_steady_state_seed(self):
         """Remember which starting values came from fitting the steady-state data."""
-        self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
+        self._set_default_smax_factor(get_smax_upper_bound_factor(self.Kd_ss))
         self._steady_state_seed = (self.Kd_ss, self.Smax_upper_bound_factor)
 
     def get_steady_state(self):
@@ -1573,6 +1591,7 @@ class KineticsFitter(KineticsFitterGeneral):
         For multi-cycle data, use a finite, positive Kd_ss unless the fitted
         Kd was within 1% of either final steady-state bound. A finite positive
         manual assignment always takes precedence over the bound check.
+        Also skip fitted defaults if the steady-state window overlaps the kinetic trim.
         Otherwise the median finite, positive concentration is a kinetic
         starting guess. Estimate k_off from the usable retained dissociation
         points. Use 0.01 per second and broad bounds if no interior estimate
@@ -1589,13 +1608,20 @@ class KineticsFitter(KineticsFitterGeneral):
             If a concentration-based Kd guess is needed and no finite,
             positive concentration is available.
         """
+        return self._kinetic_initial_values()[:3]
+
+    def _kinetic_initial_values(self, *, late_wash_scales=None):
+        """Return rate guesses, bounds and switch responses from one decay fit."""
         if not self._fit_in_progress:
             self._refresh_seed_inputs()
         if self.is_single_cycle:
             self.Kd_ss = np.median(self.lig_conc_lst)
-            self._steady_state_seed = (self.Kd_ss, None)
+            seed = getattr(self, '_steady_state_seed', None)
+            self._steady_state_seed = (self.Kd_ss, seed[1] if seed else None)
 
-        kd_guess = None if self._kd_ss_at_bound else self.Kd_ss
+        kd_guess, _ = self._kinetic_steady_state_defaults()
+        if self._kd_ss_at_bound:
+            kd_guess = None
         if kd_guess is None or not (np.isfinite(kd_guess) and kd_guess > 0):
             concentrations = np.asarray(self.lig_conc_lst, dtype=float)
             positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
@@ -1607,20 +1633,81 @@ class KineticsFitter(KineticsFitterGeneral):
             self.get_steady_state()
 
         kd_lower, kd_upper = kd_guess / 7e2, kd_guess * 7e2
-        koff_guess = self._estimate_koff_from_dissociation()
+        koff_guess, starts = self._dissociation_seed(late_wash_scales=late_wash_scales)
         if koff_guess is None:
             koff_lower, koff_upper = _DISSOCIATION_RATE_BOUNDS
-            return [kd_guess, 0.01], [kd_lower, koff_lower], [kd_upper, koff_upper]
+            koff_guess = 0.01
+        else:
+            koff_lower, koff_upper = koff_guess / 7e2, koff_guess * 7e2
+        return [kd_guess, koff_guess], [kd_lower, koff_lower], [kd_upper, koff_upper], starts
 
-        return [kd_guess, koff_guess], [kd_lower, koff_guess / 7e2], [kd_upper, koff_guess * 7e2]
+    def _trimmed_seed_masks(self):
+        """Return kinetic masks only when trimming affects a last-ten-point median."""
+        masks = trim_masks(self.time_assoc_lst, self.trim_time)
+        if masks and any(not mask[-10:].all() for mask in masks):
+            return masks
+        return None
 
-    def _estimate_koff_from_dissociation(self):
-        """Fit a kinetic seed using dissociation traces with an identifiable decay."""
+    def _kinetic_steady_state_defaults(self):
+        """Keep manual settings but skip fitted defaults based on trimmed responses."""
+        kd, factor = self.Kd_ss, self.Smax_upper_bound_factor
+        seed = getattr(self, '_steady_state_seed', None)
+        if seed is not None and self._trimmed_seed_masks() is not None:
+            if kd == seed[0]:
+                kd = None  # Use the dose median.
+            if factor == seed[1] and not getattr(self, '_manual_smax_factor', False):
+                factor = 1e2
+        return kd, factor
+
+    def _kinetic_smax_guesses(self, shared_smax, wash_starts=None):
+        """Use retained association tails or, for wash-only groups, switch responses."""
+        guesses = self.smax_guesses_unq if shared_smax else self.smax_guesses_shared
+        masks = self._trimmed_seed_masks()
+        if masks is None or getattr(self, 'signal_ss', None) is None:
+            return guesses
+
+        retained = [[] for _ in self.smax_guesses_unq]
+        for group, signal, mask in zip(self.smax_id, self.assoc_lst, masks):
+            if mask.any():
+                retained[group].append(np.median(np.asarray(signal)[mask][-10:]))
+
+        # Joint fits can retain dissociation data alone for an entire group.
+        missing = {i for i, samples in enumerate(retained) if not samples}
+        if missing and self.time_disso_lst is not None and self.disso_lst is not None:
+            traces = zip(self.smax_id, self.time_disso_lst, self.disso_lst)
+            for i, (group, time, signal) in enumerate(traces):
+                if group not in missing or time is None or signal is None or len(time) != len(signal):
+                    continue
+                if wash_starts is not None and i in wash_starts:
+                    retained[group].append(wash_starts[i])
+                    continue
+                mask, = trim_masks([time], self.trim_time)
+                if mask.any():
+                    retained[group].append(np.max(np.asarray(signal)[mask]))
+
+        # A linked injection may carry state without any observations of its own.
+        fallback = max((max(samples) for samples in retained if samples), default=None)
+        if fallback is None:
+            raise ValueError("No data points remain after trimming.")
+        scales = [1.5 * max(samples, default=fallback) for samples in retained]
+
+        # Only replace automatic guesses. Leave the raw steady-state data intact.
+        defaults = [1.5 * np.max(group) for group in self.signal_ss]
+        groups = range(len(scales)) if shared_smax else self.smax_id
+        return [scales[g] if guess == defaults[g] or not np.isfinite(guess) else guess
+                for g, guess in zip(groups, guesses)]
+
+    def _dissociation_seed(self, *, late_wash_scales=None):
+        """Estimate a shared off-rate and retained washes' responses at the switch.
+
+        If supplied, collect capped scales for the upper bound separately
+        from the starting values. Only reliable interior fits qualify.
+        """
         if self.disso_lst is None or self.time_disso_lst is None:
-            return None
+            return None, {}
 
-        times, signals = [], []
-        for time, signal in zip(self.time_disso_lst, self.disso_lst):
+        times, signals, delays = [], [], []
+        for i, (time, signal) in enumerate(zip(self.time_disso_lst, self.disso_lst)):
             try:
                 time, signal = np.asarray(time, dtype=float), np.asarray(signal, dtype=float)
             except (TypeError, ValueError, OverflowError):
@@ -1628,6 +1715,7 @@ class KineticsFitter(KineticsFitterGeneral):
             if time.ndim != 1 or signal.shape != time.shape or time.size < 2:
                 continue
 
+            first = time[0]
             keep = np.isfinite(time) & np.isfinite(signal)
             if self.trim_time:
                 (mask,) = trim_masks([time], self.trim_time)
@@ -1637,27 +1725,46 @@ class KineticsFitter(KineticsFitterGeneral):
                 continue
             times.append(time)
             signals.append(signal)
+            if self.trim_time:
+                switch = self.phase_switches[i] if self.phase_switches is not None else None
+                delay = time[0] - first + (switch[1] if switch is not None else 0.)
+                delays.append((i, delay))
 
         if not signals:
-            return None
+            return None, {}
 
         p0, lower, upper = _dissociation_fit_start(signals)
         try:
             params, _, fitted = fit_one_site_dissociation(signals, times, p0, lower, upper)
             koff = params[0]
             if not np.isfinite(koff) or _kinetic_bound_touched(koff, lower[0], upper[0]):
-                return None
+                return None, {}
 
             # Noise can put a rising wash just inside the lower rate bound.
             # Only narrow the kinetic bounds if decay improves on a free level per wash.
             decay_rss = sum(get_rss(y, pred) for y, pred in zip(signals, fitted, strict=True))
             flat_rss = sum(get_rss(y, np.mean(y)) for y in signals)
         except (ArithmeticError, RuntimeError, ValueError):
-            return None
+            return None, {}
 
         if not np.isfinite(decay_rss) or not np.isfinite(flat_rss) or decay_rss >= flat_rss:
-            return None
-        return koff
+            return None, {}
+
+        # The decay fit uses a separate amplitude at each first retained point.
+        # Avoid amplifying late-wash noise beyond the default 100-fold Smax range.
+        starts = {}
+        for j, (i, delay) in enumerate(delays, start=1):
+            amplitude = params[j]
+            if not np.isfinite(amplitude) or _kinetic_bound_touched(amplitude, lower[j], upper[j]):
+                continue
+            exponent = koff * delay
+            if 0 < exponent <= np.log(_MAX_WASH_GAIN):
+                starts[i] = amplitude * np.exp(exponent)
+            elif exponent > np.log(_MAX_WASH_GAIN) and late_wash_scales is not None:
+                # Keep the retained signal as the start. Bound the scale at
+                # the projection limit without ever evaluating a larger exp.
+                late_wash_scales[i] = amplitude * _MAX_WASH_GAIN
+        return koff, starts
 
     @store_fit_result('one_site_association')
     @_fit_observed_one_site
@@ -1705,16 +1812,17 @@ class KineticsFitter(KineticsFitterGeneral):
         self.clear_fittings()
         self.shared_smax = shared_smax
 
-        p0, low_bounds, high_bounds = self.get_k_off_initial_guess()
+        p0, low_bounds, high_bounds, wash_starts = self._kinetic_initial_values()
         self.model = "one_site_association"
 
-        smax_guesses = self.smax_guesses_unq if shared_smax else self.smax_guesses_shared
+        smax_guesses = self._kinetic_smax_guesses(shared_smax, wash_starts)
+        _, upper_factor = self._kinetic_steady_state_defaults()
 
         p0 += smax_guesses
 
         smax_lower_factor = 1 / 15 if shared_smax else np.finfo(float).eps
         low_bounds += [guess * smax_lower_factor for guess in smax_guesses]
-        high_bounds += [guess * self.Smax_upper_bound_factor for guess in smax_guesses]
+        high_bounds += [guess * upper_factor for guess in smax_guesses]
 
         self.p0           = p0
         self.low_bounds  = low_bounds
@@ -2205,9 +2313,9 @@ class KineticsFitter(KineticsFitterGeneral):
             p = list(p0)
             p[0] = p0[0] * kd_f
             p[1] = p0[1] * koff_f
-            kon = p[1] / p[0]
-            for g, smax in enumerate(self.smax_guesses_unq):
-                p[ktr_start + g] = kon * smax * tr_f
+            # The original Ktr already includes the group's kinetic Smax guess.
+            for index in range(ktr_start, ktr_start + n_groups):
+                p[index] = p0[index] * (koff_f / kd_f) * tr_f
             candidates.append(p)
         return candidates
 
@@ -2252,20 +2360,32 @@ class KineticsFitter(KineticsFitterGeneral):
         self.fit_ktr = fit_ktr
         self.fixed_t0 = fixed_t0
 
-        p0, low_bounds, high_bounds = self.get_k_off_initial_guess()
+        late_wash_scales = {}
+        p0, low_bounds, high_bounds, wash_starts = self._kinetic_initial_values(
+            late_wash_scales=late_wash_scales)
         self.model = "one_site_association_and_dissociation"
 
         # Extend the lower bound using the Kd seed and the doses in this fit.
         low_bounds[0] = np.min([p0[0] / 1e3, *self.lig_conc_lst])
 
-        smax_guesses = self.smax_guesses_unq if shared_smax else self.smax_guesses_shared
+        smax_guesses = self._kinetic_smax_guesses(shared_smax, wash_starts)
+        _, upper_factor = self._kinetic_steady_state_defaults()
 
         p0 += smax_guesses
 
         # A numerical floor lets local amplitudes approach zero on the log scale.
         smax_lower_factor = 1 / 4 if shared_smax else np.finfo(float).eps
         low_bounds += [guess * smax_lower_factor for guess in smax_guesses]
-        high_bounds += [guess * self.Smax_upper_bound_factor for guess in smax_guesses]
+        upper_scales = smax_guesses
+        if late_wash_scales and not getattr(self, '_manual_smax_factor', False):
+            # The same group calculation keeps association tails and manual
+            # guesses authoritative. Do not widen unrelated carryover groups.
+            limits = self._kinetic_smax_guesses(shared_smax, {**wash_starts, **late_wash_scales})
+            late_groups = {self.smax_id[i] for i in late_wash_scales}
+            groups = range(len(smax_guesses)) if shared_smax else self.smax_id
+            upper_scales = [max(start, limit) if group in late_groups else start
+                            for group, start, limit in zip(groups, smax_guesses, limits, strict=True)]
+        high_bounds += [scale * upper_factor for scale in upper_scales]
 
         smax_param_start = 2
 
@@ -2274,7 +2394,7 @@ class KineticsFitter(KineticsFitterGeneral):
             # Ktr is in signal per µM per second. Start where transport is as fast as binding
             # (Ktr = kon * Smax), so both Kd and koff shape the first fitted curves.
             kon_guess = p0[1] / p0[0]
-            for smax_guess in reversed(self.smax_guesses_unq):
+            for smax_guess in reversed(self._kinetic_smax_guesses(True, wash_starts)):
                 ktr_guess = kon_guess * smax_guess
                 p0.insert(2, ktr_guess)
                 low_bounds.insert(2, ktr_guess * 1e-4)

@@ -1257,7 +1257,7 @@ class KineticsAnalyzer:
                         kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
             else:
-                kf.Smax_upper_bound_factor = 1e2 # Normal values for lower than micromolar affinity
+                kf._set_default_smax_factor()
         self._refresh_kinetic_table()
         return None
 
@@ -2105,6 +2105,12 @@ class KineticsAnalyzer:
             scored = traces.loc[traces['Flag'].isin(['pass', 'warn', 'fail']), 'Trace'].nunique()
             high = [curve['Flag'] for curve in errors['flagged_curves']]
             if not scored:
+                if getattr(fit, 'fit_model', None) == 'one_site_association_and_dissociation':
+                    retained = traces.loc[traces['Fitted points'] > 0]
+                    doses = retained['Analyte_concentration_micromolar']
+                    if (retained['Phase'].eq('Dissociation').all()
+                            and doses.nunique() == 1 and doses.gt(0).all()):
+                        warn.append('Kd and Smax may be poorly determined from washes at only one dose')
                 warn.append('the fit error could not be evaluated')
             elif fail_threshold is not None and high.count('fail') / scored >= flagged_fraction:
                 fail.append(f'fit error above {fail_threshold:g}% '
