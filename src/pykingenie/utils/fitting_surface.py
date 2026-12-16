@@ -317,7 +317,7 @@ def trim_masks(time_lst, trim_time):
         return None
     masks = []
     for t in time_lst:
-        t = np.asarray(t, dtype=float)
+        t = np.asarray(() if t is None else t, dtype=float)
         masks.append(t - t[:1] >= trim_time)
     return masks
 
@@ -1591,7 +1591,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                 s0_guesses[i] = 0.0
     tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst))
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
-    time_lst = [np.array(t) - np.min(t) + head for t, head in zip(time_lst, heads)]
+    # A restart estimates S0 at the first sample. Only a propagated state
+    # needs to advance from the physical switch to that sample.
+    time_lst = [np.array(t) - np.min(t) + (head if linked else 0.)
+                for t, head, linked in zip(time_lst, heads, chained, strict=True)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
     if disso_time_lst is not None:

@@ -802,16 +802,42 @@ class KineticsFitter(KineticsFitterGeneral):
         options.update(self._phase_switch_options(omitted))
         return options
 
+    @staticmethod
+    def _aligned_wash_values(values, count):
+        """Keep one entry per injection, including missing or trailing washes."""
+        if values is None:
+            values = ()
+        if len(values) > count:
+            raise ValueError("More dissociation traces than association traces.")
+        return [np.asarray(values[i]) if i < len(values) and values[i] is not None
+                else np.empty(0) for i in range(count)]
+
+    def _dissociation_observations(self, *, require_complete=False):
+        """Pair wash samples by original injection index without modifying raw inputs."""
+        times = self._aligned_wash_values(self.time_disso_lst, len(self.time_assoc_lst))
+        signals = self._aligned_wash_values(self.disso_lst, len(self.time_assoc_lst))
+        for i, (time, signal) in enumerate(zip(times, signals)):
+            if not time.size or not signal.size:
+                if require_complete:
+                    raise _UnidentifiableAssociation(
+                        f"Joint fitting requires dissociation times and responses for trace {i + 1}. "
+                        "Choose association-only or dissociation-only fitting instead.")
+                times[i] = signals[i] = np.empty(0)
+            elif time.ndim != 1 or time.shape != signal.shape:
+                raise ValueError(f"Unmatched dissociation times and responses for trace {i + 1}.")
+        return signals, times
+
     def _uses_association_timing(self):
         """Use the wash timeline for SCK and respect explicit independent injections."""
         return ((self.is_single_cycle or self.cycle_id is not None)
-                and self.time_disso_lst is not None and any(len(t) for t in self.time_disso_lst))
+                and self.time_disso_lst is not None
+                and any(t is not None and len(t) for t in self.time_disso_lst))
 
     def _association_fit_options(self, time_assoc_lst, time_disso_lst, omitted=None, *, restart=False):
         """Keep the dissociation timeline when scoring only association points."""
         options = {'mask_lst': trim_masks(time_assoc_lst, self.trim_time)}
         if self._uses_association_timing():
-            options['disso_time_lst'] = time_disso_lst
+            options['disso_time_lst'] = self._aligned_wash_values(time_disso_lst, len(time_assoc_lst))
             options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
             options.update(self._phase_switch_options(omitted))
@@ -1843,8 +1869,12 @@ class KineticsFitter(KineticsFitterGeneral):
         support = self._association_loo_support()
         state_refits = set()
         if self._uses_association_timing():
-            state_refits = _loo_state_refit_indices(
-                self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
+            # An estimated start following a missing wash must remain estimated
+            # if omitting the predecessor makes it the first trace in a cycle.
+            starts_empty, _ = association_state_flags(
+                self.time_assoc_lst, self.time_disso_lst, self.cycle_id,
+                cycle_transitions=self.cycle_transitions)
+            state_refits = set(np.flatnonzero(~starts_empty[1:]))
 
         # Iterate over replicates that may share Smax ID
         for i in self._loo_omissions():
@@ -1901,14 +1931,14 @@ class KineticsFitter(KineticsFitterGeneral):
         signals = state.get('disso_lst_subset')
         times = state.get('time_disso_lst_subset')
         limit = state['fit_settings']['time_limit']
-        if limit <= 0 and signals is self.disso_lst and times is self.time_disso_lst:
-            return
-        if (signals is None or times is None or len(signals) != len(self.disso_lst)
-                or len(times) != len(self.time_disso_lst)):
+        # Use the same injection indices and empty pairs as the original fit.
+        raw_signals, raw_times = self._dissociation_observations()
+        if (signals is None or times is None or len(signals) != len(raw_signals)
+                or len(times) != len(raw_times)):
             raise _StaleFitError('Incomplete dissociation window. Restore the result or refit.')
 
         for signal, time, saved_signal, saved_time in zip(
-                self.disso_lst, self.time_disso_lst, signals, times, strict=True):
+                raw_signals, raw_times, signals, times, strict=True):
             y, t = dissociation_window(signal, time, limit)
             if not (np.array_equal(t, saved_time, equal_nan=True)
                     and np.array_equal(y, saved_signal, equal_nan=True)):
@@ -1946,6 +1976,10 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         Fit the dissociation curves using the one-site binding model.
         
+        An absent time or response array skips only that dissociation. The
+        fitted outputs keep the original injection indices, including missing
+        entries at the end of a shortened list.
+
         This function fits the dissociation curves to a one-site binding model
         to estimate the dissociation rate constant (k_off) and the initial signal (S0).
         With trimming, the optimizer fits the response at each trace's first
@@ -1991,14 +2025,12 @@ class KineticsFitter(KineticsFitterGeneral):
         if self.disso_lst is None or self.time_disso_lst is None:
             raise ValueError("Dissociation-only fitting requires dissociation signals and times.")
 
-        self.disso_lst_subset = self.disso_lst
-        self.time_disso_lst_subset = self.time_disso_lst
+        self.disso_lst_subset, self.time_disso_lst_subset = self._dissociation_observations()
         if time_limit > 0:
-            self.disso_lst_subset, self.time_disso_lst_subset = [], []
-            for signal, time in zip(self.disso_lst, self.time_disso_lst):
-                y, t = dissociation_window(signal, time, time_limit)
-                self.disso_lst_subset.append(y)
-                self.time_disso_lst_subset.append(t)
+            for i, time in enumerate(self.time_disso_lst_subset):
+                y, t = dissociation_window(self.disso_lst_subset[i], time, time_limit)
+                self.disso_lst_subset[i] = y
+                self.time_disso_lst_subset[i] = t
 
         indices, signals, times, _, delays = self._dissociation_fit_data()
         if not _has_distinct_dissociation_times(times):
@@ -2173,6 +2205,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
         """
         Fit association and dissociation curves simultaneously using a one-site binding model.
+
+        Joint fits require both phases for each injection. When dissociation
+        measurements are incomplete, use an association-only or dissociation-only fit.
         
         Parameters
         ----------
@@ -2198,6 +2233,7 @@ class KineticsFitter(KineticsFitterGeneral):
         # This function contains AI-generated changes (PR #19).
         # Edited with AI assistance and reviewed by a human in PR #18: grid of starting points for the mass-transport fit.
 
+        self._dissociation_observations(require_complete=True)
         self.clear_fittings()
 
         self.shared_smax = shared_smax

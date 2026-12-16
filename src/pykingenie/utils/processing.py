@@ -199,6 +199,11 @@ def guess_experiment_type(files):
 
     return 'surface'
 
+def _has_wash_times(times, i):
+    """Return whether the indexed wash has any recorded timestamps."""
+    return times is not None and i < len(times) and times[i] is not None and len(times[i]) > 0
+
+
 def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     """
     Detect which association steps come directly after a dissociation step.
@@ -228,7 +233,7 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
 
             continuos.append(element[0] < tolerance)
 
-        elif len(disso_time_lst[i-1]) == 0:
+        elif not _has_wash_times(disso_time_lst, i - 1):
             # A missing wash has no measured endpoint to establish continuity.
             continuos.append(False)
 
@@ -289,7 +294,10 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_tr
         recorded = np.asarray([transition is not None for transition in cycle_transitions])
         if np.any(recorded & starts):
             raise ValueError("Recorded transitions require a preceding trace in the same cycle.")
-        continuous |= recorded
+        # A recorded transition identifies adjacent injections, but cannot
+        # recover the duration of a wash that was never measured.
+        for i in np.flatnonzero(recorded):
+            continuous[i] = _has_wash_times(disso_times, i - 1)
     return starts, continuous & ~starts
 
 
