@@ -84,6 +84,102 @@ def test_fully_trimmed_second_dose_does_not_count():
         fitter.fit_one_site_association()
 
 
+def test_one_retained_point_at_lower_dose_cannot_constrain_local_smax_and_rates():
+    # Previously both QC stages passed with Kd = 1.10 µM instead of 9 µM.
+    t = np.arange(0.0, 120.01, 0.2)
+    times, doses = [t, t[:6]], [1.0, 0.5]
+    signals = [one_site_association_analytical(time, 0.0, 50.0, 0.09, 9.0, dose)
+               for time, dose in zip(times, doses)]
+    fitter = KineticsFitter(times, signals, doses, name_lst=["sample"], trim_time=1.0)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "sample")
+    assert "kinetics_possible" in analyzer.classify_fittings()["sample"]["flags"]
+
+    with pytest.warns(UserWarning, match="two distinct positive elapsed times"):
+        assert analyzer.submit_kinetics_fitting(
+            fitting_region="association", shared_smax=False) == ([], [fitter])
+    assert not fitter.fit_results and fitter.params is None
+    assert not analyzer.postfit_qc_results
+    assert fitter.k_obs[0] == pytest.approx(0.1)
+    assert np.isnan(fitter.k_obs[1])
+
+
+def test_local_smax_requires_two_distinct_times_after_start_on_one_curve_per_dose():
+    fitter = series([0.3, 1.0, 1.0])
+    # The two replicates of the higher dose each have one positive elapsed
+    # time. A different clock origin and a duplicate timestamp add no information.
+    for i, indices in enumerate(([0, 10], [0, 50, 50]), start=1):
+        fitter.time_assoc_lst[i] = fitter.time_assoc_lst[i][indices] + 300
+        fitter.assoc_lst[i] = fitter.assoc_lst[i][indices]
+    with pytest.raises(ValueError, match="two distinct positive elapsed times"):
+        fitter.fit_one_site_association(shared_smax=False)
+
+    # A common Smax lets these same two replicates contribute distinct times.
+    fitter.fit_one_site_association(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX])
+
+
+def test_two_distinct_positive_times_suffice_for_second_local_dose():
+    fitter = series([0.3, 1.0])
+    fitter.time_assoc_lst[1] = fitter.time_assoc_lst[1][[0, 10, 50]] + 300
+    fitter.assoc_lst[1] = fitter.assoc_lst[1][[0, 10, 50]]
+    fitter.fit_one_site_association(shared_smax=False)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX, SMAX])
+
+
+@pytest.mark.parametrize("replicate", [0.3, 0.1 + 0.2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_smax_does_not_count_roundoff_as_a_third_endpoint(replicate, reverse):
+    doses = [0.3, replicate, 1.0]
+    if reverse:
+        doses.reverse()
+    fitter = series(doses, trim_time=60.0)
+    with pytest.raises(ValueError, match="two distinct positive concentrations"):
+        fitter.fit_one_site_association(shared_smax=True)
+
+    # A genuinely different time can still identify both rates.
+    fitter.trim_time = 59.5
+    fitter.fit_one_site_association(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX])
+    np.testing.assert_array_equal(fitter.lig_conc_lst, doses)
+
+
+def test_loo_cannot_count_a_repeated_endpoint_as_a_third_observation():
+    fitter = series([0.3, 0.1 + 0.2, 1.0, 2.0], trim_time=10.5)
+    for i in range(3):
+        keep = fitter.time_assoc_lst[i] <= fitter.trim_time
+        fitter.time_assoc_lst[i] = fitter.time_assoc_lst[i][keep]
+        fitter.assoc_lst[i] = fitter.assoc_lst[i][keep]
+
+    # Dropping the fourth curve leaves only two distinct dose-time pairs.
+    fitter.fit_one_site_association(shared_smax=True, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF], rtol=1e-5)
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * 3, rtol=1e-5)
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * 3, rtol=1e-5)
+
+
+def test_two_single_points_cannot_resolve_two_rates_and_a_shared_scale():
+    fitter = series([0.3, 1.0], trim_time=60.0)
+    with pytest.raises(ValueError, match="two distinct positive concentrations"):
+        fitter.fit_one_site_association(shared_smax=True)
+
+
+@pytest.mark.parametrize(("shared", "groups", "valid_folds"), [
+    (False, [0, 0, 0], 1),
+    (True, [0, 0, 1], 1),
+    (True, [0, 0, 0], 3),
+])
+def test_sparse_dose_counts_in_refits_only_when_it_shares_a_scale(shared, groups, valid_folds):
+    fitter = series([0.3, 1.0, 2.0], smax_id=groups, trim_time=1.0)
+    fitter.time_assoc_lst[-1] = fitter.time_assoc_lst[-1][:3]
+    fitter.assoc_lst[-1] = fitter.assoc_lst[-1][:3]
+    fitter.fit_one_site_association(shared_smax=shared, calc_loo=True)
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * valid_folds)
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * valid_folds)
+    assert np.isnan(fitter.Kd_loo_std) == (valid_folds < 2)
+
+
 def test_skipped_resubmission_clears_standalone_rates():
     fitter = series([1.0])
     analyzer = KineticsAnalyzer()

@@ -1230,7 +1230,9 @@ class KineticsFitter(KineticsFitterGeneral):
         ------
         ValueError
             Independent association curves must cover at least two distinct
-            positive concentrations after trimming. At a single dose, use
+            positive concentrations after trimming. With local Smax, each
+            qualifying dose needs a trace with at least two distinct positive
+            elapsed times. For insufficient data, use
             ``fit_single_exponentials()`` for k_obs or fit both phases. A linked
             SCK transition across a nonzero dissociation can also constrain k_off.
         """

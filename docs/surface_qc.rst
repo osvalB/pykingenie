@@ -344,11 +344,28 @@ and curve exclusions for MCK. The steady-state submission method skips SCK
 fitters even with ``force=True``.
 
 For a **1:1 association-only fit** with free Smax, independent curves must
-cover at least two distinct positive concentrations. A dose counts if it
-has a retained point after the modeled association start. Replicates at
-one dose, a blank, and a fully trimmed second dose cannot supply the second
-concentration. This applies to both local and shared Smax. A single curve
-can still support a joint association and dissociation fit.
+cover at least two distinct positive concentrations. Count only retained
+samples strictly after the modeled association start. A blank, a fully
+trimmed curve and repeated observations at the same dose and elapsed time
+add no new dose or time information.
+
+* **Local Smax.** At least two doses must each have a curve with two
+  distinct positive elapsed times. One sample can be matched by adjusting
+  that curve's Smax alone. Two one-point replicates with separate Smax
+  values cannot be pooled. Extra sparse curves can remain in a fit that
+  has enough other curves.
+* **Shared Smax.** Within each Smax group, count distinct pairs of dose and
+  positive elapsed time. Each group uses one pair to determine its scale.
+  Groups with at least two pairs must together cover two positive doses
+  and supply at least two pairs beyond those used for scale. For example,
+  a complete curve and one point at another dose can qualify when they
+  share Smax. Separate Smax groups cannot make that comparison.
+  At a given elapsed time, concentrations that differ only by roundoff
+  count as one dose in that group. For example, with a single shared
+  Smax, samples at 60 s for doses of 0.3, 0.1 + 0.2 and 1.0 µM supply
+  only two distinct pairs. The same rule applies to each refit.
+
+A single curve can still support a joint association and dissociation fit.
 
 The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
 same dose. The tolerance is eight times double-precision machine epsilon
