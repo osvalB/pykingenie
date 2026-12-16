@@ -119,6 +119,17 @@ class SurfaceBasedExperiment:
 
     def subtraction_one_to_one(self, sensor_name1, sensor_name2, inplace=True):
         """Subtract the signal of one sensor from another.
+
+        The target keeps its time grid. Times matching within 1e-8 seconds
+        use direct subtraction. Otherwise the reference is linearly interpolated
+        within each step, using finite, strictly increasing clocks and at least
+        two samples per sensor. No interpolation crosses a phase boundary.
+
+        At most one target point per end may use the nearest reference segment
+        extended by up to half the smaller median sampling interval. For unequal
+        counts, a staggered endpoint may extend by less than one such interval.
+        Reference gaps longer than two median intervals prevent interpolation.
+        Incompatible sensors are left unchanged.
         
         Parameters
         ----------
@@ -145,61 +156,115 @@ class SurfaceBasedExperiment:
         
         Raises
         ------
+        ValueError
+            If a sensor is unknown or an in-place target is its own reference.
         RuntimeError
             If no traces are loaded or if sensors are incompatible.
         """
 
+        self._subtract_sensor_pairs([(sensor_name1, sensor_name2)], inplace)
+
+    @staticmethod
+    def _interpolate_reference(x, ref_x, ref_y, location):
+        """Evaluate one reference phase at the target times with bounded edge extension."""
+        error = f"Incompatible sampling times for {location}"
+        if min(len(x), len(ref_x)) < 2:
+            raise RuntimeError(error + " (insufficient samples for interpolation)")
+        dt, ref_dt = np.diff(x), np.diff(ref_x)
+        if np.any(dt <= 0) or np.any(ref_dt <= 0) or not np.isfinite(ref_y).all():
+            raise RuntimeError(error + " (interpolation requires increasing times and finite reference data)")
+
+        ref_interval = np.median(ref_dt)
+        interval = min(np.median(dt), ref_interval)
+        overhang = max(ref_x[0] - x[0], x[-1] - ref_x[-1])
+        # Account for roundoff in timestamp differences at the scale of the clock.
+        # The full-interval limit is exclusive. Half a step and a double gap are allowed.
+        clock = max(abs(x[0]), abs(x[-1]), abs(ref_x[0]), abs(ref_x[-1]))
+        tol = min(1e-8, 8 * np.spacing(max(clock, interval)))
+        if (overhang >= interval - tol
+                or (len(x) == len(ref_x) and overhang > interval / 2 + tol)
+                or x[1] < ref_x[0] - tol or x[-2] > ref_x[-1] + tol):
+            raise RuntimeError(error + " (insufficient overlap)")
+        if np.any(ref_dt > 2 * ref_interval + tol):
+            raise RuntimeError(error + " (gap in reference data)")
+
+        # Clipping the segment index extends only the first or last segment.
+        left = np.clip(np.searchsorted(ref_x, x) - 1, 0, len(ref_x) - 2)
+        weight = (x - ref_x[left]) / ref_dt[left]
+        return ref_y[left] + weight * (ref_y[left + 1] - ref_y[left])
+
+    def _sensor_difference(self, target, reference):
+        """Validate each phase and subtract the reference on the target time grid."""
+        name = self.sensor_names[target]
+        ref_name = self.sensor_names[reference]
+        times, ref_times = self.xs[target], self.xs[reference]
+        signals, ref_signals = self.ys[target], self.ys[reference]
+        if not (len(times) == len(ref_times) == len(signals) == len(ref_signals) == len(self.df_steps)):
+            raise RuntimeError(f"Sensors have different number of steps ({name} and {ref_name})")
+
+        differences = []
+        for step, (x, ref_x, y, ref_y) in enumerate(zip(times, ref_times, signals, ref_signals), 1):
+            location = f"{name} and {ref_name} at step {step}"
+            x, ref_x = np.asarray(x, dtype=float), np.asarray(ref_x, dtype=float)
+            if x.ndim != 1 or ref_x.ndim != 1 or x.shape != np.shape(y) or ref_x.shape != np.shape(ref_y):
+                raise RuntimeError(f"Sensors have different number of points or invalid shapes for {location}")
+            if not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
+                raise RuntimeError(f"Incompatible sampling times for {location}")
+            # Relative tolerance would permit larger shifts late in a long run.
+            if x.shape != ref_x.shape or not np.allclose(x, ref_x, rtol=0, atol=1e-8):
+                ref_y = self._interpolate_reference(x, ref_x, np.asarray(ref_y, dtype=float), location)
+            differences.append(np.subtract(y, ref_y))
+        return differences
+
+    def _subtraction_sensor_index(self, name):
+        """Identify a missing sensor by name on every supported Python version."""
+        try:
+            return self.sensor_names.index(name)
+        except ValueError:
+            raise ValueError(f"Unknown sensor {name!r} for subtraction") from None
+
+    def _subtract_sensor_pairs(self, pairs, inplace):
+        """Prepare every pair from the original traces before publishing any results."""
         if not self.traces_loaded:
             raise RuntimeError("No traces loaded. Cannot perform subtraction.")
 
-        new_sensor_name = sensor_name1 + ' - ' + sensor_name2
+        pending = []
+        seen = set()
+        for name, ref_name in pairs:
+            target = self._subtraction_sensor_index(name)
+            reference = self._subtraction_sensor_index(ref_name)
+            if inplace and target == reference:
+                raise ValueError(f"Cannot subtract {name!r} from itself in place.")
+            if inplace and target in seen:
+                raise ValueError(f"Repeated in-place subtraction target {name!r}.")
+            seen.add(target)
+            signals = self._sensor_difference(target, reference)
+            pending.append((target, name, ref_name, signals))
 
-        new_sensor_name = self.check_sensor_name(new_sensor_name)
-
-        sensor1 = self.sensor_names.index(sensor_name1)
-        sensor2 = self.sensor_names.index(sensor_name2)
-
-
-        # Check if sensors are compatible - return an error if not
-        if len(self.xs[sensor1]) != len(self.xs[sensor2]):
-            raise RuntimeError("Sensors have different number of steps")
-
-        if len(self.xs[sensor1][0]) != len(self.xs[sensor2][0]):
-            raise RuntimeError("Sensors have different number of points")
-
-        # Subtract
-        if inplace:
-
-            for i in range(len(self.xs[sensor1])):
-                self.ys[sensor1][i] -= self.ys[sensor2][i]
-                self.sensor_names[sensor1] = new_sensor_name
-
-            self.ligand_conc_df['Sensor'] = self.ligand_conc_df['Sensor'].replace(sensor_name1,new_sensor_name)
-
-        else:
-            ys = []
-            for i in range(len(self.xs[sensor1])):
-                ys.append(self.ys[sensor1][i] - self.ys[sensor2][i])
-
-            # Fill instance
-            self.xs.append(self.xs[sensor1])
-            self.ys.append(ys)
-            self.sensor_names.append(new_sensor_name)
-
-            # Add new sensor name to the ligand conc df
-            previous_row        = self.ligand_conc_df[self.ligand_conc_df['Sensor'] == sensor_name1]
-            new_row             = previous_row.copy()
-            new_row['Sensor']   = new_sensor_name
-            new_row['SampleID'] = new_row['SampleID'] + ' bl subtracted'
-
-            self.ligand_conc_df = pd.concat([self.ligand_conc_df,new_row])
+        for target, name, ref_name, signals in pending:
+            new_name = self.check_sensor_name(name + " - " + ref_name)
+            if inplace:
+                self.ys[target] = signals
+                self.sensor_names[target] = new_name
+                self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
+            else:
+                self.xs.append(copy.deepcopy(self.xs[target]))
+                self.ys.append(signals)
+                self.sensor_names.append(new_name)
+                rows = self.ligand_conc_df[self.ligand_conc_df["Sensor"] == name].copy()
+                rows["Sensor"] = new_name
+                rows["SampleID"] = rows["SampleID"] + " bl subtracted"
+                self.ligand_conc_df = pd.concat([self.ligand_conc_df, rows])
 
         self.create_unique_sensor_names()
 
-        return None
-
     def subtraction(self, list_of_sensor_names, reference_sensor, inplace=True):
-        """Apply subtraction operation to a list of sensors.
+        """Subtract a reference from a list of sensors.
+
+        All pairs must meet the sampling requirements of
+        :meth:`subtraction_one_to_one`. If any pair is incompatible, all
+        selected sensors are left unchanged. In-place subtraction requires
+        distinct targets and excludes the reference from the target list.
         
         Parameters
         ----------
@@ -226,12 +291,8 @@ class SurfaceBasedExperiment:
         - self.ligand_conc_df
         """
 
-        list_of_sensor_names = if_string_to_list(list_of_sensor_names)
-
-        for sensor_name in list_of_sensor_names:
-            self.subtraction_one_to_one(sensor_name, reference_sensor, inplace=inplace)
-
-        return  None
+        names = if_string_to_list(list_of_sensor_names)
+        self._subtract_sensor_pairs([(name, reference_sensor) for name in names], inplace)
 
     def average(self, list_of_sensor_names, new_sensor_name='Average'):
         """Average the signals of the sensors in the list.
@@ -559,7 +620,9 @@ class SurfaceBasedExperiment:
     def subtraction_by_column(self,sensors_column_one,sensors_column_two,inplace=True):
         
         """Subtract a whole column of sensors from another column of sensors.
-        Useful when a screening experiment has been done
+        All pairs must meet the sampling requirements of
+        :meth:`subtraction_one_to_one`. If any pair is incompatible, both
+        columns are left unchanged.
 
         Parameters
         ----------
@@ -581,19 +644,10 @@ class SurfaceBasedExperiment:
         # Sort them in alphabetical order
         sensors_one.sort()
 
-        return_strings = []
-
-        # Apply subtraction for each sensor in column one with the corresponding sensor in column two
-        for sensor_name in sensors_one:
-
-            # Create the corresponding sensor name in column two
-            sensor_name_two = sensor_name.replace(str(sensors_column_one),str(sensors_column_two))
-
-            self.subtraction_one_to_one(sensor_name,sensor_name_two,inplace=inplace)
-
-            return_strings.append(f"Subtracted {sensor_name_two} from {sensor_name}")
-
-        return return_strings
+        pairs = [(name, name.replace(str(sensors_column_one), str(sensors_column_two)))
+                 for name in sensors_one]
+        self._subtract_sensor_pairs(pairs, inplace)
+        return [f"Subtracted {reference} from {name}" for name, reference in pairs]
 
     def assoc_inter_step_correction(self, sensor_names, inplace=True, new_names=False, npoints=4):
         """

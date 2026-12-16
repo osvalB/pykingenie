@@ -275,3 +275,26 @@ def test_empty_baseline_and_phase_boundary_membership(tmp_path):
     assert exp.df_steps.Start.tolist() == [-2, -2, 2]
     np.testing.assert_array_equal(exp.xs[0][1], [-1, 0, 1])
     np.testing.assert_array_equal(exp.xs[0][2], [2, 3, 4])
+
+
+@pytest.mark.parametrize("carterra", [False, True], ids=["spr", "carterra"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exported_independent_clocks_are_subtracted_per_phase(carterra, reverse):
+    if carterra:
+        exp = CarterraExperiment()
+        exp.read_csv(FIXTURES / "carterra_rows.csv", association_end=300, concentrations=[1., 2., 3.])
+    else:
+        exp = SprTextExperiment()
+        exp.read_file(FIXTURES / "paired_run.csv", association_end=300, concentration_unit="uM")
+    target, reference = (1, 0) if reverse else (0, 1)
+    exp.subtraction_one_to_one(exp.sensor_names[target], exp.sensor_names[reference], inplace=False)
+    for i, x in enumerate(exp.xs[target]):
+        np.testing.assert_array_equal(exp.xs[-1][i], x)
+        assert exp.ys[-1][i].shape == x.shape
+        if not x.size:
+            continue
+        xr, yr = exp.xs[reference][i], exp.ys[reference][i]
+        overlap = (x >= xr[0]) & (x <= xr[-1])
+        expected = exp.ys[target][i][overlap] - np.interp(x[overlap], xr, yr)
+        np.testing.assert_allclose(exp.ys[-1][i][overlap], expected, atol=1e-12)
+        assert np.isfinite(exp.ys[-1][i]).all()
