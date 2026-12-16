@@ -8,6 +8,7 @@ from plotly.subplots import make_subplots
 
 from .fit_results import _validate_plotted_fits
 from .processing import (
+    _has_kinetic_phase,
     _kinetic_group_names,
     _kinetic_trace_groups,
     subset_data,
@@ -517,7 +518,7 @@ def plot_association_dissociation(
     rolling_window=0.1,
     vertical_spacing=0.08):
     """
-    Plot association and dissociation traces for a KineticsAnalyzer experiment.
+    Plot association traces and any recorded dissociation phases for each sample.
 
     For a time-limited dissociation fit, the observations span the entire
     phase and the fitted line uses the prediction times within the limit.
@@ -652,10 +653,12 @@ def plot_association_dissociation(
                         row=row, col=col
                     )
 
-                # Dissociation
+                # Association-only experiments have no dissociation samples.
+                if not _has_kinetic_phase(time_disso, raw_curves_disso, fc_counter):
+                    continue
                 x_disso = np.array(time_disso[fc_counter])
                 y_disso = np.array(raw_curves_disso[fc_counter])
-                if smooth_curves_fit:
+                if smooth_curves_fit and x_disso.size > 1:
                     y_disso = median_filter(y_disso, x_disso, rolling_window)
                 x_disso = subset_data(x_disso, max_points_per_trace)
                 y_disso = subset_data(y_disso, max_points_per_trace)

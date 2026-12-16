@@ -360,6 +360,15 @@ def expand_parameter_list(parameter_lst, id_list):
     expanded_parameters = [parameter_lst[i] for i in id_list]
     return expanded_parameters
 
+def _has_kinetic_phase(times, signals, index):
+    """Check whether this trace has both time and response samples for a phase."""
+    return all(
+        values is not None and index < len(values)
+        and values[index] is not None and len(values[index]) > 0
+        for values in (times, signals)
+    )
+
+
 def _kinetic_trace_groups(fit):
     """Pair original trace indices with their doses in each Smax group.
 
