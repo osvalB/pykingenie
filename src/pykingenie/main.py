@@ -498,8 +498,11 @@ class KineticsAnalyzer:
                        for i in range(len(types) - 2)):
                     rows = df['Experiment'] == name
                     sck_sensor.loc[rows] = df.loc[rows, 'Sensor']
-        groups = pd.MultiIndex.from_arrays(
-            [df['SampleID'], df['Experiment'], df['Replicate'], sck_sensor])
+        keys = [df['SampleID'], df['Experiment'], df['Replicate'], sck_sensor]
+        # Multi-cycle simulations can have independent curves at several densities.
+        if 'Smax' in df:
+            keys.append(df['Smax'])
+        groups = pd.MultiIndex.from_arrays(keys)
         df['Smax_ID'] = groups.factorize()[0]
 
         # Move specified columns to the end
