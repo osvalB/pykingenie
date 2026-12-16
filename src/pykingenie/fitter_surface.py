@@ -3645,7 +3645,8 @@ class KineticsFitter(KineticsFitterGeneral):
             ``Injection_concentration_micromolar`` gives the injected dose in both
             phases. ``Trace`` is the one-based curve number within this fitter,
             matching post-fit QC. ``Cycle_ID`` is the fitter's cycle identifier
-            when available. ``ID`` is the Smax group name or an explicit trace name.
+            when available. A composite ID stays intact at every time point.
+            ``ID`` is the Smax group name or an explicit trace name.
             An unfitted series produces an empty fitted export.
         """
         raw = type == 'raw'
@@ -3669,6 +3670,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         frames = []
         for i, (name, dose) in enumerate(zip(names, self.lig_conc_lst, strict=True)):
+            cycle = self.cycle_id[i] if self.cycle_id is not None else None
             for phase, times, signals in phases:
                 if times is None or signals is None or signals[i] is None:
                     continue
@@ -3684,7 +3686,8 @@ class KineticsFitter(KineticsFitterGeneral):
                     'ID': name,
                     'Trace': i + 1,
                     'Injection_concentration_micromolar': dose,
-                    'Cycle_ID': self.cycle_id[i] if self.cycle_id is not None else None,
+                    # A tuple is one cycle label, even when its length matches the phase.
+                    'Cycle_ID': [cycle] * len(signal),
                 }))
 
         if not frames:

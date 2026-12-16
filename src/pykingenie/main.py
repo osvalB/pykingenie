@@ -1793,9 +1793,19 @@ class KineticsAnalyzer:
         Returns
         -------
         pandas.DataFrame
-            The combined data. Surface trace numbers restart for each fitting.
+            Surface exports include the analyzer's fitting name in ``Fitting``.
+            Use ``Fitting`` and ``Trace`` together to identify a curve because trace
+            numbers restart within each fitting. ``ID`` keeps the group or trace
+            name. Solution exports retain their original columns.
         """
-        frames = [self.fittings[name].create_export_df(type=type) for name in self.fittings_names]
+        frames = []
+        for name in self.fittings_names:
+            fit = self.fittings[name]
+            frame = fit.create_export_df(type=type)
+            if isinstance(fit, KineticsFitter):
+                frame['Fitting'] = name
+            frames.append(frame)
+
         # Empty exports from skipped fits can coerce numerical columns to object.
         populated = [frame for frame in frames if not frame.empty]
         if not populated:
