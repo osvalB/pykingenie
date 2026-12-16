@@ -561,6 +561,22 @@ def fit_steady_state_one_site(signal_lst, ligand_lst, initial_parameters,
     return global_fit_params, cov, fitted_values
 
 
+def _project_two_site_amplitudes(kd, signal_lst, doses, bounds):
+    """Minimize independent-site RSS at fixed Kd, with two bounded amplitudes per group."""
+    amplitudes = np.empty(2 * len(doses))
+    rss = 0.
+    for i, (c, signal) in enumerate(zip(doses, signal_lst, strict=True)):
+        theta = c / (c + kd)
+        design = np.column_stack((2 * theta * (1 - theta), theta**2))
+        group = slice(2 * i, 2 * i + 2)
+        result = lsq_linear(design, signal, bounds=bounds[:, group], method="bvls")
+        if not result.success:
+            raise RuntimeError(result.message)
+        amplitudes[group] = result.x
+        rss += 2 * result.cost
+    return rss, amplitudes
+
+
 def _two_site_profile_seed(signal_lst, ligand_lst, initial, lower, upper, minima):
     """Compare the minima of the noncooperative two-site RSS before the joint fit.
 
@@ -570,7 +586,7 @@ def _two_site_profile_seed(signal_lst, ligand_lst, initial, lower, upper, minima
     in the original parameter order.
     """
     doses = [np.asarray(c, dtype=float) for c in ligand_lst]
-    bounds = np.asarray([lower, upper], dtype=float)
+    bounds = np.asarray([lower[1:], upper[1:]], dtype=float)
     positive = np.concatenate(doses)
     positive = positive[np.isfinite(positive) & (positive > 0)]
     if not positive.size:
@@ -585,16 +601,8 @@ def _two_site_profile_seed(signal_lst, ligand_lst, initial, lower, upper, minima
     def project(log_kd):
         """Return RSS and the optimal bounded response terms at one Kd."""
         kd = np.clip(np.exp(log_kd), lower[0], upper[0])
-        params = [kd]
-        rss = 0.
-        for i, (c, signal) in enumerate(zip(doses, signal_lst)):
-            theta = c / (c + kd)
-            design = np.column_stack((2 * theta * (1 - theta), theta**2))
-            start = 1 + 2 * i
-            result = lsq_linear(design, signal, bounds=bounds[:, start:start + 2], method="bvls")
-            params.extend(result.x)
-            rss += 2 * result.cost
-        return rss, params
+        rss, amplitudes = _project_two_site_amplitudes(kd, signal_lst, doses, bounds)
+        return rss, [kd, *amplitudes]
 
     # The best basin can lie on either side of the initial Kd. Search the
     # full dose scale, including both bounds and the caller's starting value.
@@ -936,6 +944,8 @@ class _ProfileDiagnostic:
 
     def __init__(self):
         self.factors = []
+        self.regions = None
+        self.region_error = None
         self.both('invalid_reference', 'The profile needs more observations than fitted parameters.')
 
     def both(self, status, reason):
@@ -956,6 +966,31 @@ class _ProfileDiagnostic:
             self.side(1, 'not_evaluated', 'The lower search stopped this attempt.')
         elif self.status[0] == 'resolved':
             self.side(0, 'discarded', 'The upper search invalidated this crossing.')
+
+
+def _supported_kd_regions(trial, inside, limits):
+    """Split the outer limits only at confirmed above-threshold gaps between minima."""
+    def excess(log_kd):
+        return trial(log_kd)[0]
+
+    regions = []
+    lower, upper = limits
+    points = np.unique(np.log(inside))
+    for left, right in zip(points[:-1], points[1:]):
+        # Neighboring supported minima can belong to the same confidence region.
+        peak = minimize_scalar(lambda x: -excess(x), bounds=(left, right), method="bounded")
+        if not peak.success or not np.isfinite(peak.fun):
+            raise RuntimeError("Could not locate the RSS maximum between candidate minima.")
+        if peak.fun >= 0:
+            continue
+        end = brentq(excess, left, peak.x)
+        start = brentq(excess, peak.x, right)
+        if trial(end)[1] or trial(start)[1]:
+            return (), True
+        regions.append((lower, np.exp(end)))
+        lower = np.exp(start)
+    regions.append((lower, upper))
+    return tuple(regions), False
 
 
 def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, diagnostic=None, minima=()):
@@ -984,6 +1019,7 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
         restricted the reference fit.
     """
     diagnostic = diagnostic or _ProfileDiagnostic()
+    diagnostic.regions = diagnostic.region_error = None
     diagnostic.both('invalid_reference', 'The RSS threshold must be positive and finite.')
     limits = np.full(2, np.nan)
     if not np.isfinite(rss_desired) or rss_desired <= 0:
@@ -1051,6 +1087,13 @@ def _steady_state_profile_limits(profile_at, estimate, bounds, rss_desired, *, d
                 break
             inner = outer
 
+    if minima and np.all(np.isfinite(limits)):
+        try:
+            diagnostic.regions, amplitude_blocked = _supported_kd_regions(trial, inside, limits)
+            if amplitude_blocked:
+                diagnostic.region_error = 'A response amplitude reached a bound at an inner crossing.'
+        except (RuntimeError, ValueError) as error:
+            diagnostic.region_error = str(error)
     return limits, amplitude_blocked
 
 
@@ -1211,6 +1254,9 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
     observed = concat_signal_lst(signal_lst)
     kwargs = dict(signal_lst=signal_lst, ligand_lst=ligand_lst, **fit_options)
     intervals = {}
+    independent = fit_model is fit_steady_state_two_site and not fit_options.get("fit_sigma")
+    if independent:
+        doses = [np.asarray(c, dtype=float) for c in ligand_lst]
 
     for index, name in enumerate(profile_names):
         diagnostic = _ProfileDiagnostic()
@@ -1233,7 +1279,7 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
 
                 minima = []
                 reference_options = dict(kwargs)
-                if fit_model is fit_steady_state_two_site and not fit_options.get("fit_sigma"):
+                if independent:
                     reference_options["_profile_minima"] = minima
                 try:
                     best, _, fitted = fit_model(initial_parameters=np.clip(start, lower, upper),
@@ -1247,6 +1293,8 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                 rss_best = get_rss(observed, concat_signal_lst(fitted))
                 target = rss_p(rss_best, observed.size, len(params), 0.05)
                 free_lower, free_upper = lower[free], upper[free]
+                if independent:
+                    amplitude_bounds = np.asarray([free_lower, free_upper])
                 refits = {best[index]: (rss_best, best[free])}
 
                 def profile_at(value):
@@ -1264,7 +1312,9 @@ def _steady_state_asymmetric_ci95(fit_model, signal_lst, ligand_lst, params, low
                     amplitude_at_bound : bool
                         Whether any refitted amplitude is at a bound.
                     """
-                    if value not in refits:
+                    if independent and value not in refits:
+                        refits[value] = _project_two_site_amplitudes(value, signal_lst, doses, amplitude_bounds)
+                    elif value not in refits:
                         nearest = min(refits, key=lambda tried: abs(np.log(tried) - np.log(value)))
                         fitted_params, _, predictions = fit_model(
                             initial_parameters=np.clip(refits[nearest][1], free_lower, free_upper),

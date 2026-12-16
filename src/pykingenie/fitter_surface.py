@@ -172,6 +172,10 @@ def _ci95_details(diagnostics, intervals, labels=None):
             'Lower reason': diagnostic.reason[0], 'Upper reason': diagnostic.reason[1],
             'Bound factors': tuple(diagnostic.factors),
         })
+        if diagnostic.regions is not None:
+            rows[-1]['95% CI regions'] = diagnostic.regions
+        if diagnostic.region_error is not None:
+            rows[-1]['Region error'] = diagnostic.region_error
     return pd.DataFrame(rows)
 
 
@@ -1023,7 +1027,8 @@ class KineticsFitter(KineticsFitterGeneral):
             ``sigma_min95`` and ``sigma_max95``. Unresolved endpoints are NaN.
             For independent sites, if several distinct Kd regions meet the RSS
             threshold, the two reported limits span all detected regions. Values
-            between regions may exceed the threshold.
+            between regions may exceed the threshold. See ``95% CI regions``
+            in ``df_fit_ci95_details`` for the supported ranges.
 
             The fitted Kd and sigma values are available in ``Kd_ss`` and
             ``sigma_ss``, respectively. ``Smax_upper_bound_factor`` records the

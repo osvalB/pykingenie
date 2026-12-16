@@ -531,6 +531,14 @@ The columns ``95% CI lower`` and ``95% CI upper`` repeat the reported limits.
 Check ``Lower status``, ``Upper status`` and the corresponding reason columns
 to interpret a missing limit.
 
+For independent two-site equilibrium fits, the two amplitudes in each
+group are solved by bounded linear least squares at each trial Kd.
+When both outer endpoints resolve, inspect ``95% CI regions`` for the
+individual supported ranges. Values in a gap exceed the RSS cutoff.
+Multiple disconnected ranges give a precision warning even when the
+overall width is small. An existing failure still takes precedence.
+A failed search for an inner crossing is recorded in ``Region error``.
+
 * ``resolved`` means the profile crossed the RSS threshold.
 * ``target_not_reached`` means the search reached the allowed range without
   a usable threshold crossing.

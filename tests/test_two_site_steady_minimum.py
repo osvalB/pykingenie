@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from pykingenie import KineticsFitter
+from pykingenie import KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import fit_steady_state_two_site
 
 
@@ -40,14 +40,15 @@ def test_shared_kd_uses_each_groups_bounded_response_and_handles_blanks():
         assert cov.shape == (5, 5)
 
 
-def test_kd_interval_encloses_both_supported_regions():
+@pytest.mark.parametrize("scale", [1., .01, 1e-4, 1e-6])
+def test_kd_interval_encloses_both_supported_regions(scale):
     """Two narrow supported Kd regions are separated by an unsupported gap."""
     c = np.array([.01, .03, .1, .3, 1., 3., 10., 30.])
     theta = c / (c + 10.)
     y = 76 * theta * (1 - theta) + 100 * theta**2
     y += np.random.default_rng(482).normal(0, .01, len(c))
     time = np.arange(51.)
-    fit = KineticsFitter([time] * len(c), [np.full_like(time, value) for value in y], c.tolist())
+    fit = KineticsFitter([time] * len(c), [np.full_like(time, value * scale) for value in y], c.tolist())
     fit.steady_state_excluded = [6]
     fit.fit_steady_state_two_site()
 
@@ -56,3 +57,24 @@ def test_kd_interval_encloses_both_supported_regions():
     assert fit.Kd_ss == pytest.approx(17.895264, rel=1e-5)
     np.testing.assert_allclose(fit.fit_params_ss[['Kd_min95', 'Kd_max95']].iloc[0],
                                [9.923181, 18.286621], rtol=1e-5)
+
+    regions = fit.df_fit_ci95_details.at[0, '95% CI regions']
+    np.testing.assert_allclose(regions, [[9.923181, 10.185051], [17.496034, 18.286621]], rtol=1e-6)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'sample')
+    result = analyzer.check_rss_precision()['sample']
+    assert result['flag'] == 'warn'
+    assert 'disconnected' in result['reasons'][0]
+    assert analyzer.check_rss_precision(rss_width_warn=1.1, rss_width_fail=1.5)['sample']['flag'] == 'fail'
+
+
+def test_competing_minima_below_a_shared_cutoff_need_no_gap_warning():
+    from pykingenie.utils.fitting_surface import _ProfileDiagnostic, _steady_state_profile_limits
+
+    diagnostic = _ProfileDiagnostic()
+    limits, blocked = _steady_state_profile_limits(
+        lambda kd: ((kd - 1)**2 * (kd - 2)**2, False), 1., (.1, 5.), .1,
+        diagnostic=diagnostic, minima=[(0., 1.), (0., 2.)])
+    assert not blocked
+    assert diagnostic.regions == (tuple(limits),)
+    assert limits[0] < 1. < 2. < limits[1]
