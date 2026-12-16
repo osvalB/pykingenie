@@ -458,6 +458,24 @@ linked injections. Repeated independent curves at the same dose and exposure
 time give the same endpoint. Use a dissociation-only fit to estimate k_off
 when the data cannot separate Kd from Smax.
 
+Each fit and refit also checks that the retained samples constrain both
+rates after accounting for Smax and any fitted start times. For example,
+one retained wash sample at each of two doses cannot determine three
+unknowns (Kd, k_off and shared Smax). With a fitted start time, even
+two complete washes can leave Kd undetermined when neither association
+is retained. This design check uses the model derivatives at representative
+rates. For free t0, an earlier onset can make the first observation
+informative. Each fit and leave-one-out refit repeats the check at the
+fitted start times before saving the result. Samples at or before onset
+remain at the initial response. A delayed start can therefore leave too
+few informative observations even if a check at zero would pass.
+If an earlier start restores the missing information, the fit still
+fails when the rank-deficient alternative is within the 95% RSS cutoff.
+This prevents a small fluctuation at the first sample from resolving
+an otherwise ambiguous design. With no residual degrees of freedom,
+the earlier start must strictly improve RSS.
+Precision of the fitted estimates is assessed separately.
+
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
 can also constrain the off-rate when the model carries the response across

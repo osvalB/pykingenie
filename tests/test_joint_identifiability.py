@@ -158,3 +158,91 @@ def test_sck_carryover_with_shared_scale_keeps_repeated_endpoints_informative():
     fitter = series([0.3] * 3, gap=90, trim_time=61, linked=True)
     fitter.fit_one_site_assoc_and_disso(shared_smax=True)
     np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=1e-4)
+
+
+@pytest.mark.parametrize("noise", [0., .01])
+def test_two_endpoint_conditions_cannot_constrain_both_rates_and_amplitude(noise):
+    """Duplicate doses add precision, but no independent decay measurement."""
+    fitter = series([.1, .1, 1., 1.], gap=61, trim_time=61)
+    rng = np.random.default_rng(42)
+    for signal in fitter.disso_lst:
+        signal += rng.normal(0., noise, size=signal.size)
+    with pytest.raises(ValueError, match="both Kd and k_off"):
+        fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+
+
+def test_free_start_time_requires_more_than_two_wash_amplitudes():
+    """A long wash estimates k_off but cannot fix the start of association."""
+    fitter = series([.1, 1.], gap=180, trim_time=61)
+    with pytest.raises(ValueError, match="start times"):
+        fitter.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    np.testing.assert_allclose(fitter.params, [KD, KOFF, SMAX], rtol=1e-4)
+
+
+def test_joint_rank_checked_again_after_each_omission():
+    """Three doses support free t0 while each two-dose subset does not."""
+    fitter = series([.1, .3, 1.], gap=180, trim_time=61)
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False, calc_loo=True)
+    assert fitter.params is not None
+    assert fitter.Kd_loo == fitter.k_off_loo == []
+
+
+def _onset_series(times, shift, doses=(1.,)):
+    from pykingenie import KineticsFitter
+    assoc, disso = [], []
+    wash = np.linspace(0., 90., 31)
+    for dose, t in zip(doses, times):
+        elapsed = np.maximum(t - shift, 0.)
+        y = SMAX * dose / (dose + KD) * (1 - np.exp(-KOFF * (1 + dose / KD) * elapsed))
+        assoc.append(y)
+        disso.append(y[-1] * np.exp(-KOFF * wash))
+    return KineticsFitter(times, assoc, list(doses), [t[-1] + wash for t in times], disso)
+
+
+@pytest.mark.parametrize("kd0", [.06, .6, 1., 6.])
+def test_pre_onset_sample_does_not_identify_the_rates_at_the_fitted_delay(kd0):
+    fit = _onset_series([np.array([0., .02, 10., 20.])], .20)
+    fit.Kd_ss = kd0
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'sample')
+    with pytest.warns(UserWarning, match="both Kd and k_off"):
+        result = analyzer.submit_kinetics_fitting(
+            shared_smax=True, fixed_t0=False, compute_k_obs=False, force=True)
+    assert result == ([], [fit])
+    assert not fit.fit_results and fit.params is None and not analyzer.postfit_qc_results
+
+
+@pytest.mark.parametrize("kd0", [.06, .6, 1., 6.])
+def test_early_onset_can_make_first_observation_informative(kd0):
+    fit = _onset_series([np.array([0., 30., 60.])], -.20)
+    fit.Kd_ss = kd0
+    fit.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False)
+    np.testing.assert_allclose(fit.params, [KD, KOFF, -.2, SMAX], rtol=1e-5)
+
+
+@pytest.mark.parametrize("shift", [0., .20])
+@pytest.mark.parametrize("noise", [0., 1e-5])
+def test_sparse_three_samples_cannot_resolve_nonnegative_start(shift, noise):
+    fit = _onset_series([np.array([0., 30., 60.])], shift)
+    rng = np.random.default_rng(14)
+    for signal in fit.assoc_lst + fit.disso_lst:
+        signal += rng.normal(0., noise, len(signal))
+    with pytest.raises(ValueError, match="both Kd and k_off"):
+        fit.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False)
+
+
+def test_free_onset_is_rechecked_after_each_omission():
+    fit = _onset_series([np.array([0., .02, 10., 20.]), np.linspace(0., 20., 81)],
+                        .2, doses=(1., .3))
+    fit.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False, calc_loo=True)
+    np.testing.assert_allclose(fit.params, [KD, KOFF, .2, SMAX], rtol=1e-5)
+    np.testing.assert_allclose(fit.Kd_loo, [KD], rtol=1e-5)
+    assert fit.df_fit_loo.isna().all(axis=None)
+
+
+def test_earlier_retry_recovers_supported_fit_after_a_degenerate_delay():
+    fit = _onset_series([np.array([0., .02, 3., 6.])], 0.)
+    fit.Kd_ss = .06
+    fit.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=False)
+    np.testing.assert_allclose(fit.params, [KD, KOFF, 0., SMAX], atol=1e-6)

@@ -1780,6 +1780,38 @@ def _check_joint_affinity(concentrations, times, groups, initial_states):
     )
 
 
+def _check_joint_rate_rank(jacobian, concentrations, times, shifts, n_params):
+    """Require two rate directions after accounting for fitted Smax and t0.
+
+    A single post-switch sample need not identify a decay, and an unknown
+    start time can absorb a change in affinity. Probe the actual retained
+    design with the analytical Jacobian, including linked starting states.
+    Use representative rates independent of the optimizer seed so that a
+    saturated starting guess cannot rule out an informative experiment.
+    """
+    dose_scale = max(concentrations)
+    time_scale = max(t[-1] for t in times)
+    probe = np.ones(n_params)
+    probe[2:2 + len(shifts)] = shifts
+    # Retry at another point to avoid a coincidental dependence (for
+    # instance, a nonzero initial response equal to a trial equilibrium).
+    for factor in (1., 0.4):
+        probe[:2] = dose_scale * factor, factor / time_scale
+        jac = jacobian(1, *probe)
+        # Normalize nonempty columns to make the test independent of units.
+        norms = np.linalg.norm(jac, axis=0)
+        jac /= np.where(norms > 0, norms, 1.)
+        nuisance = np.linalg.matrix_rank(jac[:, 2:], tol=1e-10)
+        if np.linalg.matrix_rank(jac, tol=1e-10) == nuisance + 2:
+            return
+
+    raise _UnidentifiableAssociation(
+        "The retained observations cannot distinguish both Kd and k_off "
+        "from Smax and any fitted start times. Retain more distinct samples "
+        "or fix t0 if its value is known."
+    )
+
+
 def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
                                  disso_signal_lst, disso_time_lst,
                                  initial_parameters, low_bounds, high_bounds,
@@ -2041,7 +2073,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     mask = _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst])
-    if not (_seed_only or fixed_Kd or fixed_koff):
+    jac_points = _jac_points(jac_fx, mask)
+    check_rates = not (_seed_only or fixed_Kd or fixed_koff)
+    if check_rates:
         # A sample at the switch measures the association endpoint. Only
         # later samples can add a direct dissociation constraint.
         retained_assoc = []
@@ -2071,14 +2105,62 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             _check_association_doses(analyte_conc_lst, retained_assoc, None, links, dissociation_end, groups)
 
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
-
-    # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
     smax_start = start + n_t0s
-    global_fit_params, cov = curve_fit_log_scale(
-        fit_fx_points, 1, signal_points, p0=initial_parameters, bounds=(low_bounds, high_bounds),
-        jac=_jac_points(jac_fx, mask),
-        local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
-    )
+    t0_slice = slice(start, smax_start)
+
+    def solve(seed):
+        return curve_fit_log_scale(
+            fit_fx_points, 1, signal_points, p0=seed, bounds=(low_bounds, high_bounds),
+            jac=jac_points,
+            local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
+        )
+
+    def check_timing(shifts):
+        _check_joint_rate_rank(jac_points, analyte_conc_lst, t_rel_assoc, shifts, len(initial_parameters))
+
+    def check_solution(params):
+        # Treat roundoff at a sample time like the flat side of onset.
+        # The fitted parameters and the optimizer Jacobian are unchanged.
+        shifts = params[t0_slice].copy()
+        for group, times in zip(smax_idx, t_rel_assoc):
+            near = times[np.abs(times - shifts[group]) <= 1e-7]
+            if near.size:
+                shifts[group] = max(shifts[group], near.max())
+        check_timing(shifts)
+
+    if not check_rates or not n_t0s:
+        if check_rates:
+            check_timing(())
+        global_fit_params, cov = solve(initial_parameters)
+    else:
+        lower = np.asarray(low_bounds[t0_slice])
+        baseline = np.clip(np.zeros(n_t0s), lower, high_bounds[t0_slice])
+        # At zero onset a sample at t=0 carries no rate information. A
+        # fitted delay can also remove a point that was informative at zero.
+        rejected = None
+        try:
+            check_timing(baseline)
+            global_fit_params, cov = solve(initial_parameters)
+            rejected = global_fit_params
+            check_solution(global_fit_params)
+        except _UnidentifiableAssociation:
+            seed = initial_parameters if rejected is None else rejected
+            earlier = np.array(seed, dtype=float, copy=True)
+            earlier[t0_slice] = (lower + baseline) / 2
+            check_timing(earlier[t0_slice])
+            global_fit_params, cov = solve(earlier)
+            check_solution(global_fit_params)
+            # An equally good rank-deficient solution still leaves the rates
+            # ambiguous. This also prevents noise at t=0 alone from making
+            # a slightly negative onset appear to resolve a sparse design.
+            if rejected is None:
+                rejected = global_fit_params.copy()
+                rejected[t0_slice] = baseline
+            rss = get_rss(signal_points, fit_fx_points(1, *global_fit_params))
+            alternative = get_rss(signal_points, fit_fx_points(1, *rejected))
+            n, p = signal_points.size, len(global_fit_params)
+            if alternative <= (rss_p(rss, n, p, .05) if n > p else rss):
+                raise
 
     predicted_curve = fit_fx(1, *global_fit_params)
 
