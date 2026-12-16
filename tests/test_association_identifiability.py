@@ -278,6 +278,10 @@ def test_loo_omits_single_dose_folds_and_preserves_full_fit(shared):
     assert two.Kd_loo == two.k_off_loo == []
     assert np.isnan([two.Kd_loo_mean, two.Kd_loo_std, two.k_off_loo_mean, two.k_off_loo_std]).all()
     assert two.df_fit_loo.isna().all().all()
+    details = two.df_fit_loo_details
+    assert details["Status"].tolist() == ["insufficient_information"] * 2
+    assert details["Reason"].str.contains("two distinct positive").all()
+    assert np.isnan(details[two.df_fit_loo.columns].to_numpy()).all()
     assert two.fit_results["one_site_association"]["df_fit_loo"].isna().all().all()
     np.testing.assert_allclose(repeated.Kd_loo, [KD, KD])
     np.testing.assert_allclose(repeated.k_off_loo, [KOFF, KOFF])
@@ -291,6 +295,12 @@ def test_same_dose_sck_uses_decay_unless_the_link_is_broken(shared):
     np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
     # Omitting the middle injection restarts the last one. Only omitting
     # either end leaves a connected pair with an intervening dissociation.
+    details = fitter.df_fit_loo_details
+    assert details["Trace"].tolist() == [1, 2, 3]
+    assert details["Cycle_ID"].tolist() == [1, 1, 1]
+    assert details["Status"].tolist() == ["success", "insufficient_information", "success"]
+    np.testing.assert_allclose(details["Kd [µM]"], [KD, np.nan, KD])
+    assert fitter.fit_results["one_site_association"]["df_fit_loo_details"].equals(details)
     np.testing.assert_allclose(fitter.Kd_loo, [KD, KD])
     np.testing.assert_allclose(fitter.k_off_loo, [KOFF, KOFF])
 

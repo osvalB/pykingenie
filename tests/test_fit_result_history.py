@@ -191,14 +191,19 @@ def test_diagnostics_are_saved_and_do_not_leak_to_next_model(fitter):
     fitter.calculate_ci95()
     saved = fitter.fit_results[ONE_SITE]
     pd.testing.assert_frame_equal(saved['df_fit_loo'], fitter.df_fit_loo)
+    pd.testing.assert_frame_equal(saved['df_fit_loo_details'], fitter.df_fit_loo_details)
     pd.testing.assert_frame_equal(saved['fit_params_kinetics_ci95'],
                                   fitter.fit_params_kinetics_ci95)
 
     fitter.fit_one_site_dissociation()
     assert 'df_fit_loo' not in fitter.fit_results['one_site_dissociation']
+    assert not hasattr(fitter, 'df_fit_loo_details')
     assert fitter.fit_params_kinetics_ci95 is None
     fitter.restore_fit_result(ONE_SITE)
     pd.testing.assert_frame_equal(fitter.df_fit_loo, saved['df_fit_loo'])
+    pd.testing.assert_frame_equal(fitter.df_fit_loo_details, saved['df_fit_loo_details'])
+    fitter.df_fit_loo_details.at[0, 'Trace'] = 99
+    assert fitter.fit_results[ONE_SITE]['df_fit_loo_details'].at[0, 'Trace'] == 1
 
 
 def test_clear_keeps_history_and_missing_restore_does_not_modify_active(fitter):

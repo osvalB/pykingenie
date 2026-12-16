@@ -122,7 +122,7 @@ class KineticsFitterGeneral:
         'heterogeneous_ligand_grid_search', 'best_Kd1_grid', 'best_Kd2_grid',
         'k_obs', 'k_obs_per_prot', 'k_obs_1', 'k_obs_2',
         'k_obs_1_err', 'k_obs_2_err', 'k_obs_1_per_prot', 'k_obs_2_per_prot',
-        'df_fit_loo', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
+        'df_fit_loo', 'df_fit_loo_details', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
     ) + tuple(
         f'{name}_loo{suffix}'
         for name in (

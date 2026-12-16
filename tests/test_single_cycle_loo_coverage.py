@@ -116,6 +116,10 @@ def test_single_cycle_loo_covers_true_parameters(case):
     successful, failed = analyzer.submit_kinetics_fitting(shared_smax=True, **spec['fit'])
     assert successful == [fitter] and not failed
     fitter.calc_leave_one_out_errors()
+    details = fitter.df_fit_loo_details
+    assert details["Trace"].tolist() == [1, 2, 3, 4, 5]
+    assert details["Status"].eq("success").all()
+    assert details["Injection_concentration_micromolar"].tolist() == CONCENTRATIONS
     fitted_parameters = fitter.fit_params_kinetics.iloc[0]
 
     for label, truth in spec['expected'].items():
@@ -129,6 +133,7 @@ def test_single_cycle_loo_covers_true_parameters(case):
             name = LOO_NAMES[label]
             estimates = getattr(fitter, f'{name}_loo')
             assert len(estimates) == len(CONCENTRATIONS), label
+            np.testing.assert_array_equal(details[label], estimates)
             np.testing.assert_allclose(estimates, truth, rtol=tolerance, err_msg=label)
             mean = getattr(fitter, f'{name}_loo_mean')
             sd = getattr(fitter, f'{name}_loo_std')
