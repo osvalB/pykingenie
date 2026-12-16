@@ -684,9 +684,10 @@ class SurfaceBasedExperiment:
         - self.sensor_names
         - self.ligand_conc_df
         
-        Each offset uses only finite responses among the last ``npoints``
+        Each offset uses finite time-response pairs among the last ``npoints``
         association samples and the first ``npoints`` dissociation samples.
-        If either window has no finite samples at any transition, a warning
+        If a wash has no preceding association, samples have mismatched
+        clocks, or either window has no finite pairs, a warning
         identifies the sensor and step. The sensor is left unchanged and no
         copy is added. Other selected sensors are still processed.
         """
@@ -771,9 +772,10 @@ class SurfaceBasedExperiment:
         - self.sensor_names
         - self.ligand_conc_df
         
-        Each offset uses only finite responses among the last ``npoints``
+        Each offset uses finite time-response pairs among the last ``npoints``
         association samples and the first ``npoints`` dissociation samples.
-        If either window has no finite samples at any transition, a warning
+        If a wash has no preceding association, samples have mismatched
+        clocks, or either window has no finite pairs, a warning
         identifies the sensor and step. The sensor is left unchanged and no
         copy is added. Other selected sensors are still processed.
         """
@@ -830,13 +832,27 @@ class SurfaceBasedExperiment:
 
     def _transition_offsets(self, sensor, dissociation_steps, npoints):
         """Compute every dissociation-minus-association offset before changing a sensor."""
-        signals = self.ys[sensor]
+        signals, times = self.ys[sensor], self.xs[sensor]
         offsets = {}
         for step in dissociation_steps:
+            if step == 0 or self.df_steps["Type"].iloc[step - 1] != "ASSOC":
+                warnings.warn(
+                    f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "
+                    "because it has no preceding association.",
+                    stacklevel=3,
+                )
+                return None
+            if any(np.shape(times[i]) != np.shape(signals[i]) for i in (step - 1, step)):
+                warnings.warn(
+                    f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "
+                    "because timestamps and responses have different lengths.",
+                    stacklevel=3,
+                )
+                return None
             end = np.asarray(signals[step - 1][-npoints:])
             start = np.asarray(signals[step][:npoints])
-            end = end[np.isfinite(end)]
-            start = start[np.isfinite(start)]
+            end = end[np.isfinite(times[step - 1][-npoints:]) & np.isfinite(end)]
+            start = start[np.isfinite(times[step][:npoints]) & np.isfinite(start)]
             if not end.size or not start.size:
                 warnings.warn(
                     f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "

@@ -99,3 +99,41 @@ def test_other_selected_sensors_still_align(method, step, inplace):
     assert exp.sensor_names[-1] in exp.ligand_conc_df.Sensor.values
     assert not np.array_equal(exp.ys[-1][step], before.ys[1][step])
     np.testing.assert_allclose(np.mean(exp.ys[-1][3][-3:]), np.mean(exp.ys[-1][4][:3]))
+
+@pytest.mark.parametrize("method", ["align_dissociation", "assoc_inter_step_correction"])
+def test_invalid_clocks_cannot_contribute_to_transition_offset(method):
+    exp = load(concentrations=concs)
+    exp.xs[0][-2][-1] = np.nan
+    exp.xs[0][-1][0] = np.inf
+    exp.ys[0][-2][-3:] = [3., 5., -100.]
+    exp.ys[0][-1][:3] = [100., 6., 8.]
+    assoc, wash = deepcopy(exp.ys[0][-2:])
+    getattr(exp, method)("A1", npoints=3)
+    if method == "align_dissociation":
+        wash -= 3.
+    else:
+        assoc += 3.
+    np.testing.assert_array_equal(exp.ys[0][-2], assoc)
+    np.testing.assert_array_equal(exp.ys[0][-1], wash)
+
+
+@pytest.mark.parametrize("method", ["align_dissociation", "assoc_inter_step_correction"])
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("invalid", ["first", "baseline", "no timestamps", "unpaired"])
+def test_invalid_transition_leaves_sensor_untouched(method, inplace, invalid):
+    exp = load(concentrations=concs)
+    if invalid == "first":
+        exp.df_steps.loc[0, "Type"] = "DISASSOC"
+    elif invalid == "baseline":
+        exp.df_steps.loc[len(exp.df_steps) - 2, "Type"] = "BASELINE"
+    elif invalid == "unpaired":
+        exp.xs[0][-1] = exp.xs[0][-1][1:]
+    else:
+        exp.xs[0][-1][:3] = np.nan
+    before = deepcopy(exp)
+    with pytest.warns(UserWarning, match="A1.*step"):
+        getattr(exp, method)("A1", inplace=inplace, new_names=True, npoints=3)
+    assert exp.sensor_names == before.sensor_names
+    pd.testing.assert_frame_equal(exp.ligand_conc_df, before.ligand_conc_df)
+    for y, original in zip(exp.ys[0], before.ys[0], strict=True):
+        np.testing.assert_array_equal(y, original)
