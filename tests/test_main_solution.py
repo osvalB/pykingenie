@@ -81,6 +81,7 @@ def test_export_data():
         export_df = pyKinetics.create_export_df(type)
 
         assert isinstance(export_df, pd.DataFrame), "Exporting results should be a dataframe."
+        assert "Fitting" not in export_df.columns
 
         for word in ["Time","Signal","Ligand_concentration_micromolar","Protein_concentration_micromolar"]:
 
