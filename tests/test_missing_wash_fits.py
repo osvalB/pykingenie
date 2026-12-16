@@ -83,9 +83,15 @@ def test_recorded_adjacency_cannot_supply_missing_wash_duration():
 
 @pytest.mark.parametrize("missing", ["time", "signal"])
 @pytest.mark.parametrize("shared,trim,delay", [(True, 0., 1.), (False, 2., 3.)])
-def test_delayed_association_after_incomplete_wash(missing, shared, trim, delay):
-    """Only a state propagated from the switch still needs the sampling delay."""
+@pytest.mark.parametrize("first_delay", [0., 1.])
+def test_delayed_association_after_incomplete_wash(missing, shared, trim, delay, first_delay):
+    """Apply sampling delays to empty and propagated starts, never to a restart."""
     fit, index = incomplete_series(missing, trim)
+    if first_delay:
+        keep = fit.time_assoc_lst[0] >= first_delay
+        fit.time_assoc_lst[0] = fit.time_assoc_lst[0][keep]
+        fit.assoc_lst[0] = fit.assoc_lst[0][keep]
+        fit.association_delays = (first_delay, 0., 0., 0.)
     # Drop early readings, leaving the physical switch and later washes intact.
     trace = index + 1
     t = fit.time_assoc_lst[trace]

@@ -480,7 +480,8 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
     smax_idx = [0, 0, 0]
     n_smax = 1 if shared_smax else 3
     p = ([] if fixed == 'Kd' else [0.12]) + ([] if fixed == 'koff' else [0.012])
-    p += [] if fixed_t0 else [0.5]
+    # Central differences require a smooth point away from the onset clamp.
+    p += [] if fixed_t0 else [0.2]
     p += [1.8 + 0.1 * k for k in range(n_smax)]
     low = [x / 10 if x > 0 else -5 for x in p]
     high = [x * 10 for x in p]
@@ -495,6 +496,15 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
 
     if fit_start:
         p += [0.27]
+    if not fixed_t0 and phase_switches and not fit_start:
+        # At the kink, use the derivative from the clamped side (later onset).
+        column = 2 - int(fixed is not None)
+        onset = p.copy()
+        onset[column] = 0.5
+        later = onset.copy()
+        later[column] += 1e-7
+        assert captured['f'](1, *later)[0] == captured['f'](1, *onset)[0]
+        assert captured['jac'](1, *onset)[0, column] == 0.
     analytic = captured['jac'](1, *p)
     numeric = _numeric_jacobian(captured['f'], p)
     np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)

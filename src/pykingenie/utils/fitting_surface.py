@@ -1697,6 +1697,7 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     chained = [False] * len(time_lst)
     s0_guesses = [0.0] * len(time_lst)
     guess_s0_at = frozenset(_trace_indices(guess_s0_at))
+    restarts = set(guess_s0_at).union(_trace_indices(fit_initial_state_at))
     if cycle_id is not None and disso_time_lst is None:
         raise ValueError("disso_time_lst is required for cycle-aware association fitting.")
     if disso_time_lst is not None:
@@ -1707,15 +1708,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             fit_initial_state_at=fit_initial_state_at,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
         for i, empty in enumerate(starts_empty):
-            if i in guess_s0_at or i in _trace_indices(fit_initial_state_at):
+            if i in restarts:
                 chained[i] = False
             elif empty:
                 s0_guesses[i] = 0.0
+            elif not chained[i]:
+                # Without a wash clock the estimate already refers to the first reading.
+                restarts.add(i)
     tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst), association_delays)
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
     # A fitted or extrapolated restart refers to the first sample.
     # Empty starts and propagated states include the pre-sample delay.
-    restarts = guess_s0_at.union(_trace_indices(fit_initial_state_at))
     time_lst = [np.array(t) - np.min(t) + (0. if i in restarts else heads[i])
                 for i, t in enumerate(time_lst)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
