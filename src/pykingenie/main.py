@@ -20,7 +20,7 @@ from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
-    inter_step_jumps, kinetics_fit_errors, loo_robustness, plateau_saturation,
+    inter_step_jumps, kinetics_fit_errors, loo_robustness, plateau_saturation, rss_precision,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -118,7 +118,7 @@ class KineticsAnalyzer:
             with the default settings. Pass False to disable post-fit QC.
         posterror_qc : PostErrorQCConfig, bool, or None, optional
             Settings for checks of calculated uncertainty. False disables these
-            checks. The analyzer never starts LOO refits to run a check.
+            checks. Both reuse existing LOO estimates or RSS profiles.
 
         Attributes
         ----------
@@ -242,7 +242,7 @@ class KineticsAnalyzer:
         """Update uncertainty checks without changing any fit or post-fit verdict.
 
         Pass a PostErrorQCConfig, True for defaults, or False to disable checks.
-        Keyword overrides such as ``loo_cv_warn=35`` use percentage units.
+        LOO thresholds use percentages and RSS interval widths use fold ratios.
         """
         self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
         return self._posterror_qc
@@ -1557,6 +1557,47 @@ class KineticsAnalyzer:
             )
 
         return None
+
+    def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):
+        """Assess recorded RSS profile intervals for active surface fits.
+
+        Steady-state fits already include profiles. For kinetics, first call
+        ``calculate_asymmetric_error()``. This check never launches refits.
+
+        Parameters
+        ----------
+        rss_width_warn, rss_width_fail : float, optional
+            Per-call overrides for the inclusive warning and failure thresholds
+            on the upper/lower 95% confidence limit ratio. Defaults are 5 and 25.
+
+        Returns
+        -------
+        dict of str to dict
+            Each active surface fit has a flag, reasons and a ``parameters``
+            table with the fitted value, role, limits, endpoint statuses, width
+            and verdict. An unreached target on either side fails the parameter.
+            A usable interval must contain the positive, finite fitted value
+            within a relative tolerance of 1e-6, otherwise the parameter fails.
+            Numerical failures, unusable limits and missing profiles give a
+            warning. A secondary failure contributes only a warning to the fit.
+            Disabled post-error QC returns an empty dictionary.
+        """
+        if self.posterror_qc is False:
+            return {}
+        config = replace(
+            self.posterror_qc,
+            rss_width_warn=self.posterror_qc.rss_width_warn if rss_width_warn is None else rss_width_warn,
+            rss_width_fail=self.posterror_qc.rss_width_fail if rss_width_fail is None else rss_width_fail,
+        )
+        results = {}
+        for name, fit in self.fittings.items():
+            if not isinstance(fit, KineticsFitter):
+                continue
+            if fit.fit_params_kinetics is None and fit.fit_params_ss is None:
+                continue
+            self._validate_surface_result(name)
+            results[name] = rss_precision(fit, config)
+        return results
 
     def _validate_surface_result(self, name):
         """Check a recorded surface result and identify the sample if its inputs changed."""

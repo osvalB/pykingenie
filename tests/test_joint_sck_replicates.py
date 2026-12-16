@@ -372,6 +372,11 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
     ci = fitter.fit_params_kinetics_ci95
     details = fitter.df_fit_ci95_details
     assert details[ci.columns].equals(ci)
+    n_trials = len(trials)
+    precision = analyzer.check_rss_precision()["sample"]["parameters"]
+    assert len(trials) == n_trials
+    eligible = ci[~ci["Parameter"].isin(["fraction_site1", "Signal ratio (AL/ALint)"])]
+    assert precision[ci.columns].equals(eligible.reset_index(drop=True))
     for side in ("Lower", "Upper"):
         resolved = details[f"{side} status"].eq("resolved")
         assert resolved.equals(ci[f"95% CI {side.lower()}"].notna())
