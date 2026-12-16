@@ -6,6 +6,7 @@ import pandas as pd
 import plotly.graph_objs as go
 from plotly.subplots import make_subplots
 
+from .fit_results import _validate_plotted_fits
 from .processing import (
     _kinetic_group_names,
     _kinetic_trace_groups,
@@ -390,6 +391,8 @@ def plot_steady_state(pyKinetics,
         fitted curves when enabled and available.
     """
 
+    # Even without a fitted line, the exclusion markers use saved predictions.
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     pyKinetics_fittings = pyKinetics.fittings.values()
 
     # Create individual figures and collect traces
@@ -556,6 +559,7 @@ def plot_association_dissociation(
         A Plotly figure containing association-dissociation traces.
     """
 
+    _validate_plotted_fits(pyKinetics.fittings)
     pyKinetics_fittings = pyKinetics.fittings.values()
 
     lig_conc_lst = pyKinetics.get_experiment_properties('lig_conc_lst', fittings=True)

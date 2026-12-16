@@ -5,6 +5,26 @@ import hashlib
 import numpy as np
 
 
+def _validate_active_result(name, fit):
+    """Identify the affected sample when a recorded fit no longer matches its inputs."""
+    if getattr(fit, 'active_fit_result', None) is not None:
+        try:
+            fit.validate_fit_result()
+        except ValueError as error:
+            raise ValueError(f"{name}: {error}") from error
+
+
+def _validate_plotted_fits(fittings, *, steady_state=False):
+    """Check only the predictions used by this plot, before reading the plot data."""
+    for name, fit in fittings.items():
+        if steady_state:
+            uses_fit = fit.signal_ss_fit is not None
+        else:
+            uses_fit = fit.signal_assoc_fit is not None or fit.signal_disso_fit is not None
+        if uses_fit:
+            _validate_active_result(name, fit)
+
+
 def _hash_array(digest, value):
     array = np.ascontiguousarray(value, dtype='<f8')
     digest.update(repr(array.shape).encode('ascii'))

@@ -427,6 +427,12 @@ original observations within the fitted time limit. If those stored arrays
 are edited, restore the intact saved fit or refit before reporting results.
 Switching models leaves the original snapshot available for recovery.
 
+The same check applies to fitted lines and residuals in surface plots.
+Steady-state plots also use the saved fit to identify excluded observations,
+even when the fitted line is hidden. To inspect edited kinetic signals
+without drawing predictions, use the XY kinetics plot with
+``TraceConfig(show_fit=False)``.
+
 Raw exports and pre-fit QC use the current data. Previously computed
 ``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
 An input edit alone does not recompute them.
