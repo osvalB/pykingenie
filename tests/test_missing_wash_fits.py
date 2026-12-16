@@ -79,3 +79,38 @@ def test_recorded_adjacency_cannot_supply_missing_wash_duration():
     fit.fit_one_site_association(calc_loo=True)
     np.testing.assert_allclose(fit.params[:2], [KD, KOFF])
     np.testing.assert_allclose(fit.Kd_loo, [KD] * 4)
+
+
+@pytest.mark.parametrize("missing", ["time", "signal"])
+@pytest.mark.parametrize("shared,trim,delay", [(True, 0., 1.), (False, 2., 3.)])
+def test_delayed_association_after_incomplete_wash(missing, shared, trim, delay):
+    """Only a state propagated from the switch still needs the sampling delay."""
+    fit, index = incomplete_series(missing, trim)
+    # Drop early readings, leaving the physical switch and later washes intact.
+    trace = index + 1
+    t = fit.time_assoc_lst[trace]
+    keep = t >= t[0] + delay
+    fit.time_assoc_lst[trace] = t[keep]
+    fit.assoc_lst[trace] = fit.assoc_lst[trace][keep]
+    fit.cycle_transitions = (None, None, (0., delay), None)
+
+    fit.fit_one_site_association(shared_smax=shared, calc_loo=True)
+    np.testing.assert_allclose(fit.params[:2], [KD, KOFF])
+    np.testing.assert_allclose(fit.Kd_loo, [KD] * 4)
+    np.testing.assert_allclose(fit.k_off_loo, [KOFF] * 4)
+
+
+@pytest.mark.parametrize("limit", [0., 9.])
+@pytest.mark.parametrize("missing", ["short", "time", "signal"])
+def test_saved_partial_wash_validates_the_aligned_window(missing, limit):
+    """Alignment must preserve both valid snapshots and checks on their contents."""
+    fit, _ = incomplete_series(missing)
+    fit.fit_one_site_dissociation(time_limit=limit)
+    fit.save_fit_result("original")
+    fit.clear_fittings()
+    fit.restore_fit_result("original")
+    assert fit.k_off == pytest.approx(KOFF)
+
+    fit.fit_results["original"]["disso_lst_subset"][0][-1] += 1.
+    with pytest.raises(ValueError, match="dissociation window"):
+        fit.restore_fit_result("original")

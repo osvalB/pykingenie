@@ -551,6 +551,20 @@ class KineticsFitter(KineticsFitterGeneral):
             options.update(self._cycle_fit_options(omitted))
             options.update(self._initial_state_options('guess_s0_at', omitted, restart))
             options.update(self._phase_switch_options(omitted))
+        elif self.initial_state_traces or (self.is_single_cycle and self.cycle_id is not None):
+            # Without a wash clock we can estimate the start from the retained
+            # association, but cannot propagate the previous response. Determine
+            # which starts need estimates before dropping an injection for LOO.
+            traces = set(self.initial_state_traces)
+            if self.is_single_cycle:
+                empty, _ = association_state_flags(
+                    self.time_assoc_lst, [()] * len(self.time_assoc_lst), self.cycle_id)
+                traces.update(np.flatnonzero(~empty))
+            if omitted is not None:
+                traces = {i - (i > omitted) for i in traces if i != omitted}
+            options.update(disso_time_lst=[()] * len(time_assoc_lst),
+                           cycle_id=(None,) * len(time_assoc_lst),
+                           guess_s0_at=tuple(sorted(traces)))
         return options
 
     @staticmethod
@@ -1485,14 +1499,14 @@ class KineticsFitter(KineticsFitterGeneral):
         signals = state.get('disso_lst_subset')
         times = state.get('time_disso_lst_subset')
         limit = state['fit_settings']['time_limit']
-        if limit <= 0 and signals is self.disso_lst and times is self.time_disso_lst:
-            return
-        if (signals is None or times is None or len(signals) != len(self.disso_lst)
-                or len(times) != len(self.time_disso_lst)):
+        # Use the same injection indices and empty pairs as the original fit.
+        raw_signals, raw_times = self._dissociation_observations()
+        if (signals is None or times is None or len(signals) != len(raw_signals)
+                or len(times) != len(raw_times)):
             raise _StaleFitError('Incomplete dissociation window. Restore the result or refit.')
 
         for signal, time, saved_signal, saved_time in zip(
-                self.disso_lst, self.time_disso_lst, signals, times, strict=True):
+                raw_signals, raw_times, signals, times, strict=True):
             y, t = dissociation_window(signal, time, limit)
             if not (np.array_equal(t, saved_time, equal_nan=True)
                     and np.array_equal(y, saved_signal, equal_nan=True)):
