@@ -798,8 +798,12 @@ class SurfaceBasedExperiment:
         - self.sensor_names
         - self.ligand_conc_df
         
-        The alignment is performed by smoothing the transition between association
-        and dissociation steps.
+        Each offset uses finite time-response pairs among the last ``npoints``
+        association samples and the first ``npoints`` dissociation samples.
+        If a wash has no preceding association, samples have mismatched
+        clocks, or either window has no finite pairs, a warning
+        identifies the sensor and step. The sensor is left unchanged and no
+        copy is added. Other selected sensors are still processed.
         """
         sensor_names = if_string_to_list(sensor_names)
 
@@ -811,8 +815,10 @@ class SurfaceBasedExperiment:
 
         for sensor in sensor_indices:
 
-            # Create a copy of the list
-            ys = copy.deepcopy(self.ys[sensor])
+            offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
+            if offsets is None:
+                continue
+            ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
             new_sensor_name = self.sensor_names[sensor]
@@ -821,21 +827,8 @@ class SurfaceBasedExperiment:
 
             for diss_step_index in dissociation_steps_indices:
 
-                #  Subtract the difference between the steps
-                last_point = np.mean(self.ys[sensor][diss_step_index-1][-npoints:])
-                next_point = np.mean(self.ys[sensor][diss_step_index][:npoints])
-
-                diff = last_point - next_point
-
-                value = self.ys[sensor][diss_step_index-1] - diff
-
-                if inplace:
-
-                    self.ys[sensor][diss_step_index-1] = value
-
-                else:
-
-                    ys[diss_step_index-1] = value
+                association = diss_step_index - 1
+                ys[association] = ys[association] + offsets[diss_step_index]
 
             if inplace:
 
@@ -893,8 +886,12 @@ class SurfaceBasedExperiment:
         - self.sensor_names
         - self.ligand_conc_df
         
-        The alignment is performed by smoothing the transition between association
-        and dissociation steps.
+        Each offset uses finite time-response pairs among the last ``npoints``
+        association samples and the first ``npoints`` dissociation samples.
+        If a wash has no preceding association, samples have mismatched
+        clocks, or either window has no finite pairs, a warning
+        identifies the sensor and step. The sensor is left unchanged and no
+        copy is added. Other selected sensors are still processed.
         """
         sensor_names = if_string_to_list(sensor_names)
 
@@ -907,7 +904,10 @@ class SurfaceBasedExperiment:
 
         for sensor in sensor_indices:
 
-            ys = copy.deepcopy(self.ys[sensor])
+            offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
+            if offsets is None:
+                continue
+            ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
             new_sensor_name = self.sensor_names[sensor]
@@ -916,21 +916,7 @@ class SurfaceBasedExperiment:
 
             for diss_step_index in dissociation_steps_indices:
 
-                #  Subtract the difference between the steps
-                last_point = np.mean(self.ys[sensor][diss_step_index-1][-npoints:])
-                next_point = np.mean(self.ys[sensor][diss_step_index][:npoints])
-
-                diff = next_point - last_point
-
-                value = self.ys[sensor][diss_step_index] - diff
-
-                if inplace:
-
-                    self.ys[sensor][diss_step_index] = value
-
-                else:
-
-                    ys[diss_step_index] = value
+                ys[diss_step_index] = ys[diss_step_index] - offsets[diss_step_index]
 
             if inplace:
 
@@ -956,6 +942,39 @@ class SurfaceBasedExperiment:
         self.create_unique_sensor_names()
 
         return None
+
+    def _transition_offsets(self, sensor, dissociation_steps, npoints):
+        """Compute every dissociation-minus-association offset before changing a sensor."""
+        signals, times = self.ys[sensor], self.xs[sensor]
+        offsets = {}
+        for step in dissociation_steps:
+            if step == 0 or self.df_steps["Type"].iloc[step - 1] != "ASSOC":
+                warnings.warn(
+                    f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "
+                    "because it has no preceding association.",
+                    stacklevel=3,
+                )
+                return None
+            if any(np.shape(times[i]) != np.shape(signals[i]) for i in (step - 1, step)):
+                warnings.warn(
+                    f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "
+                    "because timestamps and responses have different lengths.",
+                    stacklevel=3,
+                )
+                return None
+            end = np.asarray(signals[step - 1][-npoints:])
+            start = np.asarray(signals[step][:npoints])
+            end = end[np.isfinite(times[step - 1][-npoints:]) & np.isfinite(end)]
+            start = start[np.isfinite(times[step][:npoints]) & np.isfinite(start)]
+            if not end.size or not start.size:
+                warnings.warn(
+                    f"Skipping alignment for {self.sensor_names[sensor]} at dissociation step {step + 1} "
+                    "because a transition window has no finite samples.",
+                    stacklevel=3,
+                )
+                return None
+            offsets[step] = np.mean(start) - np.mean(end)
+        return offsets
 
     def discard_steps(self, sensor_names, step_types=['KREGENERATION', 'LOADING']):
         """Discard specific step types from the sensors in the list.
