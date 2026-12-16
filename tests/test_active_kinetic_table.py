@@ -38,3 +38,46 @@ def test_kinetic_table_tracks_active_fits(action):
     cached = analyzer.fit_params_kinetics_all
     assert set(cached.Name) == {"replace": {"b"}, "add": {"a", "b", "c"}}.get(action, set())
     assert cached.equals(analyzer.get_fitting_results())
+
+
+@pytest.mark.parametrize("target", ["b", "c"])
+@pytest.mark.parametrize("stale", ["a", "incoming"])
+def test_failed_cached_change_preserves_fits_table_and_qc(target, stale):
+    analyzer = KineticsAnalyzer()
+    for name in ("a", "b"):
+        fit = sample()
+        fit.fit_one_site_assoc_and_disso()
+        analyzer.add_fitting(fit, name)
+    analyzer.postfit_qc_results["b"] = {"flag": "pass", "reasons": []}
+    before = analyzer.get_fitting_results()
+    original = analyzer.fittings.copy()
+    incoming = sample()
+    incoming.fit_one_site_association()
+    changed = incoming if stale == "incoming" else original["a"]
+    changed.assoc_lst[0][-1] += 1.
+
+    invalid = target if stale == "incoming" else "a"
+    with pytest.raises(ValueError, match=f"^{invalid}:"):
+        analyzer.add_fitting(incoming, target)
+
+    assert analyzer.fittings_names == ["a", "b"]
+    assert analyzer.fittings == original
+    assert analyzer.fit_params_kinetics_all.equals(before)
+    assert analyzer.postfit_qc_results == {"b": {"flag": "pass", "reasons": []}}
+
+
+def test_cached_replacement_can_repair_a_stale_fit():
+    analyzer = KineticsAnalyzer()
+    old, new = sample(), sample()
+    old.fit_one_site_assoc_and_disso()
+    new.fit_one_site_association()
+    analyzer.add_fitting(old, "a")
+    analyzer.get_fitting_results()
+    analyzer.postfit_qc_results["a"] = {"flag": "pass"}
+    old.assoc_lst[0][-1] += 1.
+
+    analyzer.add_fitting(new, "a")
+
+    assert analyzer.fittings["a"] is new
+    assert not analyzer.postfit_qc_results
+    assert analyzer.fit_params_kinetics_all.equals(analyzer.get_fitting_results())

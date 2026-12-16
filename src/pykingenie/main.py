@@ -1,5 +1,6 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
+from copy import copy
 from dataclasses import replace
 from typing import Literal
 import warnings
@@ -356,14 +357,32 @@ class KineticsAnalyzer:
         None
             Stores the fitting under the supplied name and clears any verdict for
             a fitting replaced under that name.
+
+        Raises
+        ------
+        ValueError
+            If an existing results table cannot be refreshed because a fit
+            is stale. The registered fits, table and QC verdicts stay intact.
         """
+        table = None
+        if hasattr(self, 'fit_params_kinetics_all'):
+            # Validate the proposed registry once, without copying the fit data
+            # or discarding the previous result if table construction fails.
+            proposed = copy(self)
+            proposed.fittings = self.fittings.copy()
+            proposed.fittings[fitting_name] = fitting
+            proposed.fittings_names = [n for n in self.fittings_names if n != fitting_name]
+            proposed.fittings_names.append(fitting_name)
+            table = proposed.get_fitting_results()
+
         if fitting_name in self.fittings_names:
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
             self.postfit_qc_results.pop(fitting_name, None)
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
-        self._refresh_kinetic_table()
+        if table is not None:
+            self.fit_params_kinetics_all = table
         return None
 
     def get_experiment_properties(self, variable, fittings=False):
