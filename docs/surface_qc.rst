@@ -506,13 +506,16 @@ to the omitted curve. Each row identifies the original one-based ``Trace``,
 the fitter's zero-based ``Smax_ID``. The parameter columns match
 ``df_fit_loo`` and hold numeric estimates. A Ktr group absent from a
 refit has a missing value. A single fitted curve gives an empty table.
-Fully trimmed dissociation-only traces have no omission row.
+A curve has an omission row only if it retains observations in a fitted
+phase. For joint fits, either phase counts. For association-only fits,
+dissociation samples alone do not count. Fully trimmed SCK injections
+remain in the timeline to carry binding state into later observations.
 
 **Single-curve fits.** Leaving out the only curve would leave nothing to
 fit. All three standalone LOO checks return ``not_evaluated``, whether or
-not LOO was requested. This also applies to dissociation-only fits when
-trimming leaves only one fitted trace. Multiple injections in one cycle
-still count as separate curves. With two or more fitted curves the usual
+not LOO was requested. This also applies when trimming leaves only one
+observed curve. Multiple observed injections in one cycle still count
+as separate curves. With two or more fitted curves the usual
 checks apply, even if all refits fail.
 
 ``Status`` describes the omission and ``Reason`` explains any exception
@@ -594,8 +597,9 @@ apply in this order.
 
 Failed, insufficient and uninformative omissions count against coverage.
 A non-finite estimate affects only its own parameter. If an omission
-removes an entire Smax group, exclude it only from that group's Ktr
-denominator. Fully trimmed dissociation traces have no omission row.
+removes the last observed curve in an Smax group, exclude it only from
+that group's Ktr denominator. A group with no observations has no eligible
+Ktr omissions.
 
 The ``parameters`` table reports the role, full-fit value, valid and eligible
 counts, percentage, flag and reason. The ``omissions`` table has one row

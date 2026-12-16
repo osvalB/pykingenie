@@ -575,6 +575,17 @@ class KineticsFitter(KineticsFitterGeneral):
             traces = {trace - (trace > omitted) for trace in traces if trace != omitted}
             if restart:
                 traces.add(omitted)
+                # An unobserved successor cannot supply a new starting signal.
+                # Restart the next observed injection in the same chain as well.
+                if parameter == 'guess_s0_at' and self.trim_time:
+                    observed = set(self._loo_omissions())
+                    successor = omitted + 1
+                    if successor not in observed:
+                        linked = _loo_state_refit_indices(
+                            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
+                        while successor not in observed and successor in linked:
+                            traces.add(successor)  # next trace after renumbering
+                            successor += 1
         return {parameter: tuple(sorted(traces))} if traces else {}
 
     def _cycle_fit_options(self, omitted):
@@ -1527,9 +1538,22 @@ class KineticsFitter(KineticsFitterGeneral):
         return  None
 
     def _loo_omissions(self):
-        """Skip the empty refit that would result from omitting the only curve."""
-        count = len(self.assoc_lst)
-        return range(count) if count > 1 else range(0)
+        """Return original indices with fitted points, if two or more curves qualify.
+
+        Keep masked SCK injections in the refit timeline for state propagation.
+        An injection without observations supplies no omission of its own.
+        """
+        observed = set()
+        phases = [self.time_assoc_lst]
+        if getattr(self, 'model', None) != 'one_site_association' and self.time_disso_lst is not None:
+            phases.append(self.time_disso_lst)
+        for times in phases:
+            masks = trim_masks(times, self.trim_time)
+            if masks is None:
+                observed.update(i for i, t in enumerate(times) if len(t))
+            else:
+                observed.update(i for i, mask in enumerate(masks) if mask.any())
+        return sorted(observed) if len(observed) > 1 else []
 
     def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
         """Keep individual refits and summarize each parameter independently."""
@@ -2173,12 +2197,14 @@ class KineticsFitter(KineticsFitterGeneral):
         refits = _LOORefits(self, 'Kd', 'k_off', fit_ktr=fit_ktr)
 
         state_refits = set()
-        if fit_ktr or self.cycle_id is not None:
+        if fit_ktr or self.is_single_cycle or self.cycle_id is not None:
             state_refits = _loo_state_refit_indices(
                 self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
 
-        # Iterate over replicates that may share Smax ID
-        for i in self._loo_omissions():
+        omissions = self._loo_omissions()
+        if fit_ktr:
+            group_counts = Counter(self.smax_id[i] for i in omissions)
+        for i in omissions:
 
             temp_assoc_lst = copy.deepcopy(self.assoc_lst)
             temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
@@ -2230,9 +2256,12 @@ class KineticsFitter(KineticsFitterGeneral):
                 if fit_ktr:
                     n_retained = len(retained_groups)
                     idx_start = 2 + (not fixed_t0) * n_retained
-                    ktrs = fit_loo[idx_start:idx_start + n_retained]
+                    # Masked curves can leave a group in the parameter vector
+                    # even though no observations remain for its transport rate.
+                    ktrs = [(g, fit_loo[idx_start + j]) for j, g in enumerate(retained_groups)
+                            if group_counts[g] > int(g == self.smax_id[i])]
 
-                refits.record(i, fit_loo, ktrs=zip(retained_groups, ktrs))
+                refits.record(i, fit_loo, ktrs=ktrs)
             except Exception as error:
                 refits.failed(i, error)
 
@@ -3823,11 +3852,15 @@ class KineticsFitter(KineticsFitterGeneral):
     def _loo_coverage_inputs(self):
         """Yield eligible omission counts and the rows missing a valid estimate."""
         details = self.df_fit_loo_details
-        # Omitting the only curve in a group removes just that group's Ktr.
-        singletons = {_ktr_column(g): g for g, n in Counter(self.smax_id).items() if n == 1}
+        # Only groups with retained observations contribute Ktr estimates.
+        transport_groups = {}
+        if self.model == 'one_site_association_and_dissociation' and self.fit_ktr:
+            counts = Counter(self.smax_id[i] for i in self._loo_omissions())
+            transport_groups = {_ktr_column(g): g for g in set(self.smax_id) if counts[g] < 2}
         for label, role, value, valid in self._loo_parameter_refits():
-            if label in singletons:
-                eligible = details['Smax_ID'].ne(singletons[label])
+            if label in transport_groups:
+                group = transport_groups[label]
+                eligible = details['Smax_ID'].ne(group) & (counts[group] == 1)
                 yield label, role, value, int(eligible.sum()), details.loc[eligible & ~valid]
             else:
                 yield label, role, value, len(details), details.loc[~valid]

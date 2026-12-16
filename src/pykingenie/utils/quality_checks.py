@@ -43,7 +43,7 @@ def _loo_applicable(fit):
     if fit.model == 'one_site_dissociation' and 'S0' in fit.fit_params_kinetics:
         # Fully trimmed traces have no fitted amplitude and no omission.
         return fit.fit_params_kinetics['S0'].count() > 1
-    return len(fit.assoc_lst) > 1
+    return bool(fit._loo_omissions())
 
 
 def _single_curve_loo(columns, omissions=None):
