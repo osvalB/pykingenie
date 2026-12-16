@@ -136,3 +136,44 @@ def test_complex_kinetics_can_start_without_a_steady_state_kd():
     for fitter in (heterogeneous, bivalent):
         assert fitter.Kd_ss is None and fitter.fit_params_ss is None
         assert set(fitter.fit_results) == {fitter.active_fit_result}
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e6])
+def test_dose_roundoff_does_not_identify_steady_state_kd(scale):
+    doses = np.array([0.3, 0.1 + 0.2, 0.3]) * scale
+    signals = np.full(3, 3.75)
+    with pytest.raises(ValueError, match="distinct positive concentrations"):
+        fit_steady_state_one_site([signals], [doses], [scale, 10], [0.01 * scale, 1], [100 * scale, 100])
+
+    # The same measurements can still determine amplitude at a fixed Kd.
+    fit, _, predictions = fit_steady_state_one_site(
+        [signals], [doses], [8], [1], [100], fixed_Kd=True, Kd_value=0.5 * scale,
+    )
+    np.testing.assert_allclose(fit, [10])
+    np.testing.assert_allclose(predictions[0], signals)
+
+
+@pytest.mark.parametrize("model, fit_sigma, doses, groups", [
+    ("two_to_one", False, [0.1, 0.3, 0.1 + 0.2], [0, 0, 0]),
+    ("two_to_one", True, [0.1, 0.3, 0.1 + 0.2, 1.0], [0, 0, 0, 0]),
+    ("heterogeneous_ligand", False, [0.1, 0.3, 1.0, 0.1, 0.1 + 0.2, 1.0], [0, 0, 0, 1, 1, 1]),
+])
+def test_roundoff_does_not_add_an_independent_dose_comparison(model, fit_sigma, doses, groups):
+    analyzer, fitter = series(doses, groups)
+    result = analyzer.classify_fittings(steady_state_model=model, fit_sigma=fit_sigma)["sample"]
+    assert result["flags"][0] == "steady_state_blocked"
+    with pytest.warns(UserWarning, match="steady-state fit failed.*distinct positive concentrations"):
+        analyzer.submit_steady_state_fitting(model, fit_sigma=fit_sigma, force=True)
+    assert fitter.fit_params_ss is None and not fitter.fit_results
+
+
+def test_dose_tolerance_counts_real_differences_without_rounding_the_model_inputs():
+    doses = np.array([0.3, 0.1 + 0.2, 0.3000001, 1.0])
+    original = doses.copy()
+    signals = 10 * doses / (0.5 + doses)
+    fit, _, predictions = fit_steady_state_one_site(
+        [signals], [doses], [0.5, 10], [0.01, 1], [100, 100],
+    )
+    np.testing.assert_array_equal(doses, original)
+    np.testing.assert_allclose(predictions[0], signals)
+    np.testing.assert_allclose(fit, [0.5, 10])
