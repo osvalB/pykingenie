@@ -502,13 +502,62 @@ def test_stale_dissociation_window_does_not_block_other_fits(fitter):
     assert set(analyzer.classify_kinetics_fits()) == {'edited', 'valid'}
 
 
+@pytest.mark.parametrize('field', ['time_disso_lst_subset', 'disso_lst_subset'])
+def test_dissociation_window_edit_blocks_reporting_and_preserves_snapshot(fitter, field):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'wash')
+    fitter.fit_one_site_dissociation(time_limit=50)
+    expected = analyzer.create_export_df(type='fit')
+    raw = analyzer.create_export_df()
+    getattr(fitter, field)[0] += 10
+
+    for read in (lambda: analyzer.create_export_df(type='fit'), analyzer.check_dissociation_fraction,
+                 analyzer.check_kinetics_fit_rmse, analyzer.classify_kinetics_fits):
+        with pytest.raises(ValueError, match='wash.*dissociation window'):
+            read()
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.save_fit_result('damaged')
+    assert 'damaged' not in fitter.fit_results
+    pd.testing.assert_frame_equal(analyzer.create_export_df(), raw)
+
+    # Switching models must not autosave the edited window over the original.
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.restore_fit_result('one_site_dissociation')
+    pd.testing.assert_frame_equal(analyzer.create_export_df(type='fit'), expected)
+    getattr(fitter, field).pop()
+    fitter.fit_one_site_dissociation(time_limit=50)
+    pd.testing.assert_frame_equal(analyzer.create_export_df(type='fit'), expected)
+
+
+def test_limited_fit_rejects_substitution_of_full_traces(fitter):
+    fitter.fit_one_site_dissociation(time_limit=50)
+    fitter.disso_lst_subset = fitter.disso_lst
+    fitter.time_disso_lst_subset = fitter.time_disso_lst
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.get_dissociated_fractions()
+
+
+def test_damaged_saved_window_cannot_replace_valid_fit(fitter):
+    fitter.fit_one_site_dissociation(time_limit=50)
+    fitter.save_fit_result('copy')
+    del fitter.fit_results['copy']['time_disso_lst_subset']
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.restore_fit_result('copy')
+    assert fitter.active_fit_result == 'one_site_dissociation'
+    assert fitter.validate_fit_result()
+
+
 def test_changed_cycle_assignment_invalidates_predictions_and_qc(fitter):
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fitter, 'cycles')
     fitter.cycle_id = (0, 1, 2, 3)
     fitter.is_single_cycle = True
     fitter.fit_one_site_assoc_and_disso()
-    fitter.cycle_id = (0, 0, 1, 1)
+    fitter.cycle_id = np.asarray(fitter.cycle_id)
+    assert fitter.validate_fit_result()
+    fitter.calc_leave_one_out_errors()
+    assert len(fitter.Kd_loo) == 4
+    fitter.cycle_id = np.array([0, 0, 1, 1])
     with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
         analyzer.create_export_df(type='fit')
     with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
