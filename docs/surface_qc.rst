@@ -77,9 +77,17 @@ The start times in this table are the times passed to the fitter after import.
 Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
 how post-fit QC counts curves.
 
-When earlier SCK injections are excluded, the kinetic fit estimates the
-starting binding state from the first retained association of each affected
-cycle. The fit and RSS profile use only retained observations. When supplying
+When a leading SCK injection containing analyte is excluded, the starting
+binding state of the first retained association is unknown. For 1:1 joint
+and association-only fits, each affected cycle adds one fitted occupancy
+fraction between 0 and 1. Its starting response is this fraction times
+the first retained curve's ``Smax``. A known empty start stays at zero,
+including when only leading blanks are excluded.
+
+The fit and RSS profiles use only retained observations. Each fitted
+occupancy counts as one parameter in the residual degrees of freedom and
+is re-optimized at every profile point. Refit older results with fixed
+starting estimates before calculating intervals. When supplying
 explicit ``Cycle_ID`` values, keep excluded injections in the input table with
 ``Select=False`` so their cycle membership is available.
 
@@ -97,6 +105,31 @@ elapsed time before the first dissociation observation. The fit, RSS profiles
 and leave-one-out refits score only measured points. If the switch time is
 unavailable or outside that interval, the last association prediction starts
 the dissociation at its first sample.
+
+For independent injections and the first injection of each SCK cycle,
+an empty surface has zero response at the recorded injection start. The
+first measurement may already show binding. When the start is available
+on the sensor clock and lies between the preceding phase's last reading
+(if present) and the first association reading, the model advances over
+that delay. Otherwise the first reading sets the time origin. Trimming
+still counts from the first measured point in each phase.
+
+For example, if injection starts at 20 s and the first reading is at
+20.5 s, the fit predicts 0.5 s of association at that reading. If the
+wash starts at 50 s, the association has lasted 30 s in total. Only
+measured, untrimmed points contribute to the residuals. The time offset
+is fixed by the acquisition clock and adds no fitted parameter.
+
+For direct calls to ``KineticsFitter``, supply ``association_delays`` in
+seconds, one value per trace. Set it to zero for linked injections and
+for states estimated at the first retained reading. The ``phase_switches``
+entry for each trace is either ``None`` for sample timing or a pair of
+seconds measured from the first association reading to the switch and
+from the switch to the first dissociation reading. In the example above,
+a first wash reading at 58 s gives ``(29.5, 8.0)`` and an independent
+association delay of 0.5 s. Invalid explicit pairs raise ``ValueError``
+when either time is nonfinite or negative or when the switch precedes
+the final association reading.
 
 For consecutive injections in a recorded SCK cycle, the model carries binding
 state through a sampling gap using the recorded switch time. It evaluates the

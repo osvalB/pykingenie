@@ -690,6 +690,7 @@ class KineticsAnalyzer:
         cycles_all     =  []
         acquisitions   = []
         phase_switch_all = []
+        association_delays_all = []
 
         # Reset dataframe index
         df = df.reset_index(drop=True)
@@ -759,6 +760,9 @@ class KineticsAnalyzer:
             baseline_all.append(get_baseline(sensor, loading_loc, analyte_loc, replicate)
                                 if get_baseline is not None else None)
 
+            get_delay = getattr(experiment, '_association_start_delay', None)
+            association_delays_all.append(get_delay(sensor, loading_loc, analyte_loc, replicate)
+                                          if get_delay is not None else 0.0)
             get_switch = getattr(experiment, '_association_dissociation_switch', None)
             phase_switch_all.append(get_switch(sensor, loading_loc, analyte_loc, replicate)
                                     if get_switch is not None else None)
@@ -873,6 +877,14 @@ class KineticsAnalyzer:
                     elif previous_positive[row] != previous_row:
                         initial_state_traces.append(index)
 
+            # Linked injections already have an association head in cycle_transitions.
+            # A restart after an omitted injection fits its state at the first reading.
+            association_delays = []
+            for index, row in enumerate(ids):
+                starts_cycle = (cycle_id is None or cycle_id[index] is None or index == 0
+                                or cycle_id[index] != cycle_id[index - 1])
+                empty = starts_cycle and index not in initial_state_traces
+                association_delays.append(association_delays_all[row] if empty else 0.0)
             phase_switches = [phase_switch_all[i] for i in ids]
             fit = KineticsFitter(
                 time_assoc_lst=time_assoc_lst,
@@ -890,6 +902,7 @@ class KineticsAnalyzer:
                 initial_state_traces=initial_state_traces,
                 cycle_transitions=cycle_transitions if any(cycle_transitions) else None,
                 phase_switches=phase_switches if any(phase_switches) else None,
+                association_delays=association_delays if any(association_delays) else None,
             )
 
             fit.get_steady_state()

@@ -1,6 +1,8 @@
 # This file contains AI-generated changes (PR #15).
 """Fit steady-state and kinetic models for surface-based experiments."""
 
+from numbers import Real
+
 import numpy as np
 
 from .observations import time_mask
@@ -194,6 +196,7 @@ def guess_initial_signal(assoc_time_lst, assoc_signal_lst, time_limit=30, mask_l
 
 def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_time_lst,
                                         assoc_mask_lst=None, *, cycle_id=None, guess_s0_at=None,
+                                        fit_initial_state_at=None,
                                         cycle_transitions=None):
     """
     Guess the initial signal only for the association traces that need it.
@@ -225,6 +228,8 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
         transition from a preceding injection, otherwise None.
     guess_s0_at : int or sequence of int, optional
         Traces that need their starting signal estimated from the observations.
+    fit_initial_state_at : int or sequence of int, optional
+        Skip fixed guesses for traces whose occupancy is fitted.
 
     Returns
     -------
@@ -234,7 +239,8 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
     # This function is AI generated.
     starts_empty, chained = association_state_flags(
         assoc_time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
-    needed = sorted(set(np.flatnonzero(~(starts_empty | chained))) | set(_trace_indices(guess_s0_at)))
+    needed = set(np.flatnonzero(~(starts_empty | chained))) | set(_trace_indices(guess_s0_at))
+    needed = sorted(needed.difference(_trace_indices(fit_initial_state_at)))
 
     s0s = [None] * len(assoc_time_lst)
     if not needed:
@@ -248,13 +254,20 @@ def initial_signal_guesses_where_needed(assoc_time_lst, assoc_signal_lst, disso_
 
     return s0s
 
-def _sck_sampling_gaps(cycle_transitions, count):
-    """Index the dissociation tails by outgoing trace and association heads by incoming trace."""
+def _sck_sampling_gaps(cycle_transitions, count, association_delays=None):
+    """Use first-reading delays for empty starts and recorded gaps for linked steps."""
     tails = np.zeros(count)
     heads = np.zeros(count)
+    if association_delays is not None:
+        delays = np.asarray(association_delays, dtype=float)
+        if delays.shape != (count,) or not np.isfinite(delays).all() or (delays < 0).any():
+            raise ValueError("association_delays must have one finite nonnegative delay per trace.")
+        heads[:] = delays
     if cycle_transitions is not None:
         for trace, transition in enumerate(cycle_transitions[1:], start=1):
             if transition is not None:
+                if heads[trace]:
+                    raise ValueError("A linked injection already has a delay in cycle_transitions.")
                 tails[trace - 1], heads[trace] = transition
     return tails, heads
 
@@ -264,10 +277,23 @@ def _association_switch_gaps(assoc_times, phase_switches):
     assoc_tails = np.zeros(len(assoc_times))
     disso_heads = np.zeros(len(assoc_times))
     if phase_switches is not None:
+        if len(phase_switches) != len(assoc_times):
+            raise ValueError("phase_switches must have one entry per association trace.")
         for i, (time, switch) in enumerate(zip(assoc_times, phase_switches)):
-            if switch is not None:
-                duration, disso_heads[i] = switch
-                assoc_tails[i] = max(0.0, duration - (time[-1] - time[0]))
+            if switch is None:
+                continue
+            try:
+                duration, delay = switch
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"phase_switches[{i}] must be a duration and delay pair or None.") from exc
+            if not all(isinstance(x, Real) and not isinstance(x, bool) and np.isfinite(x) and x >= 0
+                       for x in (duration, delay)):
+                raise ValueError(f"phase_switches[{i}] needs finite nonnegative times in seconds.")
+            span = float(time[-1]) - float(time[0])
+            if duration < span and not np.isclose(duration, span, rtol=1e-12, atol=1e-12):
+                raise ValueError(f"phase_switches[{i}] precedes the last association reading.")
+            assoc_tails[i] = max(0.0, duration - span)
+            disso_heads[i] = delay
     return assoc_tails, disso_heads
 
 
@@ -282,9 +308,9 @@ def _phase_grid(time, head, tail):
     return time, observed
 
 
-def _phase_evaluation_times(assoc_times, disso_times, cycle_transitions, phase_switches):
+def _phase_evaluation_times(assoc_times, disso_times, cycle_transitions, phase_switches, association_delays):
     """Build both phase grids across sampling gaps and return slices for the measured points."""
-    disso_tails, assoc_heads = _sck_sampling_gaps(cycle_transitions, len(assoc_times))
+    disso_tails, assoc_heads = _sck_sampling_gaps(cycle_transitions, len(assoc_times), association_delays)
     assoc_tails, disso_heads = _association_switch_gaps(assoc_times, phase_switches)
     assoc_grid, assoc_points = zip(*[
         _phase_grid(time, head, tail) for time, head, tail in zip(assoc_times, assoc_heads, assoc_tails)
@@ -1581,8 +1607,9 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
                              fixed_t0=True,
                              fixed_Kd=False, Kd_value=None,
                              fixed_koff=False, koff_value=None,
-                             mask_lst=None, *, disso_time_lst=None, cycle_id=None, guess_s0_at=None,
-                             cycle_transitions=None, phase_switches=None):
+                             mask_lst=None, *, disso_time_lst=None, cycle_id=None,
+                             fit_initial_state_at=None, guess_s0_at=None,
+                             cycle_transitions=None, phase_switches=None, association_delays=None):
     """
     Global fit to a list of association traces - one-to-one binding model.
 
@@ -1629,9 +1656,17 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
+    fit_initial_state_at : int or sequence of int, optional
+        Fit one initial occupancy fraction in [0, 1] per specified trace.
+        Fractions follow the capacities in the parameter vector. The starting
+        response is the fraction times the trace's Smax. This takes precedence
+        over a fixed starting signal for the same trace.
     guess_s0_at : int or sequence of int, optional
         Estimate the starting signal at this trace if a previous injection
         was omitted.
@@ -1668,18 +1703,20 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             time_lst, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
         s0_guesses = initial_signal_guesses_where_needed(
             time_lst, signal_lst, disso_time_lst, assoc_mask_lst=mask_lst,
+            fit_initial_state_at=fit_initial_state_at,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
         for i, empty in enumerate(starts_empty):
-            if i in guess_s0_at:
+            if i in guess_s0_at or i in _trace_indices(fit_initial_state_at):
                 chained[i] = False
             elif empty:
                 s0_guesses[i] = 0.0
-    tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst))
+    tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst), association_delays)
     assoc_tails, disso_heads = _association_switch_gaps(time_lst, phase_switches)
-    # A restart estimates S0 at the first sample. Only a propagated state
-    # needs to advance from the physical switch to that sample.
-    time_lst = [np.array(t) - np.min(t) + (head if linked else 0.)
-                for t, head, linked in zip(time_lst, heads, chained, strict=True)]
+    # A fitted or extrapolated restart refers to the first sample.
+    # Empty starts and propagated states include the pre-sample delay.
+    restarts = guess_s0_at.union(_trace_indices(fit_initial_state_at))
+    time_lst = [np.array(t) - np.min(t) + (0. if i in restarts else heads[i])
+                for i, t in enumerate(time_lst)]
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
     if disso_time_lst is not None:
@@ -1687,6 +1724,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     mask = _concat_masks([mask_lst], [signal_lst])
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])
+    responses = smax_idx if shared_smax else range(len(signal_lst))
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        signal_lst, mask_lst, start, responses, fractions=(None,))
 
     # Pre-compute slice boundaries
     _n_traces = len(time_lst)
@@ -1715,7 +1756,10 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
             t            = assoc_grid[i]
             analyte_conc = analyte_conc_lst[i]
             s_max        = args[start+smax_idx[i]] if shared_smax else args[start + i]
-            s0 = prev_disso_end if chained[i] else s0_guesses[i]
+            if i in state_layout:
+                s0 = s_max * args[state_layout[i].start]
+            else:
+                s0 = prev_disso_end if chained[i] and i not in guess_s0_at else s0_guesses[i]
             predicted = one_site_association_analytical(t, s0, s_max, Koff, Kd, analyte_conc, t0)
             out[_offsets[i]:_offsets[i + 1]] = predicted[:_lengths[i]]
             if durations is not None:
@@ -1926,7 +1970,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  s0_guesses=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, cycle_id=None, guess_s0_at=None, cycle_transitions=None, phase_switches=None,
+                                 *, cycle_id=None, fit_initial_state_at=None, guess_s0_at=None,
+                                 cycle_transitions=None, phase_switches=None, association_delays=None,
                                  _seed_only=False):
     """
     Global fit to a set of association and dissociation traces - one-to-one binding model.
@@ -1981,9 +2026,17 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
+    fit_initial_state_at : int or sequence of int, optional
+        Fit one initial occupancy fraction in [0, 1] per specified trace.
+        Fractions follow the capacities in the parameter vector. The starting
+        response is the fraction times the trace's Smax. This takes precedence
+        over a fixed starting signal for the same trace.
     guess_s0_at : int or sequence of int, optional
         Estimate the starting signal from the observations at this injection.
         Used when a preceding injection is omitted during leave-one-out.
@@ -2019,10 +2072,14 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     start = 2 - sum([fixed_Kd, fixed_koff])
 
     n_t0s = len(np.unique(smax_idx))*(not fixed_t0)
+    responses = smax_idx if shared_smax else range(len(assoc_signal_lst))
+    initial_parameters, low_bounds, high_bounds, state_layout = _initial_state_layout(
+        initial_parameters, low_bounds, high_bounds, fit_initial_state_at,
+        assoc_signal_lst, assoc_mask_lst, start + n_t0s, responses, fractions=(None,))
 
     starts_empty, chained = association_state_flags(
         time_lst_assoc, disso_time_lst, cycle_id, cycle_transitions=cycle_transitions)
-    tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst_assoc))
+    tails, heads = _sck_sampling_gaps(cycle_transitions, len(time_lst_assoc), association_delays)
     assoc_tails, disso_heads = _association_switch_gaps(time_lst_assoc, phase_switches)
     time_lst_disso = [t + head if head else t for t, head in zip(time_lst_disso, disso_heads)]
     dissociation_end = [t[-1] + tail for t, tail in zip(time_lst_disso, tails)]
@@ -2034,8 +2091,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     if s0_guesses is None:
         s0_guesses = initial_signal_guesses_where_needed(
             assoc_time_lst, assoc_signal_lst, disso_time_lst, assoc_mask_lst=assoc_mask_lst,
+            fit_initial_state_at=fit_initial_state_at,
             cycle_id=cycle_id, guess_s0_at=guess_s0_at, cycle_transitions=cycle_transitions)
-    missing_guesses = [i for i in guess_s0_at if s0_guesses[i] is None]
+    missing_guesses = [i for i in guess_s0_at if i not in state_layout and s0_guesses[i] is None]
     if missing_guesses:
         s0_guesses = list(s0_guesses)
         guesses = guess_initial_signal(
@@ -2095,7 +2153,9 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             t0    = args[start + smax_idx[i]] if not fixed_t0 else 0
             s_max = args[start+smax_idx[i]+n_t0s] if shared_smax else args[start + i + n_t0s]
 
-            if i in guess_s0_at:
+            if i in state_layout:
+                s0, carries_state = s_max * args[state_layout[i].start], False
+            elif i in guess_s0_at:
                 s0, carries_state = s0s[i], False
             elif starts_empty[i]:
                 s0, carries_state = 0.0, False
@@ -2148,6 +2208,11 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             block = np.zeros((len(tau), len(args))) if assoc_tails[i] else jac[rows_a]
             if carries_state:
                 np.multiply(decay[:, None], prev_disso_grad, out=block)
+            elif i in state_layout:
+                # s0 = Smax * occupancy. Both derivatives propagate into later injections.
+                i_state = state_layout[i].start
+                block[:, i_state] = s_max * decay
+                block[:, i_smax] = args[i_state] * decay
             amplitude = (s0 - s_eq) * decay
             block[:, i_smax] += (1 - decay) * (analyte_conc / (analyte_conc + Kd))
             if i_kd is not None:
@@ -2195,12 +2260,13 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             if td.size:
                 ta = np.append(ta, t_rel_assoc[i][-1])
             retained_assoc.append(ta)
-        links = [linked and i not in guess_s0_at for i, linked in enumerate(chained)]
+        links = [linked and i not in guess_s0_at and i not in state_layout
+                 for i, linked in enumerate(chained)]
         groups = smax_idx if shared_smax else range(_n_traces)
         if has_decay:
             # A linked injection inherits a model-dependent starting level.
             initial_states = [
-                ('carry', i) if links[i] else
+                ('fitted', i) if i in state_layout else ('carry', i) if links[i] else
                 0.0 if starts_empty[i] and i not in guess_s0_at else s0s[i]
                 for i in range(_n_traces)
             ]
@@ -2289,7 +2355,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fixed_koff=False, koff_value=None,
                                  fit_sigma=False,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None, phase_switches=None,
+                                 *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
+                                 phase_switches=None, association_delays=None,
                                  fixed_sigma=False, sigma_value=None):
     """
     Global fit to association and dissociation traces - two-site binding model.
@@ -2346,6 +2413,9 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -2412,7 +2482,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     _total = _total_a + _total_d
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
-        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
+        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches, association_delays)
 
     _a_offsets = np.empty(n_traces + 1, dtype=int)
     _a_offsets[0] = 0
@@ -2660,7 +2730,8 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     fraction_site1_value=None,
     assoc_mask_lst=None,
     disso_mask_lst=None,
-    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None, phase_switches=None, order_kd=False,
+    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
+    phase_switches=None, association_delays=None, order_kd=False,
 ):
     """
     Global fit to association and dissociation traces for a 2:1 heterogeneous ligand model.
@@ -2723,6 +2794,9 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -2786,7 +2860,7 @@ def fit_two_site_heterogeneous_ligand_assoc_and_disso(
     _total = _total_a + _total_d
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
-        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
+        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches, association_delays)
 
     _a_offsets = np.empty(n_traces + 1, dtype=int)
     _a_offsets[0] = 0
@@ -2960,7 +3034,8 @@ def fit_induced_fit_sites_assoc_and_disso(
     max_nfev=None,
     fit_signal_ratio=False, signal_ratio_value=1.0,
     assoc_mask_lst=None, disso_mask_lst=None,
-    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None, phase_switches=None,
+    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
+    phase_switches=None, association_delays=None,
 ):
     """
     Global fit to association and dissociation traces - one-to-one binding model with induced fit.
@@ -3022,6 +3097,9 @@ def fit_induced_fit_sites_assoc_and_disso(
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -3083,7 +3161,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     _total     = _total_a + _total_d
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
-        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
+        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches, association_delays)
 
     _a_offsets = np.empty(_n_traces + 1, dtype=int)
     _a_offsets[0] = 0
@@ -3182,7 +3260,8 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
                                  fixed_koff=False, koff_value=None,
                                  start_candidates=None,
                                  assoc_mask_lst=None, disso_mask_lst=None,
-                                 *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None, phase_switches=None,
+                                 *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
+                                 phase_switches=None, association_delays=None,
                                  fixed_ktr_group=None, ktr_value=None):
     """
     Global fit to a set of association and dissociation traces - one-to-one with mass transport limitation binding model.
@@ -3233,6 +3312,9 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -3305,7 +3387,7 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
     _total     = _total_a + _total_d
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
-        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
+        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches, association_delays)
 
     _a_offsets = np.empty(_n_traces + 1, dtype=int)
     _a_offsets[0] = 0
@@ -3922,7 +4004,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
                                              fixed_t0=True,
                                              fixed_koff=False, koff_value=None,
                                              assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None,
-                                             cycle_transitions=None, phase_switches=None):
+                                             cycle_transitions=None, phase_switches=None, association_delays=None):
     """Calculate the Kd profile interval for a supplied RSS threshold.
 
     Parameters
@@ -3970,6 +4052,9 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -4021,6 +4106,7 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
             cycle_id=cycle_id, cycle_transitions=cycle_transitions, phase_switches=phase_switches,
+            association_delays=association_delays,
             fixed_Kd=True, Kd_value=Kd,
             fixed_koff=fixed_koff, koff_value=koff_value,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
@@ -4040,7 +4126,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              shared_smax=False,
                                              fixed_t0=True,
                                              assoc_mask_lst=None, disso_mask_lst=None, *, cycle_id=None,
-                                             cycle_transitions=None, phase_switches=None):
+                                             cycle_transitions=None, phase_switches=None, association_delays=None):
     """Calculate the k_off profile interval for a supplied RSS threshold.
 
     Parameters
@@ -4084,6 +4170,9 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -4135,6 +4224,7 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
             fixed_t0=fixed_t0,
             s0_guesses=s0_guesses,
             cycle_id=cycle_id, cycle_transitions=cycle_transitions, phase_switches=phase_switches,
+            association_delays=association_delays,
             fixed_koff=True, koff_value=Koff,
             assoc_mask_lst=assoc_mask_lst, disso_mask_lst=disso_mask_lst)
 
@@ -4157,7 +4247,8 @@ def fit_bivalent_analyte_assoc_and_disso(
     fixed_kd2=False, kd2_value=None,
     assoc_mask_lst=None, disso_mask_lst=None,
     rtol=1e-8, coarse=False,
-    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None, phase_switches=None,
+    *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
+    phase_switches=None, association_delays=None,
     fixed_Kd1=False, Kd1_value=None, fixed_koff1=False, koff1_value=None,
     Kd2_value=None,
 ):
@@ -4234,6 +4325,9 @@ def fit_bivalent_analyte_assoc_and_disso(
     cycle_transitions : sequence, optional
         A (dissociation tail, association head) pair for each recorded
         transition from a preceding injection, otherwise None.
+    association_delays : sequence, optional
+        Seconds from a known empty start to the first association reading per
+        trace. Use zero for linked steps and fitted starting occupancies.
     phase_switches : sequence, optional
         Each entry is None or (association duration from first sample,
         delay to first dissociation sample) in seconds at the recorded switch.
@@ -4284,7 +4378,7 @@ def fit_bivalent_analyte_assoc_and_disso(
         assoc_signal_lst, assoc_mask_lst, rmax_start, responses, signal_scale=0.75)
 
     assoc_grid, disso_grid, assoc_points, disso_points = _phase_evaluation_times(
-        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches)
+        time_lst_assoc, time_lst_disso, cycle_transitions, phase_switches, association_delays)
 
     _a_offsets = np.concatenate([[0], np.cumsum([len(t) for t in time_lst_assoc])]).astype(int)
     _d_offsets = (_a_offsets[-1] + np.concatenate([[0], np.cumsum([len(t) for t in time_lst_disso])])).astype(int)
