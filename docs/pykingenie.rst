@@ -97,6 +97,15 @@ pykingenie.main module
    :show-inheritance:
    :undoc-members:
 
+Surface QC configuration
+------------------------
+
+.. autoclass:: pykingenie.qc.PreFitQCConfig
+   :no-members:
+
+.. autoclass:: pykingenie.qc.PostFitQCConfig
+   :no-members:
+
 pykingenie.octet module
 -----------------------
 

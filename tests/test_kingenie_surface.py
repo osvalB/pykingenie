@@ -149,3 +149,42 @@ def test_missing_or_ambiguous_dose_identifies_the_cycle(tmp_path, second_cycle):
     }).to_csv(path, index=False)
     with pytest.raises(ValueError, match="Cycle 2.*one positive analyte concentration"):
         KinGenieCsv().read_csv(path)
+
+
+@pytest.mark.parametrize("doses", [[.1, .2, .12, .1], [.1, .1, .1], [.1, .2, .2, .3]])
+def test_mck_dose_after_wash_starts_an_independent_curve(tmp_path, doses):
+    parts = []
+    t, u = np.arange(61.), np.arange(21.)
+    for dose in doses:
+        assoc = one_site_association_analytical(t, 0., 10., .04, .6, dose)
+        wash = one_site_dissociation_analytical(u, assoc[-1], .04)
+        parts.append(pd.DataFrame({
+            "Time": np.r_[t, t[-1] + u],
+            "Signal": np.r_[assoc, wash],
+            "Smax": 10.,
+            "Analyte_concentration_micromolar_constant": np.r_[np.full(t.size, dose), np.zeros(u.size)],
+        }))
+    path = tmp_path / "repeat.csv"
+    pd.concat(parts).to_csv(path, index=False)
+    analyzer = KineticsAnalyzer()
+    exp = analyzer.load(path)
+    assert exp.no_sensors == len(doses)
+    analyzer.merge_ligand_conc_df()
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    fit = analyzer.fittings["simulation"]
+    assert fit.lig_conc_lst == doses
+    for x, y, frame in zip(fit.assoc_lst, fit.disso_lst, parts, strict=True):
+        np.testing.assert_allclose(np.r_[x, y], frame.Signal)
+    fit.fit_one_site_assoc_and_disso()
+    np.testing.assert_allclose(fit.params[:3], [.6, .04, 10.], rtol=1e-5)
+
+
+@pytest.mark.parametrize("label", [np.nan, 1.5, np.inf])
+def test_invalid_cycle_number_rejected_before_grouping(tmp_path, label):
+    data = pd.read_csv(csv_file_single_cycle)
+    data["Cycle"] = data["Cycle"].astype(float)
+    data.loc[0, "Cycle"] = label
+    path = tmp_path / "invalid-cycle.csv"
+    data.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="cycle number"):
+        KinGenieCsv().read_csv(path)

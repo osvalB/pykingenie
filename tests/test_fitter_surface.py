@@ -5,7 +5,7 @@ import pandas as pd
 from pykingenie.main                    import KineticsAnalyzer
 from pykingenie.kingenie_surface        import KinGenieCsv
 from pykingenie.fitter_surface                  import KineticsFitter
-from pykingenie.utils.fitting_general   import re_fit
+from pykingenie.utils.fitting_general   import re_fit, re_fit_2
 
 from pykingenie.utils.fitting_surface   import (
     fit_steady_state_one_site,
@@ -81,9 +81,11 @@ def test_get_k_off_initial_guess():
         lig_conc_lst=[1,2,3]
     )
 
-    # Verify raise ValueError if Kd_ss is not set
-    with pytest.raises(ValueError):
-        fitter_surface.get_k_off_initial_guess()
+    p0, low_bounds, high_bounds = fitter_surface.get_k_off_initial_guess()
+    assert p0 == [2, 0.01]
+    assert low_bounds[0] == 2 / 7e2
+    assert high_bounds[0] == 2 * 7e2
+    assert fitter_surface.Kd_ss is None
 
     # Set single cycle to True and run the method again - Kd_ss should be the median of the ligand concentrations
     fitter_surface.is_single_cycle = True
@@ -100,6 +102,28 @@ def test_get_k_off_initial_guess():
 
     # Verify that p0[0] is 5
     assert p0[0] == 5, f"Expected p0[0] to be 5, got {p0[0]}."
+
+
+@pytest.mark.parametrize("kd_ss", [np.nan, np.inf, 0.0, -1.0])
+def test_kinetic_kd_seed_uses_finite_positive_doses_when_kd_ss_is_invalid(kd_ss):
+    concentrations = np.array([0.0, -1.0, 0.05, 0.35, 1.4, np.nan, np.inf])
+    time = np.arange(3.0)
+    fitter = KineticsFitter([time] * len(concentrations), [time] * len(concentrations), concentrations)
+    fitter.Kd_ss = kd_ss
+
+    p0, _, _ = fitter.get_k_off_initial_guess()
+
+    assert p0[0] == pytest.approx(0.35)
+    np.testing.assert_equal(fitter.Kd_ss, kd_ss)
+    assert fitter.fit_params_ss is None
+
+
+def test_kinetic_kd_seed_requires_a_positive_dose_when_kd_ss_is_missing():
+    time = np.arange(3.0)
+    fitter = KineticsFitter([time, time], [time, time], [0.0, np.nan])
+
+    with pytest.raises(ValueError, match="requires a finite, positive concentration"):
+        fitter.get_k_off_initial_guess()
 
 
 def test_fit_steady_state():
@@ -336,19 +360,87 @@ def test_get_k_off_initial_guess_with_dissociation_data_branch():
         steady_state_signal=np.linspace(0.1, 1.0, 6),
     )
     fitter_surface.Kd_ss = 0.5
-    fitter_surface.disso_lst = [np.array([1.0, 0.8, 0.6])]
-    fitter_surface.time_disso_lst = [np.array([0.0, 1.0, 2.0])]
-
-    def _fake_fit_disso():
-        fitter_surface.k_off = 0.02
-
-    fitter_surface.fit_one_site_dissociation = _fake_fit_disso
+    time = np.arange(0., 80., 2.)
+    fitter_surface.disso_lst = [np.exp(-0.02 * time)]
+    fitter_surface.time_disso_lst = [time]
 
     p0, low_bounds, high_bounds = fitter_surface.get_k_off_initial_guess()
 
-    assert p0 == [0.5, 0.02]
-    assert low_bounds == [0.5 / 7e2, 0.02 / 7e2]
-    assert high_bounds == [0.5 * 7e2, 0.02 * 7e2]
+    assert p0 == pytest.approx([0.5, 0.02])
+    assert low_bounds == pytest.approx([0.5 / 7e2, 0.02 / 7e2])
+    assert high_bounds == pytest.approx([0.5 * 7e2, 0.02 * 7e2])
+    assert fitter_surface.fit_results == {}
+
+
+@pytest.mark.parametrize("rate", [None, np.nan, 1e-7, 10.0],
+                         ids=["solver-error", "nonfinite-rate", "lower-bound", "upper-bound"])
+def test_koff_initialization_uses_default_bounds_when_the_seed_is_unavailable(monkeypatch, rate):
+    time = np.arange(0., 80., 2.)
+    signal = np.exp(-0.02 * time)
+    fitter = KineticsFitter([time], [signal], [0.5], [time], [signal])
+
+    def estimate(*args):
+        if rate is None:
+            raise RuntimeError("could not estimate a decay")
+        return [rate, 1.0], None, []
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+
+    p0, lower, upper = fitter.get_k_off_initial_guess()
+
+    assert p0 == [0.5, 0.01]
+    assert lower == [0.5 / 7e2, 1e-7]
+    assert upper == [0.5 * 7e2, 10.0]
+
+
+# Added with AI assistance.
+@pytest.mark.parametrize("offset", [0., 0.001, np.nan], ids=["tie", "worse", "nonfinite"])
+def test_koff_initialization_requires_improvement_over_a_constant_per_wash(monkeypatch, offset):
+    time = np.arange(3.)
+    signals = [np.array([1., 1.1, 1.2]), np.array([10., 10.1, 10.2])]
+    fit = KineticsFitter([time] * 2, signals, [0.1, 1.], [time] * 2, signals)
+
+    def estimate(signals, *args):
+        # Each response level fits better than a pooled mean, even with no decay.
+        predictions = [np.full_like(y, np.mean(y) + offset) for y in signals]
+        return [2e-7, 1.1, 10.1], None, predictions
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+    start, low, high = fit.get_k_off_initial_guess()
+    assert (start[1], low[1], high[1]) == (0.01, 1e-7, 10.)
+
+
+@pytest.mark.filterwarnings("ignore:Covariance of the parameters could not be estimated")
+def test_koff_initialization_accepts_an_informative_two_point_decay():
+    time = np.array([0., 20.])
+    signal = np.exp(-0.04 * time)
+    fit = KineticsFitter([time], [signal], [0.5], [time], [signal])
+    start, low, high = fit.get_k_off_initial_guess()
+    assert start[1] == pytest.approx(0.04, rel=1e-5)
+    assert (low[1], high[1]) == pytest.approx((start[1] / 700, start[1] * 700))
+
+
+def test_koff_initialization_uses_only_valid_paired_samples(monkeypatch):
+    time = np.arange(8.0)
+    signal = np.exp(-0.02 * time)
+    partly_missing = signal.copy()
+    partly_missing[4] = np.nan
+    fitter = KineticsFitter(
+        [time] * 6, [signal] * 6, [0.5] * 6,
+        [["invalid"], [], time, time, time, time],
+        [[1.0], [], signal[:-1], np.zeros_like(signal), -signal, partly_missing],
+        trim_time=3,
+    )
+
+    def estimate(signals, times, *args):
+        assert len(signals) == len(times) == 1
+        np.testing.assert_array_equal(times[0], time[[3, 5, 6, 7]])
+        np.testing.assert_array_equal(signals[0], signal[[3, 5, 6, 7]])
+        return [0.02, signal[3]], None, [signal[[3, 5, 6, 7]]]
+
+    monkeypatch.setattr("pykingenie.fitter_surface.fit_one_site_dissociation", estimate)
+
+    assert fitter.get_k_off_initial_guess()[0] == [0.5, 0.02]
 
 
 def test_calculate_ci95_failure_returns_empty_dataframe():
@@ -383,13 +475,8 @@ def test_fit_one_site_association():
 
     fitter_surface = create_fitter(test_file_1)
 
-    # catch value error if we did not obtain Kd_ss first
-    with pytest.raises(ValueError):
-
-        fitter_surface.fit_one_site_association(shared_smax=True)
-
-    fitter_surface.fit_steady_state()
     fitter_surface.fit_one_site_association(shared_smax=True, calc_loo=True)
+    assert fitter_surface.Kd_ss is None
     # Check if the fitting was successful - Kd should be between 9 and 11
     assert 9 < fitter_surface.Kd < 11, f"Expected Kd to be between 9 and 11, got {fitter_surface.Kd}."
 
@@ -435,6 +522,27 @@ def test_fit_one_site_dissociation_with_timelimit():
     assert (fs.k_off_loo_mean + fs.k_off_loo_std*2) > 0.01 * 0.95 # 5 % tolerance error for k_off
 
 
+def test_dissociation_only_fit_skips_unidentifiable_leave_one_out_folds():
+    elapsed = np.arange(21.0)
+    signal = 4 * np.exp(-0.03 * elapsed)
+    fitter = KineticsFitter([elapsed], [signal], [0.1], [elapsed], [signal], trim_time=5)
+
+    fitter.fit_one_site_dissociation(calc_loo=True)
+
+    assert fitter.k_off == pytest.approx(0.03)
+    assert fitter.k_off_loo == []
+    assert np.isnan(fitter.k_off_loo_mean)
+    assert np.isnan(fitter.k_off_loo_std)
+
+
+def test_dissociation_only_fit_requires_dissociation_phases():
+    times = np.arange(21.0)
+    fitter = KineticsFitter([times], [times], [0.1])
+
+    with pytest.raises(ValueError, match="requires dissociation signals and times"):
+        fitter.fit_one_site_dissociation()
+
+
 def test_fit_single_exponentials():
 
     fitter_surface = create_fitter(test_file_1)
@@ -451,7 +559,9 @@ def test_fit_single_exponentials():
     )
 
 
-def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, TypeError, None],
+                         ids=["nonconvergence", "invalid-value", "invalid-shape", "nonfinite-result"])
+def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch, error):
 
     import pykingenie.fitter_surface as module
 
@@ -462,7 +572,9 @@ def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
     def fail_on_second_curve(y, t):
         calls.append(1)
         if len(calls) == 2:
-            raise RuntimeError("Optimal parameters not found")
+            if error is not None:
+                raise error("could not fit this trace")
+            return [0.0, 1.0, np.inf], None, None
         return original(y, t)
 
     monkeypatch.setattr(module, "fit_single_exponential_fast", fail_on_second_curve)
@@ -470,6 +582,22 @@ def test_fit_single_exponentials_keeps_nan_for_unfittable_curve(monkeypatch):
 
     assert np.isnan(fitter_surface.k_obs[1])
     assert np.isfinite(np.delete(fitter_surface.k_obs, 1)).all()
+
+def test_fit_single_exponentials_uses_distinct_finite_points_after_trimming():
+    time = np.arange(12.0)
+    signal = 2.0 * (1 - np.exp(-0.2 * time))
+    nonfinite = signal.copy()
+    nonfinite[-1] = np.nan
+    fitter = KineticsFitter(
+        [[], time[:4], [0., 2., 2., 3., 3.], time, time[:-1], time.tolist()],
+        [[], signal[:4], signal[:5], nonfinite, signal, signal.tolist()],
+        [1.0] * 6, trim_time=2,
+    )
+    fitter.fit_single_exponentials()
+
+    assert np.isnan(fitter.k_obs[:-1]).all()
+    assert fitter.k_obs[-1] == pytest.approx(0.2)
+
 
 def test_fit_one_site_assoc_and_disso_0():
 
@@ -618,14 +746,9 @@ def test_fit_one_site_assoc_and_disso_1():
 
     fitter_surface = create_fitter(test_file_2)
 
-    # catch value error if we did not obtain Kd_ss first
-    with pytest.raises(ValueError):
-        fitter_surface.fit_one_site_assoc_and_disso(shared_smax=True,fixed_t0=True,fit_ktr=True)
-
-    fitter_surface.Kd_ss = 0.5
     fitter_surface.Smax_upper_bound_factor = 50
-
     fitter_surface.fit_one_site_assoc_and_disso(shared_smax=True, fixed_t0=True, fit_ktr=True, calc_loo=True)
+    assert fitter_surface.Kd_ss is None
 
     # Check if ktr is between 0.004 and 0.006
     ktr_fitted = fitter_surface.fit_params_kinetics['Ktr'].iloc[0]
@@ -766,3 +889,17 @@ def test_fit_one_site_assoc_and_disso_if_non_shared_smax():
 
     assert (fs.k_off_loo_mean - fs.k_off_loo_std*2) < 0.01 * 1.05 # 5 % tolerance error for k_off
     assert (fs.k_off_loo_mean + fs.k_off_loo_std*2) > 0.01 * 0.95 # 5 % tolerance error for k_off
+
+
+def test_joint_refit_respects_physical_upper_limits():
+    def refit(*, initial_parameters, low_bounds, high_bounds):
+        np.testing.assert_allclose(high_bounds, [10.0, 1.0])
+        return initial_parameters, None, [], []
+
+    *_, high = re_fit_2(
+        [0.99, 0.99], None, [], [], refit,
+        low_bounds=[0.0, 0.0], high_bounds=[1.0, 1.0], times=1,
+        high_limits=[np.inf, 1.0],
+    )
+
+    np.testing.assert_allclose(high, [10.0, 1.0])

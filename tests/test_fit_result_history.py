@@ -106,9 +106,10 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError('optimizer failed')
 
-    monkeypatch.setattr(surface_module, 'fit_one_site_dissociation', fail)
-    with pytest.raises(RuntimeError, match='optimizer failed'):
-        fitter.fit_one_site_dissociation()
+    with monkeypatch.context() as patch:
+        patch.setattr(surface_module, 'fit_one_site_dissociation', fail)
+        with pytest.raises(RuntimeError, match='optimizer failed'):
+            fitter.fit_one_site_dissociation()
     assert set(fitter.fit_results) == {ONE_SITE}
     assert fitter.active_fit_result == ONE_SITE
     assert fitter.model == ONE_SITE
@@ -117,6 +118,7 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     assert fitter._fit_in_progress is False
 
     # The same guarantee applies to a failed refit of an existing key.
+    monkeypatch.setattr(surface_module, 'fit_one_site_assoc_and_disso', fail)
     with pytest.raises(RuntimeError, match='optimizer failed'):
         fitter.fit_one_site_assoc_and_disso(shared_smax=False)
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['params'], saved['params'])
@@ -231,6 +233,31 @@ def test_analyzer_updates_archived_bounds_and_kobs(fitter):
     assert set(fitter.fit_results) == {ONE_SITE, 'one_site_dissociation'}
 
 
+def test_analyzer_failed_refit_deactivates_previous_kinetics_but_keeps_history(fitter, monkeypatch):
+    analyzer = KineticsAnalyzer(postfit_qc=False)
+    analyzer.add_fitting(fitter, "sample")
+    assert analyzer.submit_kinetics_fitting(shared_smax=True) == ([fitter], [])
+    previous = fitter.fit_params_kinetics.copy()
+    previous_kobs = fitter.k_obs.copy()
+    analyzer.get_fitting_results()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("optimizer failed")
+
+    monkeypatch.setattr(surface_module, "fit_one_site_dissociation", fail)
+    with pytest.warns(UserWarning, match="dissociation-only fit failed, optimizer failed"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="dissociation", force=True) == ([], [fitter])
+
+    assert fitter.active_fit_result is None
+    assert fitter.fit_params_kinetics_bounds is None
+    assert analyzer.fit_params_kinetics_all.empty
+    assert analyzer.get_fitting_results().empty
+    assert analyzer.create_export_df(type="fit").empty
+    fitter.restore_fit_result(ONE_SITE, shared_smax=True)
+    pd.testing.assert_frame_equal(fitter.fit_params_kinetics, previous)
+    np.testing.assert_array_equal(fitter.k_obs, previous_kobs)
+
+
 def test_analyzer_can_skip_kobs(fitter):
     # This test is AI generated.
     analyzer = KineticsAnalyzer()
@@ -243,6 +270,35 @@ def test_analyzer_can_skip_kobs(fitter):
     fitter.fit_single_exponentials()
     assert len(fitter.k_obs) == 4
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['k_obs'], fitter.k_obs)
+
+
+@pytest.mark.parametrize("region", ["association", "association_dissociation"])
+def test_analyzer_keeps_fit_and_runs_postfit_qc_when_one_kobs_is_unavailable(region):
+    kd, koff, smax = 0.30, 0.02, 5.0
+    concentrations = [0.10, 0.35, 1.40]
+    long_assoc = np.arange(0.0, 50.0, 2.0)
+    assoc_time = [np.array([0.0, 2.0]), long_assoc, long_assoc]
+    disso_time = np.arange(0.0, 80.0, 2.0)
+    assoc = [one_site_association_analytical(t, 0, smax, koff, kd, c)
+             for t, c in zip(assoc_time, concentrations, strict=True)]
+    disso = [signal[-1] * np.exp(-koff * disso_time) for signal in assoc]
+    fitter = KineticsFitter(
+        assoc_time, assoc, concentrations, [disso_time] * 3, disso, cycle_id=(None,) * 3,
+    )
+    fitter.fit_steady_state_one_site()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, "sample")
+
+    successful, failed = analyzer.submit_kinetics_fitting(fitting_region=region, shared_smax=True)
+
+    assert successful == [fitter] and not failed
+    assert fitter.Kd == pytest.approx(kd)
+    assert fitter.k_off == pytest.approx(koff)
+    assert np.isnan(fitter.k_obs[0])
+    np.testing.assert_allclose(fitter.k_obs[1:], [koff * (1 + c / kd) for c in concentrations[1:]])
+    saved = fitter.fit_results[fitter.active_fit_result]
+    np.testing.assert_array_equal(saved["k_obs"], fitter.k_obs)
+    assert analyzer.postfit_qc_results["sample"] == {"flag": "pass", "reasons": []}
 
 
 def test_solution_models_preserve_results_on_the_same_fitter():
@@ -384,6 +440,7 @@ def test_validation_rejects_changed_data_before_restore_or_save(fitter, attribut
         lambda: fitter.restore_fit_result('original'),
         lambda: fitter.save_fit_result('stale'),
         fitter.create_fitting_bounds_table,
+        lambda: fitter.create_export_df(type='fit'),
         fitter.compare_saved_fits,
     ):
         with pytest.raises(ValueError, match='Fitting data have changed'):
@@ -394,12 +451,127 @@ def test_validation_rejects_changed_data_before_restore_or_save(fitter, attribut
     assert fitter.fit_results['original']['fit_data_fingerprint'] == fingerprint
 
 
+def test_changed_dose_blocks_active_results_until_refit(fitter):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'edited')
+    assert analyzer.submit_kinetics_fitting() == ([fitter], [])
+    previous = analyzer.get_fitting_results()
+    verdicts = copy.deepcopy(analyzer.postfit_qc_results)
+    fitter.lig_conc_lst[0] = 0.02
+
+    for read in (
+        lambda: analyzer.create_export_df(type='fitted'),
+        analyzer.get_fitting_results,
+        analyzer.get_correlation_matrices,
+        analyzer.classify_kinetics_fits,
+        analyzer.check_parameter_bounds,
+        analyzer.check_kinetics_fit_rmse,
+    ):
+        with pytest.raises(ValueError, match='edited.*Fitting data have changed.*run a new fit'):
+            read()
+
+    # Reading the edited inputs and inspecting the previous submission remain possible.
+    assert analyzer.create_export_df()['Injection_concentration_micromolar'].iloc[0] == 0.02
+    assert 'edited' in analyzer.classify_fittings()
+    assert analyzer.postfit_qc_results == verdicts
+    pd.testing.assert_frame_equal(analyzer.fit_params_kinetics_all, previous)
+
+    assert analyzer.submit_kinetics_fitting(force=True) == ([fitter], [])
+    assert analyzer.get_fitting_results()['Concentration [µM]'].iloc[0] == 0.02
+    assert analyzer.create_export_df(type='fit')['Injection_concentration_micromolar'].iloc[0] == 0.02
+    assert 'edited' in analyzer.classify_kinetics_fits()
+
+
+def test_stale_dissociation_window_does_not_block_other_fits(fitter):
+    other = copy.deepcopy(fitter)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'edited')
+    analyzer.add_fitting(other, 'valid')
+    fitter.fit_one_site_dissociation(time_limit=100)
+    other.fit_one_site_assoc_and_disso()
+    fitter.trim_time = 5
+
+    with pytest.raises(ValueError, match='Fitting data have changed'):
+        fitter.get_dissociated_fractions()
+    with pytest.raises(ValueError, match='edited.*Fitting data have changed'):
+        analyzer.check_dissociation_fraction()
+    assert set(analyzer.classify_kinetics_fits(fitting_names=['valid'])) == {'valid'}
+    with pytest.raises(ValueError, match='edited.*Fitting data have changed'):
+        analyzer.classify_kinetics_fits()
+    fitter.trim_time = 0
+    assert set(analyzer.classify_kinetics_fits()) == {'edited', 'valid'}
+
+
+@pytest.mark.parametrize('field', ['time_disso_lst_subset', 'disso_lst_subset'])
+def test_dissociation_window_edit_blocks_reporting_and_preserves_snapshot(fitter, field):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'wash')
+    fitter.fit_one_site_dissociation(time_limit=50)
+    expected = analyzer.create_export_df(type='fit')
+    raw = analyzer.create_export_df()
+    getattr(fitter, field)[0] += 10
+
+    for read in (lambda: analyzer.create_export_df(type='fit'), analyzer.check_dissociation_fraction,
+                 analyzer.check_kinetics_fit_rmse, analyzer.classify_kinetics_fits):
+        with pytest.raises(ValueError, match='wash.*dissociation window'):
+            read()
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.save_fit_result('damaged')
+    assert 'damaged' not in fitter.fit_results
+    pd.testing.assert_frame_equal(analyzer.create_export_df(), raw)
+
+    # Switching models must not autosave the edited window over the original.
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.restore_fit_result('one_site_dissociation')
+    pd.testing.assert_frame_equal(analyzer.create_export_df(type='fit'), expected)
+    getattr(fitter, field).pop()
+    fitter.fit_one_site_dissociation(time_limit=50)
+    pd.testing.assert_frame_equal(analyzer.create_export_df(type='fit'), expected)
+
+
+def test_limited_fit_rejects_substitution_of_full_traces(fitter):
+    fitter.fit_one_site_dissociation(time_limit=50)
+    fitter.disso_lst_subset = fitter.disso_lst
+    fitter.time_disso_lst_subset = fitter.time_disso_lst
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.get_dissociated_fractions()
+
+
+def test_damaged_saved_window_cannot_replace_valid_fit(fitter):
+    fitter.fit_one_site_dissociation(time_limit=50)
+    fitter.save_fit_result('copy')
+    del fitter.fit_results['copy']['time_disso_lst_subset']
+    with pytest.raises(ValueError, match='dissociation window'):
+        fitter.restore_fit_result('copy')
+    assert fitter.active_fit_result == 'one_site_dissociation'
+    assert fitter.validate_fit_result()
+
+
+def test_changed_cycle_assignment_invalidates_predictions_and_qc(fitter):
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'cycles')
+    fitter.cycle_id = (0, 1, 2, 3)
+    fitter.is_single_cycle = True
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.cycle_id = np.asarray(fitter.cycle_id)
+    assert fitter.validate_fit_result()
+    fitter.calc_leave_one_out_errors()
+    assert len(fitter.Kd_loo) == 4
+    fitter.cycle_id = np.array([0, 0, 1, 1])
+    with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
+        analyzer.create_export_df(type='fit')
+    with pytest.raises(ValueError, match='cycles.*Fitting data have changed'):
+        analyzer.classify_kinetics_fits()
+    assert analyzer.create_export_df()['Cycle_ID'].unique().tolist() == [0, 1]
+
+
 def test_validation_accepts_equivalent_containers_and_recovered_data(fitter):
     fitter.fit_one_site_assoc_and_disso()
     fitter.assoc_lst = [trace.tolist() for trace in fitter.assoc_lst]
     fitter.lig_conc_lst = np.asarray(fitter.lig_conc_lst)
     fitter.names = ['renamed'] * 4
     assert fitter.validate_fit_result() is True
+    assert fitter.create_export_df(type='fit')['ID'].unique().tolist() == ['renamed']
     assert fitter.validate_fit_result(ONE_SITE, shared_smax=True) is True
     original = fitter.assoc_lst[0][0]
     fitter.assoc_lst[0][0] += 1
