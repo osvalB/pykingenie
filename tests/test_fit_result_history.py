@@ -35,6 +35,43 @@ def fitter():
     return fit
 
 
+def test_apparent_kd_follows_the_selected_fit(fitter):
+    assert fitter.Kd_app is None
+    with pytest.raises(ValueError, match='No active fit'):
+        fitter.get_apparent_Kd()
+    fitter.fit_one_site_assoc_and_disso()
+    kd = fitter.Kd
+    assert fitter.Kd_app == fitter.get_apparent_Kd() == kd
+    assert fitter.fit_results[ONE_SITE]['Kd_app'] == kd
+    assert fitter.fit_result_history[ONE_SITE][0]['Kd_app'] == kd
+
+    fitter.fit_one_site_dissociation()
+    assert fitter.Kd_app is None
+    with pytest.raises(ValueError, match='dissociation-only'):
+        fitter.get_apparent_Kd()
+    assert fitter.get_apparent_Kd(ONE_SITE) == kd
+    assert fitter.active_fit_result == 'one_site_dissociation'
+    fitter.restore_fit_result(ONE_SITE)
+    assert fitter.Kd_app == kd
+    fitter.clear_fittings()
+    assert fitter.Kd_app is None
+    fitter.lig_conc_lst[0] *= 2
+    with pytest.raises(ValueError, match='data have changed'):
+        fitter.get_apparent_Kd(ONE_SITE)
+
+
+def test_apparent_kd_rejects_unknown_saved_model_without_switching_fits(fitter):
+    fitter.fit_one_site_assoc_and_disso()
+    fitter.save_fit_result('unsupported')
+    fitter.fit_results['unsupported']['fit_model'] = 'unknown_model'
+
+    with pytest.raises(ValueError, match="Cannot determine apparent Kd for 'unknown_model'"):
+        fitter.get_apparent_Kd('unsupported')
+
+    assert fitter.active_fit_result == ONE_SITE
+    assert fitter.get_apparent_Kd() == fitter.Kd_app == fitter.Kd
+
+
 def test_model_switch_and_restore_for_export(fitter):
     fitter.fit_one_site_assoc_and_disso()
     expected_params = fitter.params.copy()
@@ -114,6 +151,7 @@ def test_failed_fit_preserves_history_and_active_result(fitter, monkeypatch):
     assert fitter.active_fit_result == ONE_SITE
     assert fitter.model == ONE_SITE
     np.testing.assert_array_equal(fitter.params, saved['params'])
+    assert fitter.Kd_app == saved['Kd_app']
     pd.testing.assert_frame_equal(fitter.fit_params_kinetics, saved['fit_params_kinetics'])
     assert fitter._fit_in_progress is False
 
@@ -162,6 +200,7 @@ def test_steady_state_results_survive_kinetics_fit(fitter):
     assert not hasattr(fitter, 'df_fit_ci95_details')
     assert set(fitter.fit_results) == {'steady_state_one_site', ONE_SITE}
     fitter.restore_fit_result('steady_state_one_site')
+    assert fitter.Kd_app == fitter.Kd_ss
     pd.testing.assert_frame_equal(fitter.fit_params_ss, expected)
     pd.testing.assert_frame_equal(fitter.df_fit_ci95_details, details)
     np.testing.assert_array_equal(fitter.signal_ss_fit, expected_signals)
@@ -181,6 +220,7 @@ def test_mass_transport_has_its_own_key(fitter, monkeypatch):
     monkeypatch.setattr(surface_module, 'fit_one_site_assoc_and_disso_ktr', mass_transport)
     monkeypatch.setattr(fitter, '_mtl_start_candidates', lambda *args: [])
     fitter.fit_one_site_assoc_and_disso(fit_ktr=True)
+    assert fitter.Kd_app == fitter.Kd
     assert set(fitter.fit_results) == {ONE_SITE, 'one_site_mass_transport'}
     assert fitter.fit_results['one_site_mass_transport']['fit_settings']['fit_ktr'] is True
     np.testing.assert_array_equal(fitter.fit_results[ONE_SITE]['params'], saved)
@@ -645,8 +685,26 @@ def test_comparison_scores_and_optional_bic_sorting_preserve_active_fit(fitter):
         expected_bic = n * math.log(rss / n) + k * math.log(n)
         assert comparison.loc[name, 'Reduced χ²'] == pytest.approx(rss / (n - k))
         assert comparison.loc[name, 'BIC'] == pytest.approx(expected_bic)
+        assert comparison.loc[name, 'Kd_app'] == state['Kd']
     assert fitter.active_fit_result == active
     np.testing.assert_array_equal(fitter.params, params)
+
+
+def test_ranked_apparent_kd_uses_the_settings_of_each_row(fitter):
+    fitter.fit_one_site_assoc_and_disso(shared_smax=True)
+    fitter.save_fit_result('shared')
+    shared_kd = fitter.Kd_app
+    fitter.fit_one_site_assoc_and_disso(shared_smax=False)
+    local_kd = fitter.Kd_app
+    assert shared_kd != local_kd
+
+    ranked = fitter.compare_saved_fits(sort_by='BIC')
+    by_setting = {row['Fit settings']['shared_smax']: row['Kd_app']
+                  for _, row in ranked.iterrows()}
+    assert by_setting == {True: shared_kd, False: local_kd}
+    assert fitter.get_apparent_Kd('shared') == shared_kd
+    assert fitter.get_apparent_Kd(ONE_SITE) == local_kd
+    assert fitter.Kd_app == local_kd
 
 
 def test_default_comparison_includes_each_configuration_once(fitter):
@@ -656,6 +714,7 @@ def test_default_comparison_includes_each_configuration_once(fitter):
     comparison = fitter.compare_saved_fits()
     assert len(comparison) == 2
     assert set(comparison['Parameter count']) == {3, 6}
+    assert comparison['Kd_app'].tolist() == [state['Kd'] for state in fitter.fit_result_history[ONE_SITE]]
     comparison.iloc[0]['Fit settings']['shared_smax'] = 'changed'
     assert all(isinstance(state['fit_settings']['shared_smax'], bool)
                for state in fitter.fit_result_history[ONE_SITE])
@@ -677,6 +736,7 @@ def test_comparison_refuses_different_regions_or_time_limits(fitter):
               for observed, time, predicted in zip(
                   fitter.disso_lst, fitter.time_disso_lst, state['signal_disso_fit']))
     comparison = fitter.compare_saved_fits('short')
+    assert pd.isna(comparison.loc['short', 'Kd_app'])
     assert comparison.loc['short', 'Reduced χ²'] == pytest.approx(rss / (n - 5))
 
 
@@ -696,7 +756,7 @@ def test_empty_comparison_has_expected_columns(fitter):
     comparison = fitter.compare_saved_fits()
     assert comparison.empty
     assert comparison.columns.tolist() == [
-        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC',
+        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC', 'Kd_app',
     ]
 
 
@@ -714,6 +774,7 @@ def test_solution_comparison_counts_offsets_amplitudes_and_rates(method, kwargs,
     solution = KineticsFitterSolution('sample', signals, concentrations, [1] * 2, [t] * 2)
     getattr(solution, method)(**kwargs)
     comparison = solution.compare_saved_fits()
+    assert 'Kd_app' not in comparison
     assert comparison['Parameter count'].iloc[0] == parameter_count
     rss = sum(np.sum((observed - predicted) ** 2)
               for observed, predicted in zip(solution.assoc_lst, solution.signal_assoc_fit))
@@ -727,6 +788,7 @@ def test_steady_state_comparison_uses_steady_state_points(fitter):
     fitter.names = ['sample']
     fitter.fit_steady_state_one_site()
     comparison = fitter.compare_saved_fits()
+    assert comparison['Kd_app'].iloc[0] == fitter.Kd_ss
     observed = np.concatenate(fitter.signal_ss)
     predicted = np.concatenate(fitter.signal_ss_fit)
     rss = np.sum((observed - predicted) ** 2)

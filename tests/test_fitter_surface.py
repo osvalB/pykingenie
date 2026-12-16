@@ -277,6 +277,11 @@ def test_fit_steady_state_two_site_non_cooperative():
 
     fitter_surface.fit_steady_state_two_site(fit_sigma=False)
 
+    assert fitter_surface.Kd_app == fitter_surface.Kd_ss
+    assert fitter_surface.get_apparent_Kd(midpoint='proteins') == pytest.approx(
+        Kd_true * (np.sqrt(2) - 1))
+    with pytest.raises(ValueError, match='midpoint'):
+        fitter_surface.get_apparent_Kd(midpoint='unknown')
     assert np.isclose(fitter_surface.Kd_ss, Kd_true, rtol=1e-2)
 
     df = fitter_surface.fit_params_ss
@@ -300,6 +305,12 @@ def test_fit_steady_state_two_site_cooperative():
 
     assert np.isclose(fitter_surface.Kd_ss, Kd_true, rtol=1e-2)
     assert np.isclose(fitter_surface.sigma_ss, sigma_true, rtol=1e-2)
+    # Unit response per occupied site, then unit response per bound protein.
+    kd, sigma = fitter_surface.Kd_ss, fitter_surface.sigma_ss
+    assert steady_state_two_site_cooperative(fitter_surface.Kd_app, 1, 2, kd, sigma) == pytest.approx(1)
+    protein_midpoint = fitter_surface.get_apparent_Kd(midpoint='proteins')
+    assert steady_state_two_site_cooperative(protein_midpoint, 1, 1, kd, sigma) == pytest.approx(0.5)
+    assert fitter_surface.Kd_app == fitter_surface.get_apparent_Kd()
 
     df = fitter_surface.fit_params_ss
     assert np.isclose(df["Rmax_PL"].iloc[0], Rmax_PL_true, rtol=1e-2)
@@ -477,6 +488,7 @@ def test_fit_one_site_association():
 
     fitter_surface.fit_one_site_association(shared_smax=True, calc_loo=True)
     assert fitter_surface.Kd_ss is None
+    assert fitter_surface.Kd_app == fitter_surface.Kd
     # Check if the fitting was successful - Kd should be between 9 and 11
     assert 9 < fitter_surface.Kd < 11, f"Expected Kd to be between 9 and 11, got {fitter_surface.Kd}."
 
@@ -723,6 +735,10 @@ def test_fit_two_site_assoc_and_disso_df_shapes_kingenie_csv():
             assert 'sigma' not in df_fit.columns
             assert 'sigma' not in df_err.columns
 
+        sigma = df_fit['sigma'].iloc[0] if fit_sigma else 1
+        assert steady_state_two_site_cooperative(
+            fitter_surface.Kd_app, 1, 2, fitter_surface.Kd, sigma) == pytest.approx(1)
+
         expected_rows = 1 if shared_smax else n_curves
         assert len(df_fit) == expected_rows
         assert len(df_err) == expected_rows
@@ -864,7 +880,7 @@ def test_fit_one_site_assoc_and_disso_if():
     fs = fitter_surface
     assert 0.08 < fs.k_on < 0.12, f"Expected k_on to be between 0.08 and 0.12, got {fs.k_on}."
     assert 0.008 < fs.k_off < 0.012, f"Expected k_off to be between 0.008 and 0.012, got {fs.k_off}."
-    kd_app = fs.k_off / fs.k_on * fs.k_rev / (fs.k_c + fs.k_rev)
+    kd_app = fs.Kd_app
     assert np.isclose(kd_app, 0.1 / 1.1, rtol=0.02, atol=0), f"Expected apparent Kd near 0.0909, got {kd_app}."
 
     # Check the loo dataframe is created and has the correct shape
@@ -894,7 +910,7 @@ def test_fit_one_site_assoc_and_disso_if_non_shared_smax():
     fs = fitter_surface
     assert 0.08 < fs.k_on < 0.12, f"Expected k_on to be between 0.08 and 0.12, got {fs.k_on}."
     assert 0.008 < fs.k_off < 0.012, f"Expected k_off to be between 0.008 and 0.012, got {fs.k_off}."
-    kd_app = fs.k_off / fs.k_on * fs.k_rev / (fs.k_c + fs.k_rev)
+    kd_app = fs.get_apparent_Kd()
     assert np.isclose(kd_app, 0.1 / 1.1, rtol=0.02, atol=0), f"Expected apparent Kd near 0.0909, got {kd_app}."
 
     # Check the loo dataframe is created and has the correct shape

@@ -54,8 +54,30 @@ analysis.generate_fittings(analysis.combined_ligand_conc_df)
 fitted, failed = analysis.submit_kinetics_fitting(shared_smax=True)
 if failed:
     raise RuntimeError("A surface fit failed.")
-print(fitted[0].fit_params_kinetics)
+fit = fitted[0]
+print(fit.fit_params_kinetics)
+print(fit.Kd_app)  # µM at half occupancy of the surface sites
 plot_association_dissociation(analysis).show()
+```
+
+Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit.
+For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins
+with at least one occupied site, use `fit.get_apparent_Kd(midpoint="proteins")`.
+For heterogeneous ligands the calculation assumes equal response per occupied site.
+Bivalent analytes give one value per fitted Rmax. Dissociation alone leaves `Kd_app` as `None`.
+
+When comparing fits on the same observations, read `Kd_app` (µM) directly from the
+row for the settings you want. A model name passed to `get_apparent_Kd` selects the latest
+saved fit for that model. Numbered comparison labels such as `model [1]` are for display.
+Give a fit its own name before fitting again to retrieve it later.
+
+```python
+fit.save_fit_result("shared")  # save the fit above before changing settings
+fit.fit_one_site_assoc_and_disso(shared_smax=False)
+ranked = fit.compare_saved_fits(sort_by="BIC")
+print(ranked[["Model", "Fit settings", "BIC", "Kd_app"]])
+best_kd = ranked.iloc[0]["Kd_app"]
+shared_kd = fit.get_apparent_Kd("shared")
 ```
 
 Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_kinetics_fits()` for the post-fit verdict and reasons. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.

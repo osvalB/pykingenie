@@ -65,7 +65,7 @@ def store_fit_result(model, **variants):
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
                     self.fit_parameter_count = int(np.size(self.params))
-                self._store_parameter_bounds()
+                self._finalize_fit()
                 if not hasattr(self, 'model'):
                     self.model = key
                 self.active_fit_result = key
@@ -386,8 +386,10 @@ class KineticsFitterGeneral:
         -------
         pandas.DataFrame
             Model, Fit settings, Parameter count, Reduced χ² and BIC columns,
-            indexed by Result. Lower BIC is preferred. Empty archives return
-            an empty table with these columns.
+            indexed by Result. Lower BIC is preferred. Surface fits also include
+            Kd_app in µM at half site occupancy, with one value per fitted Rmax
+            for bivalent analytes and a missing value for dissociation alone.
+            Empty archives return an empty table with the same columns.
 
         Notes
         -----
@@ -431,6 +433,8 @@ class KineticsFitterGeneral:
             })
         columns = ['Result', 'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC']
         comparison = pd.DataFrame(rows, columns=columns).set_index('Result')
+        if 'Kd_app' in self._fit_output_attributes:
+            comparison['Kd_app'] = [copy.deepcopy(state.get('Kd_app')) for _, state in selected]
         return comparison if sort_by is None else comparison.sort_values('BIC', kind='stable')
 
     def clear_fittings(self):
@@ -468,6 +472,10 @@ class KineticsFitterGeneral:
         self.high_bounds = None
 
         return None
+
+    def _finalize_fit(self):
+        """Record derived results before the public fit is saved."""
+        self._store_parameter_bounds()
 
     def _store_parameter_bounds(self):
         """

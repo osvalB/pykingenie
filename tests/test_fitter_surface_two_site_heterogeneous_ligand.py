@@ -166,6 +166,9 @@ def test_fit_two_site_heterogeneous_ligand_assoc_and_disso_grid_search():
     assert np.isclose(fitter_surface.Kd2, truth["Kd2"], rtol=0.1)
     assert np.isclose(fitter_surface.k_off2, truth["koff2"], rtol=0.1)
     assert np.isclose(fitter_surface.fraction_site1, truth["fraction_site1"], rtol=0.1)
+    assert steady_state_two_site_heterogeneous_ligand(
+        fitter_surface.Kd_app, 1, fitter_surface.Kd1, fitter_surface.Kd2,
+        fitter_surface.fraction_site1) == pytest.approx(0.5)
     assert np.isclose(fitter_surface.Smax[0], truth["Rmax"][0], rtol=0.1)
 
     df_fit = fitter_surface.fit_params_kinetics
@@ -227,6 +230,9 @@ def test_fit_steady_state_two_site_heterogeneous_ligand_wrapper():
     assert np.isclose(fitter_surface.Kd1_ss, Kd1_true, rtol=0.05)
     assert np.isclose(fitter_surface.Kd2_ss, Kd2_true, rtol=0.05)
     assert np.isclose(fitter_surface.fraction_site1_ss, fraction_true, rtol=0.05)
+    assert steady_state_two_site_heterogeneous_ligand(
+        fitter_surface.Kd_app, 1, fitter_surface.Kd1_ss, fitter_surface.Kd2_ss,
+        fitter_surface.fraction_site1_ss) == pytest.approx(0.5)
     assert np.isclose(fitter_surface.fit_params_ss["Rmax"].iloc[0], Rmax_true, rtol=0.05)
     assert fitter_surface.fit_params_ss["Name"].tolist() == ["group_0"]
 
