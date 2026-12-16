@@ -8,6 +8,7 @@ from scipy.stats import median_abs_deviation
 
 from .processing import _kinetic_phase_arrays
 from ..qc import _DEFAULT_PREFIT_QC
+from .observations import observed_mask, observed_pairs, phase_origin
 
 
 def _variability_flag(value, warn, fail):
@@ -422,9 +423,8 @@ def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFI
             continue
         time = np.asarray(time, dtype=float)
         response = np.asarray(response, dtype=float)
-        if time.ndim != 1 or response.shape != time.shape or len(time) < 10:
-            return False
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 10 or not (np.diff(time) > 0).all():
             return False
 
         fraction = (time - time[0]) / (time[-1] - time[0])
@@ -619,13 +619,13 @@ def _response_span(time, signal, trim_time):
     Returns
     -------
     float
-        Response span, in signal units. NaN if fewer than 3 points were fitted or if
-        the signal contains NaN.
+        Response span, in signal units. NaN if fewer than 3 finite pairs were fitted.
     """
-    response = signal[time - time[0] >= trim_time]
+    response = signal[observed_mask(time, signal, trim_time)]
     if len(response) < 3:
         return np.nan
-    return float(np.percentile(np.abs(response - np.median(signal[:3])), 95))
+    baseline = np.median(signal[observed_mask(time, signal)][:3])
+    return float(np.percentile(np.abs(response - baseline), 95))
 
 
 def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise):
@@ -690,8 +690,9 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
         for i, (time, signal, fitted) in enumerate(zip(times, signals, fits)):
             # Score only the observation range covered by the predictions.
             time = np.asarray(time, dtype=float)[:len(fitted)]
-            residuals = np.asarray(signal, dtype=float)[:len(fitted)] - fitted
-            residuals = residuals[time - time[:1] >= fit.trim_time]
+            observed = np.asarray(signal, dtype=float)[:len(fitted)]
+            keep = observed_mask(time, observed, fit.trim_time)
+            residuals = observed[keep] - np.asarray(fitted)[keep]
 
             span = spans[i]
             rmse = percent = np.nan
@@ -839,9 +840,8 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
         if dose not in traces:
             continue
         time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        if time.ndim != 1 or time.shape != response.shape or len(time) < 2:
-            continue
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 2 or not (np.diff(time) > 0).all():
             continue
         traces[dose].append((time - time[0], response))
     if not all(traces.values()):
@@ -909,6 +909,11 @@ def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PR
             assoc = np.asarray(assoc, dtype=float)
             _, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
             start, end = np.median(assoc[-5:]), np.nan
+            if len(disso):
+                _, disso = observed_pairs(fit.time_disso_lst[i], disso)
+            if not np.isfinite(assoc).all() or not np.isfinite(fit.time_assoc_lst[i]).all():
+                _, observed = observed_pairs(fit.time_assoc_lst[i], assoc)
+                start = np.median(observed[-5:]) if observed.size else np.nan
             points, flag, noise = np.nan, 'not_evaluated', successive_noise(disso)
             if len(disso) >= 10:
                 end = np.median(disso[-5:])
@@ -975,7 +980,8 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
         time, signal = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
             continue
-        if not (np.isfinite(time).all() and np.isfinite(signal).all() and (np.diff(time) > 0).all()):
+        time, signal = observed_pairs(time, signal)
+        if len(time) < 6 or not (np.diff(time) > 0).all():
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
@@ -1033,9 +1039,8 @@ def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):
         if reference is None or (not fit.is_single_cycle and dose != highest):
             continue
         time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        if time.ndim != 1 or time.shape != response.shape or len(time) < 4:
-            continue
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 4 or not (np.diff(time) > 0).all():
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
@@ -1046,7 +1051,7 @@ def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):
         if not np.isfinite(baseline):
             continue
         drop = baseline - np.median(late)
-        assoc = np.asarray(assoc, dtype=float)
+        _, assoc = observed_pairs(fit.time_assoc_lst[i], assoc)
         height = np.median(assoc[-5:]) - baseline if len(assoc) else np.nan
         min_drop = config.below_baseline_response_fraction * height
         if drop > 0 and drop >= min_drop and drop >= config.below_baseline_noise_multiplier * successive_noise(response):
@@ -1082,6 +1087,9 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
 
         - Curve: number of the curve, from 1.
         - Concentration [µM]: analyte concentration of the curve.
+        - Valid association points: distinct positive elapsed times with finite
+          responses after trimming.
+        - Untrimmed association points: the same count before kinetic trimming.
         - Association end: median of the last 5 association points.
         - Association noise: noise of the association points.
         - Normalised slope: absolute normalised slope at the end of the association. NaN if
@@ -1099,14 +1107,18 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     """
     rows = []
     for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
-        time, assoc = np.asarray(time, dtype=float), np.asarray(assoc, dtype=float)
+        time, assoc = observed_pairs(time, assoc)
+        elapsed = time - phase_origin(fit.time_assoc_lst[i]) if time.size else time
+        positive = np.unique(elapsed[elapsed > 0])
+        count = np.count_nonzero(positive >= fit.trim_time)
         end = noise = slope = error = points = np.nan
         flag = 'not_evaluated'
         if len(assoc) >= 10:
             end, noise = np.median(assoc[-5:]), successive_noise(assoc)
-            if end > 0 and end >= min_signal_to_noise * noise:
-                n = max(len(assoc) // 5, 3)
-                last, scale = time[-n:], (time[-1] - time[0]) / end
+            n = max(len(assoc) // 5, 3)
+            last = time[-n:]
+            if end > 0 and end >= min_signal_to_noise * noise and np.ptp(last) > 0:
+                scale = (time[-1] - time[0]) / end
                 slope = abs(np.polyfit(last, assoc[-n:], 1)[0]) * scale
                 error = noise / (np.std(last) * np.sqrt(n)) * scale
                 flag = 'warn' if slope - error > max_slope else 'pass'
@@ -1114,11 +1126,12 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
                 start = assoc[0] if fit.is_single_cycle else 0.0
                 if end - start >= min_signal_to_noise * noise:
                     points = points_before(assoc > (start + end) / 2)
-        rows.append((i + 1, conc, end, noise, slope, error, points, flag))
+        rows.append((i + 1, conc, end, noise, slope, error, points, flag, count, positive.size))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
                                        'Normalised slope', 'Slope error', 'Points to half',
-                                       'Equilibrium flag'])
+                                       'Equilibrium flag', 'Valid association points',
+                                       'Untrimmed association points'])
 
 
 

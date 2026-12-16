@@ -97,7 +97,6 @@ def test_calc_leave_one_out_errors_rejects_unavailable_model(model):
 
 @pytest.mark.parametrize("model, method_name, expected", [
     ("association", "one_site_association_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
-    ("dissociation", "one_site_dissociation_loo", {"k_off_loo": 0.03}),
     ("one_site", "one_site_assoc_and_disso_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
     ("two_site", "two_site_assoc_and_disso_loo", {"Kd_loo": 0.5, "k_off_loo": 0.03}),
     ("cooperative", "two_site_assoc_and_disso_loo", {
@@ -141,6 +140,18 @@ def test_loo_skips_invalid_data_and_keeps_successful_fit(model, method_name, exp
     np.testing.assert_allclose(values.iloc[2], list(expected.values()), rtol=1e-5)
     assert fitter.df_fit_loo.shape == (1, len(expected))
     assert fitter.df_fit_loo.isna().all(axis=None)
+
+
+def test_loo_omitting_an_all_missing_wash_gives_no_rate_information():
+    """Skip the unmeasured wash and refit the two actual decays independently."""
+    fitter = _create_loo_fitter("dissociation")
+    fitter.fit_one_site_dissociation(calc_loo=True)
+    assert fitter.k_off == pytest.approx(0.03)
+    assert np.isnan(fitter.fit_params_kinetics.S0.iloc[2])
+    assert fitter.df_fit_loo_details.Trace.tolist() == [1, 2]
+    assert fitter.k_off_loo == pytest.approx([0.03, 0.03])
+    assert fitter.k_off_loo_mean == pytest.approx(0.03)
+    assert len(fitter.compare_saved_fits()) == 1
 
 
 def test_only_finite_estimates_count_per_parameter():
@@ -335,3 +346,25 @@ def test_dissociation_loo_keeps_original_trace_numbers_after_trimming():
     assert details["Smax_ID"].tolist() == [0, 1]
     assert details["Injection_concentration_micromolar"].tolist() == [0.1, 0.3]
     np.testing.assert_allclose(details["k_off [1/s]"], [0.03, 0.03], rtol=1e-5)
+
+
+@pytest.mark.parametrize("trim", [0, 2])
+def test_wash_refits_preserve_trace_numbers_and_original_amplitudes(trim):
+    t = np.arange(61.)
+    doses = [0.1, 0.3, 0.5, 1., 2.]
+    wash = [s0 * np.exp(-0.04 * t) for s0 in range(1, 6)]
+    wash[1][:] = np.nan
+    wash[2][:4] = np.nan
+    times = [t + 60 for _ in doses]
+    times[3][14] = np.inf
+    fit = KineticsFitter([t] * 5, [t / 10] * 5, doses, times, wash)
+    fit.trim_time = trim
+    fit.fit_one_site_dissociation(calc_loo=True)
+
+    np.testing.assert_allclose(fit.fit_params_kinetics.S0, [1, np.nan, 3, 4, 5])
+    assert np.isnan(fit.signal_disso_fit[1]).all()
+    assert fit.signal_disso_fit[2][0] == pytest.approx(3.)
+    assert fit.k_off == pytest.approx(0.04)
+    assert fit.df_fit_loo_details.Trace.tolist() == [1, 3, 4, 5]
+    assert fit.k_off_loo == pytest.approx([0.04] * 4)
+    assert len(fit.compare_saved_fits()) == 1

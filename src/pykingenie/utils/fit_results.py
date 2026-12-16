@@ -4,6 +4,8 @@ import hashlib
 
 import numpy as np
 
+from .observations import observed_mask, within_time_limit
+
 
 def _validate_active_result(name, fit):
     """Identify the affected sample when a recorded fit no longer matches its inputs."""
@@ -54,6 +56,8 @@ def surface_seed_fingerprint(fitter):
         _hash_array(digest, values)
     for signal in fitter.assoc_lst:
         _hash_array(digest, signal)
+    for time in fitter.time_assoc_lst:
+        _hash_array(digest, np.isfinite(time))
     return digest.hexdigest()
 
 
@@ -103,7 +107,7 @@ def dissociation_window(signal, time, time_limit):
     time = np.asarray(time)
     signal = np.asarray(signal)
     if time_limit > 0 and time.size:
-        keep = time < time.min() + time_limit
+        keep = within_time_limit(time, time_limit)
         return signal[keep], time[keep]
     return signal, time
 
@@ -155,7 +159,7 @@ def saved_fit_residuals(fitter, state):
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if phase != 'steady_state':
                 trim_time = getattr(fitter, 'trim_time', 0)
-                keep = time - time[:1] >= trim_time
+                keep = observed_mask(time, observed, trim_time)
                 observed, predicted, time = observed[keep], predicted[keep], time[keep]
             if (phase == 'dissociation' and state['fit_model'] == 'one_site_dissociation'
                     and not np.any(observed) and np.isnan(predicted).all()):

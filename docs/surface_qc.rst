@@ -126,8 +126,8 @@ fitters. It returns one result per dataset. The first entry in ``flags`` is
 blocking reason per fit type. Use the curve table, ``saturation``, and
 ``dose_order_inversion`` for the underlying diagnostics.
 
-Pre-fit QC operates on the measured arrays in the fitter, including samples
-that ``trim_time`` leaves out of kinetic fitting. Reference subtraction and
+Kinetic fitting counts association points after trimming. Steady-state
+fitting and other pre-fit checks use the measured arrays before trimming. Reference subtraction and
 alignment change those arrays and can change the flags. For example, aligning
 dissociation to the association endpoint can remove a loss that occurred before
 the first dissociation sample.
@@ -171,6 +171,25 @@ observed samples for which ``(t - t_first) / (t_last - t_first)`` is in the
 closed interval ``[0.75, 0.95]``. Sample-count rules count points regardless of
 sampling interval.
 
+Missing observations
+~~~~~~~~~~~~~~~~~~~~
+
+A reading contributes to a fit only when both the timestamp and response
+are finite. A blank response leaves the original phase clock intact.
+For example, if the first dissociation response is missing, the second
+response still occurs at its recorded elapsed time. The fitter does not
+interpolate missing responses. Raw exports retain the original readings.
+
+Pre-fit checks use the remaining finite pairs. The highest concentration
+needs at least ten such association readings for the equilibrium check.
+Kinetic fitting, leave-one-out refits, RSS profiles and residual statistics
+exclude missing pairs as well as any points excluded by time trimming.
+A dissociation-only fit needs at least one curve with finite responses at
+two distinct retained times. A leave-one-out estimate contributes to the
+rate summary only if the omitted curve and at least one remaining curve
+each meet that requirement.
+If fitting fails, the analyzer warns with the sample name and reason.
+
 Noise, association end, and points to half
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -198,16 +217,21 @@ Noise, association end, and points to half
   is ``Points to half``. A qualifying pair at the first sample gives 0.
   An insufficient rise or a missing pair leaves the count unavailable.
 
-Decision shared by both fit types
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Rules shared by both fit types
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If **every** curve at the highest concentration has ``Equilibrium flag =
-not_evaluated``, both fit types are blocked with the reason ``the highest
-concentration has too little association signal``. An evaluable ``warn`` or
-``pass`` at that concentration clears this gate. A lower concentration cannot
-clear it. This gate also blocks a one-curve dataset with fewer than 10
-association samples. When it blocks, its reason takes precedence for both
-fit types.
+Every curve needs **at least 10 valid association points** by default.
+Count distinct positive elapsed times using only finite timestamps and
+responses. Steady-state QC uses ``Untrimmed association points``. Kinetic
+QC uses ``Valid association points`` after trimming. With 12 points before
+trimming and 9 afterward, the curve passes this check for steady state
+and blocks kinetic fitting for the dataset. A curve with only 9 points
+before trimming blocks both fit types. Change the minimum with
+``analyzer.set_prefit_qc(association_min_points=10)``.
+
+Next, if every curve at the highest concentration has ``Equilibrium flag =
+not_evaluated``, both fit types are blocked for insufficient association
+signal. A lower concentration cannot clear this check.
 
 Steady-state fit decision
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -458,16 +482,17 @@ and curve exclusions for MCK. The steady-state submission method skips SCK
 fitters even with ``force=True``.
 
 For a **1:1 association-only fit** with free Smax, independent curves must
-cover at least two distinct positive concentrations. Count only retained
-samples strictly after the modeled association start. A blank, a fully
-trimmed curve and repeated observations at the same dose and elapsed time
-add no new dose or time information.
+cover at least two distinct positive concentrations. For the full fit and
+each leave-one-out refit, count only retained samples with a finite timestamp
+and response strictly after the modeled association start. A zero-dose blank,
+a fully trimmed curve and repeated observations at the same dose and elapsed
+time add no new dose or time information.
 
 * **Local Smax.** At least two doses must each have a curve with two
   distinct positive elapsed times. One sample can be matched by adjusting
   that curve's Smax alone. Two one-point replicates with separate Smax
-  values cannot be pooled. Extra sparse curves can remain in a fit that
-  has enough other curves.
+  values cannot be pooled. These model requirements still apply when
+  pre-fit QC is bypassed.
 * **Shared Smax.** Within each Smax group, count distinct pairs of dose and
   positive elapsed time. Each group uses one pair to determine its scale.
   Groups with at least two pairs must together cover two positive doses
@@ -1105,8 +1130,8 @@ with only one scored curve use the one-scored-curve rule.
 Dissociation fraction and parameter bounds
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* **Dissociation fraction.** Use the measured dissociation after removing
-  samples excluded by ``trim_time`` and all nonfinite responses. Let
+* **Dissociation fraction.** After applying ``trim_time``, keep only samples
+  with both a finite timestamp and a finite response. Let
   ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
   ``start`` and ``end`` of the first and last ``m`` samples. The fraction
   ``(start - end) / start`` is available only when ``m >= 1`` and

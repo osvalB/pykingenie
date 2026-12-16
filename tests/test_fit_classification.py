@@ -560,10 +560,10 @@ def test_dissociation_only_submission_reports_when_all_points_are_trimmed():
     fitter = simulate(**MEDIUM)
     fitter.trim_time = 250
     kinetics = analyzer(sample=fitter)
-    assert "kinetics_possible" in kinetics.classify_fittings()["sample"]["flags"]
+    assert "kinetics_blocked" in kinetics.classify_fittings()["sample"]["flags"]
 
     with pytest.warns(UserWarning, match="sample: dissociation-only fit failed.*two distinct retained times"):
-        successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation")
+        successful, failed = kinetics.submit_kinetics_fitting(fitting_region="dissociation", force=True)
 
     assert not successful and failed == [fitter]
     assert fitter.active_fit_result is None
@@ -702,7 +702,7 @@ RAMP_TIME = np.arange(100.0)
     ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 100)], True),
     ([[]], [RAMP_TIME], [np.linspace(0, 10, 100)], False),  # No association start time.
     ([[0.0]], [RAMP_TIME], [np.linspace(0, 10, 99)], False),  # Time and signal differ in length.
-    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], False),  # Missing value.
+    ([[0.0]], [RAMP_TIME], [np.r_[np.linspace(0, 10, 99), np.nan]], True),  # Enough finite observations remain.
     ([[0.0]], [np.arange(6.0)], [np.linspace(0, 10, 6)], False),  # Too few samples per window.
 ])
 def test_rising_dissociation_skips_unusable_curves(time_assoc, time_disso, disso, rises):

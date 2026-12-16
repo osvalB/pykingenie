@@ -962,8 +962,8 @@ class KineticsAnalyzer:
               Concentration [µM], Start signal, End signal, Dissociated fraction (NaN if
               the step is too short or its start signal is not positive) and Above
               threshold (bool). The start and end signals are the medians of up to
-              5 measured points at each end, after trim_time and removal of
-              nonfinite responses.
+              5 measured points at each end, using only finite time-response
+              pairs after trim_time.
 
         Raises
         ------
@@ -1101,7 +1101,9 @@ class KineticsAnalyzer:
 
         Run after generate_fittings or after adding surface fitters directly.
         Standard fitting submissions use this classification to decide which
-        datasets they can fit. Use set_prefit_qc to change the thresholds.
+        datasets they can fit. The minimum association point count applies
+        before trimming for steady state and after trimming for kinetics.
+        Use set_prefit_qc to change the thresholds.
         See :ref:`surface-prefit-qc` for the default MCK and SCK rules,
         their precedence, and single-curve cases. Returns an empty dictionary
         when pre-fit QC is disabled.
@@ -1133,7 +1135,7 @@ class KineticsAnalyzer:
             - 'dose_order_inversion': the result of check_dose_order_inversion
               for this fitting.
             - 'curves': one row per curve, with the one-based curve number,
-              concentration, association end and noise, normalised slope
+              concentration, valid association points, association end and noise, normalised slope
               and slope error, points to half, and the equilibrium, decay,
               and below-baseline flags.
         """
@@ -1188,6 +1190,19 @@ class KineticsAnalyzer:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
+
+            # Only kinetic fitting discards the start of each association.
+            for kind, column, window in (
+                ('steady_state', 'Untrimmed association points', 'before trimming'),
+                ('kinetics', 'Valid association points', 'after trimming'),
+            ):
+                short = df[df[column] < config.association_min_points]
+                if not short.empty:
+                    curve = short.iloc[0]
+                    reasons[kind] = (
+                        f"curve {curve['Curve']} has fewer than {config.association_min_points} finite "
+                        f"association points {window} (found {curve[column]})"
+                    )
 
             if 'kinetics' not in reasons and has_rising_dissociation(fit, df, config):
                 reasons['kinetics'] = 'the signal rises during dissociation'
@@ -1523,8 +1538,8 @@ class KineticsAnalyzer:
                 warnings.warn(f"{name}: {error}", stacklevel=2)
             except Exception as error:
                 failed_fits.append(kf)
-                if fitting_region == 'dissociation':
-                    warnings.warn(f"{name}: dissociation-only fit failed, {error}", stacklevel=2)
+                kind = 'dissociation-only' if fitting_region == 'dissociation' else 'kinetics'
+                warnings.warn(f"{name}: {kind} fit failed, {error}", stacklevel=2)
                 continue
             else:
                 successful_fits.append(kf)

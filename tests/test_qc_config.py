@@ -74,6 +74,7 @@ def test_analyzers_created_before_configs_use_defaults():
 
 @pytest.mark.parametrize(('kind', 'field', 'value'), [
     (PreFitQCConfig, 'association_min_signal_to_noise', np.inf),
+    (PreFitQCConfig, 'association_min_points', 0),
     (PreFitQCConfig, 'fast_association_min_points', 0),
     (PreFitQCConfig, 'fast_dissociation_min_points', 5.5),
     (PreFitQCConfig, 'equilibrium_max_slope', True),
@@ -463,3 +464,53 @@ def test_qc_setters_disable_reenable_and_clear_previous_verdicts(monkeypatch):
     analyzer.submit_kinetics_fitting(compute_k_obs=False)
     analyzer.init_fittings()
     assert analyzer.postfit_qc_results == {}
+
+
+@pytest.mark.parametrize('single_cycle', [False, True])
+@pytest.mark.parametrize('missing', ['time', 'response', 'duplicate'])
+def test_every_curve_needs_ten_valid_association_points(single_cycle, missing):
+    fit = surface_fit([ASSOCIATION / 2, ASSOCIATION], single_cycle=single_cycle)
+    fit.trim_time = 91
+    analyzer = with_fit(fit)
+    result = analyzer.classify_fittings()['sample']
+    assert result['curves']['Valid association points'].tolist() == [10, 10]
+    assert 'kinetics_possible' in result['flags']
+
+    # A single lower-dose curve with nine usable times blocks the dataset.
+    if missing == 'time':
+        fit.time_assoc_lst[0][95] = np.nan
+    elif missing == 'response':
+        fit.assoc_lst[0][95] = np.inf
+    else:
+        fit.time_assoc_lst[0][95] = fit.time_assoc_lst[0][94]
+    result = analyzer.classify_fittings()['sample']
+    assert result['curves']['Valid association points'].tolist() == [9, 10]
+    assert result['curves']['Untrimmed association points'].tolist() == [99, 100]
+    steady = 'steady_state_blocked' if single_cycle else 'steady_state_possible'
+    assert result['flags'] == [steady, 'kinetics_blocked']
+    with pytest.warns(UserWarning, match='curve 1 has fewer than 10.*after trimming.*found 9'):
+        analyzer.submit_kinetics_fitting()
+    assert not fit.fit_results
+    analyzer.set_prefit_qc(association_min_points=9)
+    assert 'kinetics_possible' in analyzer.classify_fittings()['sample']['flags']
+
+
+def test_replicate_with_only_nine_positive_times_blocks_both_fit_types():
+    fit = surface_fit([ASSOCIATION.copy(), ASSOCIATION.copy()])
+    fit.lig_conc_lst = [1., 1.]
+    fit.assoc_lst[0][0] = np.nan
+    fit.time_assoc_lst[1] = np.arange(10.)
+    fit.assoc_lst[1] = fit.assoc_lst[1][:10]
+    result = with_fit(fit).classify_fittings()['sample']
+    assert result['curves']['Valid association points'].tolist() == [100, 9]
+    assert result['curves']['Untrimmed association points'].tolist() == [100, 9]
+    assert 'curve 2 has fewer than 10' in result['reasons']['steady_state']
+    assert result['flags'] == ['steady_state_blocked', 'kinetics_blocked']
+
+
+def test_repeated_timestamp_blocks_prefit_without_fitting_a_slope():
+    fit = surface_fit([ASSOCIATION])
+    fit.time_assoc_lst[0][:] = 0
+    result = with_fit(fit).classify_fittings()['sample']
+    assert result['curves']['Valid association points'].item() == 0
+    assert result['flags'] == ['steady_state_blocked', 'kinetics_blocked']

@@ -595,7 +595,8 @@ def test_fit_single_exponentials_uses_distinct_finite_points_after_trimming():
     )
     fitter.fit_single_exponentials()
 
-    assert np.isnan(fitter.k_obs[:-1]).all()
+    assert np.isnan(np.asarray(fitter.k_obs)[[0, 1, 2, 4]]).all()
+    assert fitter.k_obs[3] == pytest.approx(0.2)  # One missing reading leaves enough valid points.
     assert fitter.k_obs[-1] == pytest.approx(0.2)
 
 

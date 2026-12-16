@@ -84,20 +84,26 @@ def test_fully_trimmed_second_dose_does_not_count():
         fitter.fit_one_site_association()
 
 
-def test_one_retained_point_at_lower_dose_cannot_constrain_local_smax_and_rates():
+@pytest.mark.parametrize("missing", [None, np.nan, np.inf, -np.inf])
+def test_one_retained_point_at_lower_dose_cannot_constrain_local_smax_and_rates(missing):
     # Previously both QC stages passed with Kd = 1.10 µM instead of 9 µM.
     t = np.arange(0.0, 120.01, 0.2)
-    times, doses = [t, t[:6]], [1.0, 0.5]
+    times, doses = [t, t[:6] if missing is None else t[:7]], [1.0, 0.5]
     signals = [one_site_association_analytical(time, 0.0, 50.0, 0.09, 9.0, dose)
                for time, dose in zip(times, doses)]
+    if missing is not None:
+        signals[1][-1] = missing
     fitter = KineticsFitter(times, signals, doses, name_lst=["sample"], trim_time=1.0)
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fitter, "sample")
-    assert "kinetics_possible" in analyzer.classify_fittings()["sample"]["flags"]
+    assert "kinetics_blocked" in analyzer.classify_fittings()["sample"]["flags"]
+    with pytest.warns(UserWarning, match="curve 2 has fewer than 10"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="association") == ([], [fitter])
 
+    # Bypassing QC still requires enough observations to identify both rates.
     with pytest.warns(UserWarning, match="two distinct positive elapsed times"):
         assert analyzer.submit_kinetics_fitting(
-            fitting_region="association", shared_smax=False) == ([], [fitter])
+            fitting_region="association", force=True, shared_smax=False) == ([], [fitter])
     assert not fitter.fit_results and fitter.params is None
     assert not analyzer.postfit_qc_results
     assert fitter.k_obs[0] == pytest.approx(0.1)
@@ -169,10 +175,14 @@ def test_two_single_points_cannot_resolve_two_rates_and_a_shared_scale():
     (True, [0, 0, 1], 1),
     (True, [0, 0, 0], 3),
 ])
-def test_sparse_dose_counts_in_refits_only_when_it_shares_a_scale(shared, groups, valid_folds):
+@pytest.mark.parametrize("blank", [False, True])
+def test_sparse_dose_counts_in_refits_only_when_it_shares_a_scale(shared, groups, valid_folds, blank):
     fitter = series([0.3, 1.0, 2.0], smax_id=groups, trim_time=1.0)
-    fitter.time_assoc_lst[-1] = fitter.time_assoc_lst[-1][:3]
-    fitter.assoc_lst[-1] = fitter.assoc_lst[-1][:3]
+    stop = 4 if blank else 3
+    fitter.time_assoc_lst[-1] = fitter.time_assoc_lst[-1][:stop]
+    fitter.assoc_lst[-1] = fitter.assoc_lst[-1][:stop]
+    if blank:
+        fitter.assoc_lst[-1][-1] = np.nan
     fitter.fit_one_site_association(shared_smax=shared, calc_loo=True)
     np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
     np.testing.assert_allclose(fitter.Kd_loo, [KD] * valid_folds)
@@ -439,10 +449,14 @@ def test_one_retained_sck_sample_cannot_separate_carryover_from_local_smax():
     fit = _short_second_injection()
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fit, "sck")
-    assert "kinetics_possible" in analyzer.classify_fittings()["sck"]["flags"]
+    assert "kinetics_blocked" in analyzer.classify_fittings()["sck"]["flags"]
+    with pytest.warns(UserWarning, match="curve 2 has fewer than 10"):
+        assert analyzer.submit_kinetics_fitting(fitting_region="association") == ([], [fit])
+
+    # Bypassing QC still requires enough observations to identify both rates.
     with pytest.warns(UserWarning, match="sck: .*SCK carryover"):
         assert analyzer.submit_kinetics_fitting(
-            fitting_region="association", shared_smax=False) == ([], [fit])
+            fitting_region="association", force=True, shared_smax=False) == ([], [fit])
     assert fit.params is None and not fit.fit_results
     assert not analyzer.postfit_qc_results
     np.testing.assert_allclose(fit.k_obs, [0.1, np.nan])
@@ -461,6 +475,14 @@ def test_local_sck_can_separate_carryover_with_two_retained_times(samples, trim)
     fit = _short_second_injection(samples, trim_time=trim)
     fit.fit_one_site_association(shared_smax=False)
     np.testing.assert_allclose(fit.params, [9.0, 0.09, 50.0, 50.0], rtol=1e-5)
+
+
+@pytest.mark.parametrize("samples,trim,missing_index", [(2, 0.0, 0), (7, 1.0, -1)])
+def test_missing_sck_response_cannot_supply_a_carryover_constraint(samples, trim, missing_index):
+    fit = _short_second_injection(samples, trim_time=trim)
+    fit.assoc_lst[1][missing_index] = np.nan
+    with pytest.raises(ValueError, match="SCK carryover"):
+        fit.fit_one_site_association(shared_smax=False)
 
 
 def test_duplicate_times_and_separate_smax_groups_do_not_resolve_carryover():
