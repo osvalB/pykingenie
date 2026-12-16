@@ -55,6 +55,15 @@ def _updated_qc_config(current, config, default, changes):
     return replace(config, **changes) if changes else config
 
 
+# Added with AI assistance.
+def _dissociation_fraction_flag(curves):
+    """Score the highest dose in these curves, accepting any replicate above threshold."""
+    top = curves[curves['Concentration [µM]'] == curves['Concentration [µM]'].max()]
+    if top['Dissociated fraction'].isna().all():
+        return 'not_evaluated'
+    return 'pass' if top['Above threshold'].any() else 'warn'
+
+
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -824,12 +833,7 @@ class KineticsAnalyzer:
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
             df['Above threshold'] = df['Dissociated fraction'] > threshold
-            top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
-            if top['Dissociated fraction'].isna().all():
-                flag = 'not_evaluated'
-            else:
-                flag = 'pass' if top['Above threshold'].any() else 'warn'
-            results[name] = {'flag': flag, 'curves': df}
+            results[name] = {'flag': _dissociation_fraction_flag(df), 'curves': df}
 
         return results
 
@@ -1739,6 +1743,10 @@ class KineticsAnalyzer:
         post-fit QC is disabled. See :ref:`surface-postfit-qc` for the default
         decision rules, including how scored curves are counted in MCK and SCK.
 
+        If a dissociation-only fit omits the entire highest dose, weak decay
+        at the highest fitted dose adds a warning without changing how
+        parameter bounds are scored.
+
         Parameters
         ----------
         fitting_names : iterable of str, optional
@@ -1765,7 +1773,9 @@ class KineticsAnalyzer:
         results = {}
         for name, errors in self.check_kinetics_fit_rmse(_fitting_names=bounds).items():
             fail, warn = [], []
-            upper_limit = self.fittings[name].signal_disso_fit is not None and fractions[name]['flag'] == 'warn'
+            fit = self.fittings[name]
+            fraction = fractions[name]
+            upper_limit = fit.signal_disso_fit is not None and fraction['flag'] == 'warn'
 
             near = bounds[name]['parameters'].dropna(subset='Near bound')
             is_limit = upper_limit & near['Parameter'].str.startswith(('Kd', 'k_off')) & (near['Near bound'] == 'lower')
@@ -1791,6 +1801,13 @@ class KineticsAnalyzer:
 
             if upper_limit:
                 warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')
+            elif (fraction['flag'] == 'not_evaluated' and
+                  getattr(fit, 'fit_model', None) == 'one_site_dissociation'):
+                # A skipped dose must not hide weak decay or relax a bound failure.
+                indices = fit._dissociation_fit_data()[0]
+                if _dissociation_fraction_flag(fraction['curves'].iloc[indices]) == 'warn':
+                    warn.append('k_off may only be an upper limit because the highest fitted '
+                                'concentration barely dissociates')
 
             results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
 
@@ -1808,14 +1825,22 @@ class KineticsAnalyzer:
         Returns
         -------
         pandas.DataFrame
-            The combined data. Surface trace numbers restart for each fitting.
+            Surface exports include the analyzer's fitting name in ``Fitting``.
+            Use ``Fitting`` and ``Trace`` together to identify a curve because trace
+            numbers restart within each fitting. ``ID`` keeps the group or trace
+            name. Solution exports retain their original columns.
         """
         frames = []
         for name in self.fittings_names:
+            fit = self.fittings[name]
             try:
-                frames.append(self.fittings[name].create_export_df(type=type))
+                frame = fit.create_export_df(type=type)
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
+            if isinstance(fit, KineticsFitter):
+                frame['Fitting'] = name
+            frames.append(frame)
+
         # Empty exports from skipped fits can coerce numerical columns to object.
         populated = [frame for frame in frames if not frame.empty]
         if not populated:
