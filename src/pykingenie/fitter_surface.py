@@ -236,6 +236,14 @@ def _ci95_details(diagnostics, intervals, labels=None):
     return pd.DataFrame(rows)
 
 
+def _swap_heterogeneous_sites(params):
+    """Exchange both affinity/rate pairs and complement the site-1 fraction."""
+    swapped = np.array(params, dtype=float, copy=True)
+    swapped[:4] = swapped[[2, 3, 0, 1]]
+    swapped[4] = 1 - swapped[4]
+    return swapped
+
+
 def _ktr_column(group, *, rss=False):
     if rss:
         return f'Ktr {group + 1} [signal/(µM·s)]'
@@ -2835,6 +2843,10 @@ class KineticsFitter(KineticsFitterGeneral):
         shared_smax = self.shared_smax
         fixed_t0 = self.fixed_t0
 
+        # The solver and its bounds use increasing Kd. A legacy full fit may
+        # label the sites in reverse, so restore its labels before recording.
+        reversed_sites = self.params[0] > self.params[2]
+        start = _swap_heterogeneous_sites(self.params) if reversed_sites else self.params
         refits = _LOORefits(self, 'Kd1', 'k_off1', 'Kd2', 'k_off2', 'fraction_site1')
         state_refits = _loo_state_refit_indices(
             self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
@@ -2856,7 +2868,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
             temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
                 _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
+                    start, self.low_bounds, self.high_bounds, self.smax_id, i,
                     shared_smax=shared_smax, n_global=5,
                     group_blocks=(1,) * (not fixed_t0), response_width=1,
                 )
@@ -2882,6 +2894,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_loo, _, _, _ = fit_two_site_heterogeneous_ligand_assoc_and_disso(
                     **kwargs_loo
                 )
+                if reversed_sites:
+                    fit_loo = _swap_heterogeneous_sites(fit_loo)
                 refits.record(i, fit_loo)
             except Exception as error:
                 refits.failed(i, error)
@@ -3381,9 +3395,7 @@ class KineticsFitter(KineticsFitterGeneral):
                     and self.params[0] > self.params[2]
                     and not _kinetic_bound_touched(self.params, self.low_bounds, self.high_bounds)):
                 # Keep each off-rate with its site when relabeling a legacy reference.
-                ordered = np.array(self.params, copy=True)
-                ordered[:4] = ordered[[2, 3, 0, 1]]
-                ordered[4] = 1 - ordered[4]
+                ordered = _swap_heterogeneous_sites(self.params)
                 try:
                     profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
                     fitted_groups = (assoc, disso)
