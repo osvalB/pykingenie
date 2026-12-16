@@ -51,6 +51,7 @@ from .utils.processing      import (
 
 from .utils.math import get_desired_rss, get_rss, correlation_from_covariance
 from .utils.signal_surface import one_site_dissociation_analytical
+from .utils.fit_results import surface_seed_fingerprint
 
 from .utils.fit_results import dissociation_window
 from .fitter import KineticsFitterGeneral, _StaleFitError, store_fit_result, update_fit_result
@@ -305,9 +306,11 @@ class KineticsFitter(KineticsFitterGeneral):
         Numbers (from 1) of the curves left out of the steady-state fits. Empty by default.
     """
 
-    _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + ('_kd_ss_at_bound',)
     _kd_ss_at_bound = False
     steady_state_excluded = ()
+    _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + (
+        '_kd_ss_at_bound', '_seed_fingerprint', '_steady_state_seed',
+    )
     cycle_id = None
     initial_state_traces = ()
     cycle_transitions = None
@@ -599,6 +602,33 @@ class KineticsFitter(KineticsFitterGeneral):
         return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Start signal',
                                            'End signal', 'Dissociated fraction'])
 
+    def _refresh_seed_inputs(self):
+        """Discard guesses from a different dataset, including edits made in place."""
+        fingerprint = surface_seed_fingerprint(self)
+        if getattr(self, '_seed_fingerprint', fingerprint) != fingerprint:
+            self.smax_guesses_unq = self.smax_guesses_shared = None
+            self.signal_ss = self.lig_conc_lst_per_id = None
+            # Keep explicit user settings independent of the fitted defaults.
+            seed = getattr(self, '_steady_state_seed', None)
+            if seed is not None:
+                kd, factor = seed
+                if self.Kd_ss == kd:
+                    self.Kd_ss = None
+                if self.Smax_upper_bound_factor == factor:
+                    self.Smax_upper_bound_factor = 1e2
+                self._steady_state_seed = None
+        self._seed_fingerprint = fingerprint
+
+    def _clear_active_fit_state(self):
+        """Refresh initialization before any nested kinetic model selects its seed."""
+        super()._clear_active_fit_state()
+        self._refresh_seed_inputs()
+
+    def _record_steady_state_seed(self):
+        """Remember which starting values came from fitting the steady-state data."""
+        self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
+        self._steady_state_seed = (self.Kd_ss, self.Smax_upper_bound_factor)
+
     def get_steady_state(self):
 
         """
@@ -618,6 +648,10 @@ class KineticsFitter(KineticsFitterGeneral):
             - smax_guesses_shared: Smax guesses for each Smax ID
         """
 
+        # During a fit the public entry point has already checked the full
+        # dataset, before any temporary steady-state curve exclusions.
+        if not self._fit_in_progress:
+            self._refresh_seed_inputs()
         signals_steady_state = [np.median(assoc[-10:]) for assoc in self.assoc_lst]
 
         # Create a new list, that will contain one element per Smax ID
@@ -845,7 +879,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.fit_params_ss = df_fit
 
-        self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
+        self._record_steady_state_seed()
 
         self.fit_params_ss = df_fit
 
@@ -990,7 +1024,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 **intervals,
             }
         )
-        self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
+        self._record_steady_state_seed()
 
         return None
 
@@ -1133,7 +1167,7 @@ class KineticsFitter(KineticsFitterGeneral):
             fit, low_bounds, high_bounds, profile_names, amplitude_start=idx, fit_sigma=fit_sigma,
         )
         self.fit_params_ss = df_fit.assign(**intervals)
-        self.Smax_upper_bound_factor = get_smax_upper_bound_factor(self.Kd_ss)
+        self._record_steady_state_seed()
 
         return None
 
@@ -1172,6 +1206,7 @@ class KineticsFitter(KineticsFitterGeneral):
             cleared.
         """
         self.clear_fittings()
+        self._refresh_seed_inputs()
         self._fit_in_progress = True
         try:
             self._seed_steady_state_kd()
@@ -1182,6 +1217,8 @@ class KineticsFitter(KineticsFitterGeneral):
     def get_k_off_initial_guess(self):
         """Return initial values and bounds for kinetic Kd and k_off.
 
+        Changing the association signals, concentrations, Smax groups or
+        cycle mode invalidates the previous data-derived starting values.
         For multi-cycle data, use a finite, positive Kd_ss unless the fitted
         Kd was within 1% of either final steady-state bound. A finite positive
         manual assignment always takes precedence over the bound check.
@@ -1201,8 +1238,11 @@ class KineticsFitter(KineticsFitterGeneral):
             If a concentration-based Kd guess is needed and no finite,
             positive concentration is available.
         """
+        if not self._fit_in_progress:
+            self._refresh_seed_inputs()
         if self.is_single_cycle:
             self.Kd_ss = np.median(self.lig_conc_lst)
+            self._steady_state_seed = (self.Kd_ss, None)
 
         kd_guess = None if self._kd_ss_at_bound else self.Kd_ss
         if kd_guess is None or not (np.isfinite(kd_guess) and kd_guess > 0):
