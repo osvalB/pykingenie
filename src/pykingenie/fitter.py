@@ -260,6 +260,12 @@ class KineticsFitterGeneral:
         if self.fit_params_ss is not None and self.fit_params_kinetics is None:
             # Standalone association rates do not belong to the equilibrium model.
             snapshot.pop('k_obs', None)
+        # The next fit may already have assigned its own exclusions. Only a
+        # newly completed fit can change which curves produced these predictions.
+        if not self._fit_in_progress and self.fit_params_ss is not None:
+            active = self.fit_results.get(self.active_fit_result, {})
+            if 'steady_state_excluded' in active:
+                snapshot['steady_state_excluded'] = copy.deepcopy(active['steady_state_excluded'])
         history = self.fit_result_history.setdefault(self.fit_model, [])
         for i, saved in enumerate(history):
             if _matching_fit_settings(saved['fit_settings'], self.fit_settings):
