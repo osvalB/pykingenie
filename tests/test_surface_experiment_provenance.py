@@ -96,3 +96,18 @@ def test_prefiltered_later_loading_or_replicate_keeps_injection(repeated):
     fit, = analyzer.fittings.values()
     np.testing.assert_array_equal(fit.assoc_lst[0], run.ys[0][9])
     np.testing.assert_array_equal(fit.disso_lst[0], run.ys[0][10])
+
+
+def test_prefiltered_table_keeps_locations_without_step_metadata():
+    """Keep both coordinates if missing metadata prevents checking for other injections."""
+    run = load(concentrations=concs)
+    source = run.ligand_conc_df.iloc[[4]].copy()
+    run.ligand_conc_df = source.copy()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(run, "last")
+    run.df_steps = None
+    analyzer.merge_ligand_conc_df()
+    table = analyzer.combined_ligand_conc_df
+    for field in ("Analyte_location", "Loading_location"):
+        assert table[field].tolist() == source[field].astype(int).tolist()
+    pd.testing.assert_frame_equal(run.ligand_conc_df, source)
