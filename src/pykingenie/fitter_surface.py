@@ -1758,7 +1758,9 @@ class KineticsFitter(KineticsFitterGeneral):
             If the fit cannot resolve a local Smax, its fitted value is retained
             and its standard error and correlations are reported as NaN.
         fixed_t0 : bool, optional
-            Whether to fix the t0 parameter (time offset) during fitting, default is True.
+            Fix t0 at zero by default. If False, fit an offset between
+            -0.25 and +0.25 seconds per Smax group. Positive values delay
+            association, holding the initial response until onset.
         fit_ktr : bool, optional
             Whether to fit the k_tr parameter (mass transfer rate) during fitting, default is False.
         calc_loo : bool, optional
@@ -1807,8 +1809,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
             for _ in self.smax_guesses_unq:
                 p0.insert(2,0)
-                low_bounds.insert(2,-0.01)
-                high_bounds.insert(2,0.1)
+                low_bounds.insert(2, -0.25)
+                high_bounds.insert(2, 0.25)
                 smax_param_start += 1
 
         base_count = len(p0)
@@ -1850,6 +1852,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 high_bounds=high_bounds,
                 times=2,
                 high_limits=high_limits,
+                preserve_bounds=None if fixed_t0 else slice(2, 2 + len(self.smax_guesses_unq)),
                 **kwargs
             )
 
@@ -2059,7 +2062,10 @@ class KineticsFitter(KineticsFitterGeneral):
             Whether to share Smax across curves with the same Smax ID, default is True.
             In this case, there are two Smax parameters, one for the single-bound state and one for the double-bound state, but they are shared across curves with the same Smax ID.
         fixed_t0 : bool, optional
-            Whether to fix the time offset (t0) to zero, default is True.
+            Fix the association time offset to zero by default. If False,
+            fit one offset per Smax group between -0.25 and +0.25 seconds.
+            Positive offsets delay association, holding the initial state
+            until onset. Negative offsets advance association.
         fit_sigma : bool, optional
             Whether to fit a shared cooperativity factor (sigma) for the two binding sites, default is False. If False, the model assumes non-cooperative binding (sigma=1).
         
@@ -2135,7 +2141,7 @@ class KineticsFitter(KineticsFitterGeneral):
         if not fixed_t0:
             insert_idx = 3 if fit_sigma else 2
             p0 = np.array(global_fit_params[:len(p0)], dtype=float).tolist()
-            p0 = p0[:insert_idx] + [0.0 for _ in range(len(self.smax_guesses_unq))] + p0[insert_idx:]
+            p0 = p0[:insert_idx] + [0.0] * n_unq_smax + p0[insert_idx:]
 
             p0_low = [p0[0]/1e3, p0[1]/1e3]
             p0_high = [p0[0]*1e3, p0[1]*1e3]
@@ -2144,9 +2150,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 p0_low += [1e-3]
                 p0_high += [1e3]
 
-            # Keep t0 tightly centered around zero.
-            p0_low += [-1e-3 for _ in range(len(self.smax_guesses_unq))]
-            p0_high += [1e-3 for _ in range(len(self.smax_guesses_unq))]
+            p0_low += [-0.25] * n_unq_smax
+            p0_high += [0.25] * n_unq_smax
 
             amp_start = insert_idx + n_unq_smax
             p0_low += [x/50 for x in p0[amp_start:]]
@@ -3081,7 +3086,8 @@ class KineticsFitter(KineticsFitterGeneral):
         endpoint is NaN. For an eligible fit, a bound hit during profiling
         invalidates both endpoints for that attempt. Retries expand nuisance
         bounds by factors of 5, 50, and 1000 within physical limits and refit
-        the RSS reference. Heterogeneous-ligand profiles use site labels
+        the RSS reference. Joint 1:1, mass transport and 2:1 fits keep
+        their t0 bounds on retry. Heterogeneous-ligand profiles use site labels
         ordered by Kd, with an ordered reference refit for older unordered fits.
         """
         model = getattr(self, 'model', None)
@@ -3114,6 +3120,7 @@ class KineticsFitter(KineticsFitterGeneral):
         linear_profiles = ()
         reference_start = None
         high_limits = np.inf
+        preserve_bounds = None
         profile_params = self.params
         profile_lower, profile_upper = self.low_bounds, self.high_bounds
         if model == 'one_site_dissociation':
@@ -3143,6 +3150,9 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_options = {'fit_sigma': self.fit_sigma}
                 if self.fit_sigma:
                     profile_indices['sigma'] = 2
+                if not fit_settings['fixed_t0']:
+                    t0_start = 3 if self.fit_sigma else 2
+                    preserve_bounds = slice(t0_start, t0_start + len(np.unique(self.smax_id)))
             elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
                 joint_fit = fit_two_site_heterogeneous_ligand_assoc_and_disso
                 fit_options = {'order_kd': True}
@@ -3205,6 +3215,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 )
                 fit_options = {'s0_guesses': s0_guesses}
 
+            if model == 'one_site_association_and_dissociation' and not fit_settings['fixed_t0']:
+                preserve_bounds = slice(2, 2 + len(np.unique(self.smax_id)))
             if options.get('fit_initial_state_at'):
                 state_width = 1 if model == 'one_site_association_and_dissociation' else 2
                 n_states = len(self.initial_state_traces) * state_width
@@ -3239,6 +3251,7 @@ class KineticsFitter(KineticsFitterGeneral):
             profile_params, profile_lower, profile_upper, profile_indices,
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start, high_limits=high_limits,
+            preserve_bounds=preserve_bounds,
         )
         if model == 'bivalent_analyte_association_and_dissociation':
             intervals['Kd2'] = _bivalent_kd2_ci95(

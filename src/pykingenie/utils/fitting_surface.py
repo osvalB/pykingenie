@@ -1672,9 +1672,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             else:
                 s0, carries_state = s0s[i], False
 
-            # Same arithmetic as one_site_association_analytical and
-            # one_site_dissociation_analytical
-            tau   = t_rel_assoc[i] - t0
+            # Before onset keep the starting signal, including any SCK carryover.
+            tau   = np.maximum(t_rel_assoc[i] - t0, 0.)
             rate  = Koff * (analyte_conc + Kd) / Kd
             s_eq  = (analyte_conc / (analyte_conc + Kd)) * s_max
             decay = np.exp(-rate * tau)
@@ -1725,7 +1724,8 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
             if i_koff is not None:
                 block[:, i_koff] -= amplitude * tau * ((analyte_conc + Kd) / Kd)
             if i_t0 is not None:
-                block[:, i_t0] += amplitude * rate
+                # Use the flat side of the delayed response at the onset.
+                block[:, i_t0] += amplitude * rate * (tau > 0)
             if assoc_tails[i]:
                 jac[rows_a] = block[:_a_lengths[i]]
 
@@ -2808,7 +2808,14 @@ def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_c
             else:
                 s0 = 0.0
 
-            y_assoc = one_site_mass_transport_association_analytical(t_assoc-t_assoc[0],s0,analyte_conc,Kd,Koff,k_tr,s_max,t0)
+            relative = t_assoc - t_assoc[0]
+            if t0 > 0:
+                # The analytical solver subtracts the first timestamp.
+                relative = np.maximum(relative - t0, 0.)
+                t0 = 0.
+            y_assoc = one_site_mass_transport_association_analytical(
+                relative, s0, analyte_conc, Kd, Koff, k_tr, s_max, t0,
+            )
             out[_a_offsets[i]:_a_offsets[i + 1]] = y_assoc[assoc_points[i]]
 
             y_disso = one_site_mass_transport_dissociation_analytical(t_dissoc,y_assoc[-1],Kd,Koff,k_tr,s_max)
@@ -3107,7 +3114,7 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                   params, low_bounds, high_bounds, profile_indices, *,
                   fixed_options=None, linear_profiles=(), reference_start=None,
-                  high_limits=np.inf, adapt_model=None):
+                  high_limits=np.inf, adapt_model=None, preserve_bounds=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -3142,6 +3149,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     adapt_model : callable, optional
         Receives the expansion factor and returns the fitter for that attempt
         and an additional bound check for derived parameterizations.
+    preserve_bounds : slice, optional
+        Nuisance parameters whose original lower and upper bounds apply to
+        every reference and trial refit, even when other bounds expand.
 
     Returns
     -------
@@ -3192,6 +3202,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         for factor in _KINETIC_BOUND_FACTORS:
             lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor, high_limits)
             lower[index], upper[index] = bounds
+            if preserve_bounds is not None:
+                lower[preserve_bounds] = low_bounds[preserve_bounds]
+                upper[preserve_bounds] = high_bounds[preserve_bounds]
             fit, extra_at_bound = (fit_model, None) if adapt_model is None else adapt_model(factor)
 
             if factor != 1:
