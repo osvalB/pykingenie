@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +78,27 @@ def test_public_sample_regressions(filename, decimal, count, first_response):
     if filename == "paired_run.csv":
         exp.read_file(FIXTURES / filename, association_end=300, concentration_unit="uM")
         np.testing.assert_allclose(exp.ligand_conc_df.Concentration_micromolar, [0.0585, 0.117])
+
+
+@pytest.mark.parametrize("filename,count", [("biacore_cycle_fc.tsv", 2), ("carterra_rows.csv", 3)])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_alignment_skips_empty_baselines(filename, count, inplace):
+    exp = KineticsAnalyzer().load(
+        FIXTURES / filename, association_end=300, concentrations=[0.1, 0.2, 0.4][:count]
+    )
+    assert all(len(steps[0]) == 0 for steps in exp.ys)
+    original = deepcopy(exp)
+
+    with pytest.warns(UserWarning, match="baseline") as caught:
+        exp.align_association(inplace=inplace, new_names=True)
+
+    assert len(caught) == count
+    assert exp.sensor_names == original.sensor_names
+    assert exp.sensor_names_unique == original.sensor_names_unique
+    assert exp.ligand_conc_df.equals(original.ligand_conc_df)
+    assert len(exp.xs) == len(exp.ys) == count
+    for before, after in zip(original.ys, exp.ys):
+        np.testing.assert_array_equal(np.concatenate(after), np.concatenate(before))
 
 
 @pytest.mark.parametrize("delimiter,decimal", [("\t", ","), (",", "."), (";", ",")])

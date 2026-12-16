@@ -4,6 +4,7 @@ import pandas as pd
 import numpy  as np
 
 import copy
+import warnings
 
 from .utils.processing import if_string_to_list, find_index_of_previous_step_type
 
@@ -297,7 +298,7 @@ class SurfaceBasedExperiment:
         return None
 
     def align_association(self, sensor_names=None, inplace=True, new_names=False, npoints=10):
-        """Align BLI traces based on the signal before the association step(s).
+        """Align surface traces to the signal before association.
         
         Parameters
         ----------
@@ -328,8 +329,13 @@ class SurfaceBasedExperiment:
         - self.sensor_names
         - self.ligand_conc_df
         
-        The alignment is performed by subtracting the average signal of the
-        last `npoints` points before each association step.
+        The reference is the mean of the finite responses among the last
+        ``npoints`` samples of the baseline immediately before each cycle.
+        A cycle starting at the first step has no offset to subtract.
+        If a preceding step is not a baseline or its reference window has
+        no finite samples, a warning identifies the sensor and step.
+        That sensor is left unchanged and no aligned copy is added.
+        Other selected sensors are still processed.
         """
         if sensor_names is None:
             sensor_names = self.sensor_names
@@ -337,23 +343,42 @@ class SurfaceBasedExperiment:
         else:
             sensor_names = if_string_to_list(sensor_names)
 
-        # Find the index of the association steps
-        association_steps_indices = self.df_steps.index[self.df_steps['Type'] == 'ASSOC'].to_numpy()
-
-        # Find the dissociation steps indexes
-        dissociation_steps_indices = self.df_steps.index[self.df_steps['Type'] == 'DISASSOC'].to_numpy()
-
-        # Remove all association steps that come directly after a dissociation step (useful for single cycle kinetics)
-        for idx in association_steps_indices:
-            if idx-1 in dissociation_steps_indices:
-                association_steps_indices = np.delete(association_steps_indices, np.where(association_steps_indices == idx)[0])
-
-        sensor_indices = [self.sensor_names.index(sensor_name) for sensor_name in sensor_names]
-
-        # Determine the usage of new sensor names
-        use_new_names = not inplace or (inplace and new_names)
+        # Later injections in a single cycle share the first baseline.
+        types = self.df_steps["Type"].tolist()
+        associations = [i for i, phase in enumerate(types)
+                        if phase == "ASSOC" and (i == 0 or types[i - 1] != "DISASSOC")]
+        sensor_indices = [self.sensor_names.index(name) for name in sensor_names]
+        use_new_names = not inplace or new_names
 
         for sensor in sensor_indices:
+            # Check every cycle before changing this sensor or its metadata.
+            offsets = []
+            for i, step in enumerate(associations):
+                if step == 0:
+                    continue
+                if types[step - 1] != 'BASELINE':
+                    warnings.warn(
+                        f"Skipping association alignment for {self.sensor_names[sensor]} "
+                        f"because the phase before step {step + 1} is not a baseline "
+                        f"({types[step - 1]}).",
+                        stacklevel=2,
+                    )
+                    offsets = None
+                    break
+                window = np.asarray(self.ys[sensor][step - 1][-npoints:])
+                finite = window[np.isfinite(window)]
+                if not finite.size:
+                    warnings.warn(
+                        f"Skipping association alignment for {self.sensor_names[sensor]} "
+                        f"because the baseline before step {step + 1} has no finite samples.",
+                        stacklevel=2,
+                    )
+                    offsets = None
+                    break
+                start = 0 if i == 0 else step - 1
+                offsets.append((start, np.mean(finite)))
+            if offsets is None:
+                continue
 
             # Start - Determine the new sensor name
             new_sensor_name = self.sensor_names[sensor] + ' aligned' if use_new_names else self.sensor_names[sensor]
@@ -362,44 +387,13 @@ class SurfaceBasedExperiment:
                 new_sensor_name += ' rep'
             # End of - Determine the new sensor name
 
-            # Create a copy of the list
-            ys = copy.deepcopy(self.ys[sensor])
-
-            for i, association_step_index in enumerate(association_steps_indices):
-
-                # Skip if the association step is the first one - in other words, there is no previous baseline step
-                # Because there will be no last point to subtract...
-                if association_step_index == 0:
-                    continue
-
-                #  Subtract the first point of the previous baseline step
-                last_point = np.mean(self.ys[sensor][association_step_index-1][-npoints:])
-
-                if i == 0:
-
-                    for step in range(association_step_index-1):
-
-                        value = self.ys[sensor][step] - last_point
-
-                        if inplace:
-
-                            self.ys[sensor][step] = value
-
-                        else:
-
-                            ys[step]    = value
-
-                for step in range(association_step_index-1,self.no_steps):
-
-                    value = self.ys[sensor][step] - last_point
-
-                    if inplace:
-
-                        self.ys[sensor][step] = value
-
-                    else:
-
-                        ys[step] = value
+            # Each offset applies up to the next cycle's baseline.
+            ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
+            stop = len(ys)
+            for start, offset in reversed(offsets):
+                for step in range(start, stop):
+                    ys[step] = ys[step] - offset
+                stop = start
 
             if inplace:
 

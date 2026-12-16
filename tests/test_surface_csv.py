@@ -502,6 +502,29 @@ def test_single_loading_id_is_not_appended(tmp_path):
     assert (exp.ligand_conc_df['SampleID'] == 'sampleAB').all()
 
 
+@pytest.mark.parametrize("inplace", [True, False])
+def test_alignment_skips_only_sensor_with_invalid_later_baseline(inplace):
+    exp = load_mck()
+    # A1 has no usable reference in the second cycle. B1 has two finite samples.
+    exp.ys[0][8][-3:] = [np.nan, np.inf, -np.inf]
+    exp.ys[1][8][-3:] = [1., np.nan, 3.]
+    before = [[step.copy() for step in steps] for steps in exp.ys[:2]]
+    first_offset = np.mean(before[1][2][-3:])
+
+    with pytest.warns(UserWarning, match="A1.*baseline") as caught:
+        exp.align_association(["A1", "B1"], inplace=inplace, new_names=True, npoints=3)
+
+    assert len(caught) == 1
+    assert "A1 aligned" not in exp.sensor_names
+    assert "A1 aligned" not in exp.ligand_conc_df["Sensor"].values
+    np.testing.assert_array_equal(np.concatenate(exp.ys[0]), np.concatenate(before[0]))
+    if not inplace:
+        np.testing.assert_array_equal(np.concatenate(exp.ys[1]), np.concatenate(before[1]))
+    result = exp.ys[exp.sensor_names.index("B1 aligned")]
+    np.testing.assert_allclose(result[3], before[1][3] - first_offset)
+    np.testing.assert_allclose(result[9], before[1][9] - 2.)
+
+
 def test_mck_kinetics_fit_recovers_parameters():
 
     exp = load_mck()
