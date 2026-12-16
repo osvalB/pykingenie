@@ -1157,6 +1157,15 @@ class _UnidentifiableAssociation(ValueError):
     """The association observations cannot separate Kd and k_off with free Smax."""
 
 
+def _has_distinct_doses(doses):
+    """Ignore roundoff between positive doses without rounding the model inputs."""
+    if len(doses) < 2:
+        return False
+    largest = max(doses)
+    # Use a relative tolerance only, so the result is independent of concentration units.
+    return largest - min(doses) > 8 * np.finfo(float).eps * largest
+
+
 def _check_association_doses(concentrations, times, masks, chained, disso_durations):
     """Check the dose information actually retained in this fit or refit."""
     # Independent curves at one dose only determine a plateau and k_obs.
@@ -1171,7 +1180,7 @@ def _check_association_doses(concentrations, times, masks, chained, disso_durati
         previous_positive = observed and np.isfinite(dose) and dose > 0
         if previous_positive:
             doses.add(np.asarray(dose).item())
-            if len(doses) >= 2:
+            if _has_distinct_doses(doses):
                 return
 
     raise _UnidentifiableAssociation(

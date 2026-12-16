@@ -350,6 +350,11 @@ one dose, a blank, and a fully trimmed second dose cannot supply the second
 concentration. This applies to both local and shared Smax. A single curve
 can still support a joint association and dissociation fit.
 
+The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
+same dose. The tolerance is eight times double-precision machine epsilon
+times the largest retained positive dose. This comparison leaves the
+concentrations used in the model unchanged.
+
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
 can also constrain the off-rate when the model carries the response across
@@ -359,9 +364,11 @@ or estimating a new initial response breaks that link.
 This requirement applies even with ``force=True`` or pre-fit QC disabled.
 If the requirement fails, the analyzer warns, places the fitter on the
 failed list and skips post-fit QC. With the default ``compute_k_obs=True``,
-per-curve observed rates remain available in ``fitter.k_obs``. Direct calls
-to ``fit_one_site_association()`` raise ``ValueError``. Use
-``fit_single_exponentials()`` to estimate the observed rates separately.
+per-curve observed rates remain available in ``fitter.k_obs``. A valid
+steady-state result stays active. Its saved snapshot excludes these
+standalone rates. Direct calls to ``fit_one_site_association()`` raise
+``ValueError``. Use ``fit_single_exponentials()`` to estimate the observed
+rates separately.
 
 Each association-only leave-one-out refit applies the same requirement
 after removing the curve. With two independent curves at different doses,

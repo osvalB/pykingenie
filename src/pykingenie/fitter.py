@@ -248,6 +248,9 @@ class KineticsFitterGeneral:
         self.validate_fit_result()
         self._validate_fit_arguments(self.fit_settings, fit_arguments)
         snapshot = self._capture_fit_state()
+        if self.fit_params_ss is not None and self.fit_params_kinetics is None:
+            # Standalone association rates do not belong to the equilibrium model.
+            snapshot.pop('k_obs', None)
         history = self.fit_result_history.setdefault(self.fit_model, [])
         for i, saved in enumerate(history):
             if _matching_fit_settings(saved['fit_settings'], self.fit_settings):

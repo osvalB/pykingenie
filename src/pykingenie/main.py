@@ -1276,9 +1276,8 @@ class KineticsAnalyzer:
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         for name, kf in self.fittings.items():
 
-            # Standalone observed rates have no active kinetic snapshot to clear
-            # if this submission is skipped or fails before fitting.
-            if isinstance(kf, KineticsFitter) and hasattr(kf, 'k_obs') and kf.active_fit_result is None:
+            # Standalone rates can coexist with an active steady-state result.
+            if isinstance(kf, KineticsFitter) and kf.fit_params_kinetics is None and hasattr(kf, 'k_obs'):
                 del kf.k_obs
 
             if name in not_allowed:
@@ -1320,8 +1319,15 @@ class KineticsAnalyzer:
 
                 kf.create_fitting_bounds_table()
             except _UnidentifiableAssociation as error:
-                # Detach the previous snapshot before storing standalone rates.
-                kf.clear_fittings()
+                # The failed fit restored the previous model. Keep a valid
+                # steady-state result while reporting standalone observed rates.
+                if kf.fit_params_ss is None:
+                    kf.clear_fittings()
+                else:
+                    try:
+                        kf.validate_fit_result()
+                    except ValueError:
+                        kf.clear_fittings()
                 failed_fits.append(kf)
                 warnings.warn(f"{name}: {error}", stacklevel=2)
             except Exception as error:
