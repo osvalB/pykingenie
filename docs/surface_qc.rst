@@ -389,6 +389,11 @@ measurement of a potentially bound state, the joint fit and each
 leave-one-out refit must meet the association-only requirements. This
 applies when Kd and k_off are both free.
 
+The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
+same dose. The tolerance is eight times double-precision machine epsilon
+times the largest retained positive dose. This comparison leaves the
+concentrations used in the model unchanged.
+
 Even with a measurable decay, each dissociation series supplies only one
 association endpoint. If trimming leaves only these endpoints, a separate
 Smax for every curve can match them at many different Kd values. The fit
@@ -416,11 +421,6 @@ This prevents a small fluctuation at the first sample from resolving
 an otherwise ambiguous design. With no residual degrees of freedom,
 the earlier start must strictly improve RSS.
 Precision of the fitted estimates is assessed separately.
-
-The check treats concentrations such as ``0.3`` and ``0.1 + 0.2`` as the
-same dose. The tolerance is eight times double-precision machine epsilon
-times the largest retained positive dose. This comparison leaves the
-concentrations used in the model unchanged.
 
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
