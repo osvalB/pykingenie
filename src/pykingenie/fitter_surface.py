@@ -158,7 +158,10 @@ def without_excluded_curves(method):
         kept = [i for i in range(len(self.assoc_lst)) if i + 1 not in self.steady_state_excluded]
         if {self.smax_id[i] for i in kept} != set(self.smax_id):
             raise _UnidentifiableSteadyState("no retained curves in an Smax group")
+        # Resolve per-trace names before exclusions can change the group order.
+        all_curves['names'] = self.names
         try:
+            self.names = self._steady_state_names(len(set(self.smax_id)))
             for name in names:
                 setattr(self, name, [all_curves[name][i] for i in kept])
             value = method(self, *args, **kwargs)
@@ -500,7 +503,9 @@ class KineticsFitter(KineticsFitterGeneral):
     smax_id : list, optional
         List containing the Smax IDs (maximum amplitude identifiers).
     name_lst : list, optional
-        List of experiment names.
+        Experiment names. Steady-state tables use one label per Smax group
+        in first-seen order. Per-trace names are accepted when they agree
+        within each group. Otherwise the first name labels the panel.
     is_single_cycle : bool, optional
         Whether the experiment is a single cycle kinetics experiment.
 
@@ -586,7 +591,9 @@ class KineticsFitter(KineticsFitterGeneral):
         smax_id : list, optional
             List containing the Smax IDs (maximum amplitude identifiers).
         name_lst : list, optional
-            List of experiment names.
+            Experiment names. Steady-state tables use one label per Smax group
+            in first-seen order. Per-trace names are accepted when they agree
+            within each group. Otherwise the first name labels the panel.
         is_single_cycle : bool, optional
             Whether the experiment is a single cycle kinetics experiment, default is False.
         trim_time : float, optional
@@ -1002,6 +1009,21 @@ class KineticsFitter(KineticsFitterGeneral):
 
         return None
 
+    def _steady_state_names(self, n_groups):
+        """Return one result label per Smax group, falling back to the panel name."""
+        if self.names is None or len(self.names) == 0:
+            return [f"group_{i}" for i in range(n_groups)]
+        if len(self.names) == n_groups:
+            return self.names
+        if len(self.names) == len(self.smax_id):
+            labels = {}
+            for group, name in zip(self.smax_id, self.names, strict=True):
+                if labels.setdefault(group, name) != name:
+                    break
+            else:
+                return [labels[group] for group in range(n_groups)]
+        return [self.names[0]] * n_groups
+
     @staticmethod
     def _group_labels(names, n_groups):
         """
@@ -1201,7 +1223,7 @@ class KineticsFitter(KineticsFitterGeneral):
                                'Kd_min95': minKd,
                                'Kd_max95': maxKd,
                                'Smax': Smax,
-                               'Name': self.names})
+                               'Name': self._steady_state_names(len(Smax))})
 
         self.fit_params_ss = df_fit
 
@@ -1332,12 +1354,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_ss_fit = fit_vals
 
         n_groups = len(Rmax)
-        if self.names is None:
-            names = [f"group_{i}" for i in range(n_groups)]
-        elif len(self.names) == n_groups:
-            names = self.names
-        else:
-            names = [self.names[0] for _ in range(n_groups)]
+        names = self._steady_state_names(n_groups)
 
         diagnostics = {}
         intervals = _steady_state_asymmetric_ci95(
@@ -1479,12 +1496,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.signal_ss_fit = fit_vals
 
         n_groups = len(rmax_pl)
-        if self.names is None:
-            names = [f"group_{i}" for i in range(n_groups)]
-        elif len(self.names) == n_groups:
-            names = self.names
-        else:
-            names = [self.names[0] for _ in range(n_groups)]
+        names = self._steady_state_names(n_groups)
 
         df_fit = pd.DataFrame(
             {
