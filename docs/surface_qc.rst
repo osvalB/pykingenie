@@ -935,6 +935,12 @@ the fraction dividing the occupied population between two bound forms
 can reach either endpoint. One form is then empty. If total occupancy is
 zero, the split has no physical interpretation.
 
+Multistate profile refits vary the first population and the fraction of
+the remaining capacity occupied by the second. This allows either form to
+increase from zero without relying on an arbitrary starting split. The
+two populations cannot exceed the total capacity. The original fit and
+leave-one-out refits retain their existing parameterization.
+
 The optimizer still constrains these fractions to [0, 1] and refits them at
 each trial. Full initial occupancy, kinetic rates, affinities, onset times,
 amplitudes and the heterogeneous ligand's overall site fraction retain

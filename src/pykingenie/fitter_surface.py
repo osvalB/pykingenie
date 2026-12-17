@@ -3963,6 +3963,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 roles = ('occupancy', 'occupancy')
             else:
                 roles = ('occupancy', 'partition')
+            if 'partition' in roles:
+                fit_model = partial(fit_model, _profile_populations=True)
             initial_state_roles = roles * len(options['fit_initial_state_at'])
             n_states = len(initial_state_roles)
             n_onsets = 0

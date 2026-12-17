@@ -535,6 +535,55 @@ def _initial_state_layout(p0, lower, upper, traces, signals, masks, response_sta
     return p0, lower, upper, layout
 
 
+def _population_profile_solver(solver, n_pairs):
+    """Fit each starting population directly during constrained RSS refits.
+
+    With total occupancy r and partition p, the bound forms are r*(1-p)
+    and r*p. At r=0 the derivative with respect to p vanishes. A refit
+    can then get stuck at whichever split the previous trial used.
+    Instead vary a and b in [0, 1] for populations a and (1-a)*b. Both
+    directions remain accessible at zero and the two forms sum to at most one.
+    """
+    if not n_pairs:
+        return solver
+
+    starts = range(-2 * n_pairs, 0, 2)
+
+    def as_fractions(coordinates):
+        """Restore the model's total and split. The split is arbitrary at zero."""
+        params = np.array(coordinates, dtype=float, copy=True)
+        for i in starts:
+            first = params[i]
+            second = (1 - first) * params[i + 1]
+            total = first + second
+            params[i] = total
+            params[i + 1] = second / total if total else 0.5
+        return params
+
+    def profile_fit(model, xdata, ydata, *, p0, bounds, **kwargs):
+        """Return estimates in the original coordinates for the next trial."""
+        start = np.array(p0, dtype=float, copy=True)
+        for i in starts:
+            total, split = start[i], start[i + 1]
+            first, second = total * (1 - split), total * split
+            start[i] = first
+            start[i + 1] = min(1., second / (1 - first)) if first < 1 else 0.
+
+        def evaluate(x, *params):
+            """Evaluate the unchanged binding model at a feasible pair of populations."""
+            return model(x, *as_fractions(params))
+
+        kwargs.setdefault('x_scale', 'jac')
+        kwargs.setdefault('ftol', 1e-11)
+        fitted, _ = solver(evaluate, xdata, ydata, p0=start, bounds=bounds,
+                           gtol=1e-12, xtol=1e-12, **kwargs)
+        # Only RSS and the next start are used. A covariance in the internal
+        # coordinates would not describe the original occupancy and split.
+        return as_fractions(fitted), None
+
+    return profile_fit
+
+
 def get_smax_upper_bound_factor(Kd_ss):
     """
     Get a factor to determine the upper bound for Smax based on Kd_ss value.
@@ -2370,7 +2419,7 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                                  fit_sigma=False,
                                  assoc_mask_lst=None, disso_mask_lst=None,
                                  *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
-                                 phase_switches=None, association_delays=None,
+                                 phase_switches=None, association_delays=None, _profile_populations=False,
                                  fixed_sigma=False, sigma_value=None):
     """
     Global fit to association and dissociation traces - two-site binding model.
@@ -2608,7 +2657,8 @@ def fit_two_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst]))
 
     # Edited with AI assistance: positive parameters are fitted on a log scale (curve_fit_log_scale)
-    global_fit_params, cov = curve_fit_log_scale(
+    solver = _population_profile_solver(curve_fit_log_scale, len(state_layout) if _profile_populations else 0)
+    global_fit_params, cov = solver(
         fit_fx_points,
         1,
         signal_points,
@@ -3049,7 +3099,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     fit_signal_ratio=False, signal_ratio_value=1.0,
     assoc_mask_lst=None, disso_mask_lst=None,
     *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
-    phase_switches=None, association_delays=None,
+    phase_switches=None, association_delays=None, _profile_populations=False,
 ):
     """
     Global fit to association and dissociation traces - one-to-one binding model with induced fit.
@@ -3242,7 +3292,8 @@ def fit_induced_fit_sites_assoc_and_disso(
     fit_fx_points, signal_points = _fit_points(
         fit_fx, all_signal,
         _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst]))
-    global_fit_params, cov = curve_fit(
+    solver = _population_profile_solver(curve_fit, len(state_layout) if _profile_populations else 0)
+    global_fit_params, cov = solver(
         fit_fx_points, xdata=1, ydata=signal_points,
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
@@ -4281,7 +4332,7 @@ def fit_bivalent_analyte_assoc_and_disso(
     assoc_mask_lst=None, disso_mask_lst=None,
     rtol=1e-8, coarse=False,
     *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
-    phase_switches=None, association_delays=None,
+    phase_switches=None, association_delays=None, _profile_populations=False,
     fixed_Kd1=False, Kd1_value=None, fixed_koff1=False, koff1_value=None,
     Kd2_value=None,
 ):
@@ -4470,7 +4521,8 @@ def fit_bivalent_analyte_assoc_and_disso(
 
     # Rate constants, Kd1 and Rmax span orders of magnitude: fit them on a log scale
     coarse_kwargs = dict(ftol=1e-4, xtol=1e-4, diff_step=1e-3) if coarse else {}
-    global_fit_params, cov = curve_fit_log_scale(
+    solver = _population_profile_solver(curve_fit_log_scale, len(state_layout) if _profile_populations else 0)
+    global_fit_params, cov = solver(
         fit_fx_points, 1, signal_points,
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
