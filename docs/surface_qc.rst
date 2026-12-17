@@ -916,7 +916,7 @@ A failed search for an inner crossing is recorded in ``Region error``.
   a usable threshold crossing.
 * ``fit_at_bound`` means the saved kinetic fit or a widened reference fit
   touched a bound that prevents profiling.
-* ``nuisance_bound`` means a parameter being refitted reached its bound.
+* ``nuisance_bound`` means a parameter being refitted reached a blocking bound.
 * ``optimization_failed`` describes a failed refit or root search.
 * ``invalid_reference`` indicates an unusable reference or threshold,
   including too few observations for residual degrees of freedom.
@@ -927,6 +927,18 @@ A failed search for an inner crossing is recorded in ``Region error``.
 For example, a steady-state Kd can have a resolved lower limit and an
 upper limit marked ``target_not_reached``. A bound that stops a kinetic
 profile invalidates both limits for that attempt.
+
+A fitted starting occupancy of zero is allowed in the saved fit and every
+profile refit. For heterogeneous ligands this applies independently to
+both site populations. For 2:1, induced-fit and bivalent-analyte models,
+the fraction dividing the occupied population between two bound forms
+can reach either endpoint. One form is then empty. If total occupancy is
+zero, the split has no physical interpretation.
+
+The optimizer still constrains these fractions to [0, 1] and refits them at
+each trial. Full initial occupancy, kinetic rates, affinities, onset times,
+amplitudes and the heterogeneous ligand's overall site fraction retain
+their bound checks. Post-fit QC still reports proximity to bounds.
 
 ``Bound factors`` lists the factors tried in order. Kinetic profiles start
 with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance

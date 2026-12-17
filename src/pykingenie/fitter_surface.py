@@ -3805,8 +3805,9 @@ class KineticsFitter(KineticsFitterGeneral):
         independent replicate using its fitted starting-state setup when
         earlier injections were excluded. The RSS profile uses the original bounds
         for each profiled parameter.
-        If any parameter in the active fit touches a bound, every interval
-        endpoint is NaN. For an eligible fit, a bound hit during profiling
+        Empty initial populations are allowed, including either endpoint of
+        a split between two bound forms. Other active bounds, including full
+        occupancy, leave every endpoint NaN. A blocking bound during profiling
         invalidates both endpoints for that attempt. Retries expand nuisance
         bounds by factors of 5, 50, and 1000 within physical limits and refit
         the RSS reference. Joint 1:1, mass transport and 2:1 fits keep
@@ -3952,28 +3953,42 @@ class KineticsFitter(KineticsFitterGeneral):
             fitted_groups = (self.signal_assoc_fit, self.signal_disso_fit)
             mask_groups = (options['assoc_mask_lst'], options['disso_mask_lst'])
 
-            if (model == 'two_site_heterogeneous_ligand_association_and_dissociation'
-                    and self.params[0] > self.params[2]
-                    and not _kinetic_bound_touched(self.params, self.low_bounds, self.high_bounds)):
-                # Keep each off-rate with its site when relabeling a legacy reference.
-                reversed_sites = True
-                ordered = _swap_heterogeneous_sites(self.params)
-                try:
-                    profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
-                    fitted_groups = (assoc, disso)
-                except (RuntimeError, ValueError) as error:
-                    profile_params = None
-                    reference_error = str(error)
-
+        initial_state_roles = ()
         if model != 'one_site_dissociation' and options.get('fit_initial_state_at'):
-            one_site = model in ('one_site_association', 'one_site_association_and_dissociation')
-            n_states = len(self.initial_state_traces) * (1 if one_site else 2)
-            if one_site:
-                start = 2 if model == 'one_site_association' else self.smax_param_start
-                if len(self.params) != start + len(self.Smax) + n_states:
-                    raise ValueError("Saved fit lacks fitted initial occupancies. Refit before calculating intervals.")
+            # Model parameters such as fraction_site1 are distinct from
+            # the initial population fractions appended for each restart.
+            if model in ('one_site_association', 'one_site_association_and_dissociation'):
+                roles = ('occupancy',)
+            elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
+                roles = ('occupancy', 'occupancy')
+            else:
+                roles = ('occupancy', 'partition')
+            initial_state_roles = roles * len(options['fit_initial_state_at'])
+            n_states = len(initial_state_roles)
+            n_onsets = 0
+            if model != 'one_site_if_assoc_and_disso' and not fit_settings['fixed_t0']:
+                n_onsets = len(np.unique(self.smax_id))
+            if len(self.params) != len(profile_indices) + n_onsets + len(self.Smax) + n_states:
+                raise ValueError("Saved fit lacks fitted initial occupancies. Refit before calculating intervals.")
             high_limits = np.broadcast_to(high_limits, (len(self.params),)).copy()
             high_limits[-n_states:] = 1.0
+
+        if (model == 'two_site_heterogeneous_ligand_association_and_dissociation'
+                and self.params[0] > self.params[2]
+                and not _kinetic_bound_touched(self.params, self.low_bounds, self.high_bounds,
+                                               initial_state_roles=initial_state_roles)):
+            # Keep each site's off-rate and initial occupancy with its affinity.
+            reversed_sites = True
+            ordered = _swap_heterogeneous_sites(self.params)
+            if initial_state_roles:
+                states = ordered[-len(initial_state_roles):].reshape(-1, 2)
+                states[:] = states[:, ::-1]
+            try:
+                profile_params, _, assoc, disso = fit_model(ordered, self.low_bounds, self.high_bounds)
+                fitted_groups = (assoc, disso)
+            except (RuntimeError, ValueError) as error:
+                profile_params = None
+                reference_error = str(error)
 
         diagnostics = {}
         intervals = _kinetic_ci95(
@@ -3981,13 +3996,15 @@ class KineticsFitter(KineticsFitterGeneral):
             profile_params, profile_lower, profile_upper, profile_indices,
             fixed_options=fixed_options, linear_profiles=linear_profiles,
             reference_start=reference_start, high_limits=high_limits,
-            preserve_bounds=preserve_bounds, diagnostics=diagnostics,
+            preserve_bounds=preserve_bounds, initial_state_roles=initial_state_roles,
+            diagnostics=diagnostics,
         )
         if model == 'bivalent_analyte_association_and_dissociation':
             intervals['Kd2'] = _bivalent_kd2_ci95(
                 fit_model, signal_groups, fitted_groups, mask_groups,
                 self.params, self.low_bounds, self.high_bounds,
-                reference_start=reference_start, high_limits=high_limits, diagnostics=diagnostics,
+                reference_start=reference_start, high_limits=high_limits,
+                initial_state_roles=initial_state_roles, diagnostics=diagnostics,
             )
         if reversed_sites:
             intervals['Kd1'], intervals['Kd2'] = intervals['Kd2'], intervals['Kd1']

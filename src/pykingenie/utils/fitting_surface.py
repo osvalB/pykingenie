@@ -3570,8 +3570,12 @@ class _KineticProfileBoundHit(Exception):
         self.retry = retry
 
 
-def _kinetic_bound_touched(values, lower, upper):
-    """Detect an active bound, including a solver result just inside it."""
+def _kinetic_bound_touched(values, lower, upper, *, initial_state_roles=()):
+    """Detect a blocking bound, allowing empty populations in fitted starting states.
+
+    The optional roles describe only the trailing initial-state parameters.
+    They stay last when a kinetic parameter is fixed for a profile refit.
+    """
     values = np.asarray(values, dtype=float)
     at_lower = (values <= lower) | np.isclose(
         values, lower, rtol=_KINETIC_BOUND_RTOL, atol=np.where(np.equal(lower, 0), _KINETIC_ZERO_BOUND_ATOL, 0),
@@ -3579,6 +3583,15 @@ def _kinetic_bound_touched(values, lower, upper):
     at_upper = (values >= upper) | np.isclose(
         values, upper, rtol=_KINETIC_BOUND_RTOL, atol=np.where(np.equal(upper, 0), _KINETIC_ZERO_BOUND_ATOL, 0),
     )
+    for i, role in enumerate(initial_state_roles, start=-len(initial_state_roles)):
+        if not 0 <= values[i] <= 1:
+            return True
+        if lower[i] == 0 and upper[i] == 1:
+            # An occupancy of zero is physical. Either end of a partition
+            # also means one component is empty, even on a partially bound surface.
+            at_lower[i] = False
+            if role == 'partition':
+                at_upper[i] = False
     return bool(np.any(at_lower | at_upper))
 
 
@@ -3762,7 +3775,8 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
 def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                   params, low_bounds, high_bounds, profile_indices, *,
                   fixed_options=None, linear_profiles=(), reference_start=None,
-                  high_limits=np.inf, adapt_model=None, preserve_bounds=None, diagnostics=None):
+                  high_limits=np.inf, adapt_model=None, preserve_bounds=None,
+                  initial_state_roles=(), diagnostics=None):
     """Calculate RSS-profile limits for selected parameters of a kinetic model.
 
     Parameters
@@ -3779,7 +3793,7 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         every point in that phase. Only included points count toward the RSS.
     params, low_bounds, high_bounds : array_like
         Reference parameters and the final lower and upper fit bounds.
-        A None reference or a fit at any bound leaves every endpoint unresolved.
+        A missing reference or a blocking bound leaves every endpoint unresolved.
     profile_indices : dict of str to int
         Names and indices of the fitted parameters to profile. Each name matches
         the fixed-parameter options of ``fit_model`` unless overridden.
@@ -3800,6 +3814,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     preserve_bounds : slice, optional
         Nuisance parameters whose original lower and upper bounds apply to
         every reference and trial refit, even when other bounds expand.
+    initial_state_roles : tuple of str, optional
+        Roles of the trailing starting fractions. Occupancies may reach zero.
+        A partition may reach either endpoint without blocking an interval.
 
     Returns
     -------
@@ -3811,7 +3828,8 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     profiles = {name: _ProfileDiagnostic() for name in profile_indices}
     if diagnostics is not None:
         diagnostics.update(profiles)
-    if params is None or _kinetic_bound_touched(params, low_bounds, high_bounds):
+    if params is None or _kinetic_bound_touched(
+            params, low_bounds, high_bounds, initial_state_roles=initial_state_roles):
         for diagnostic in profiles.values():
             if params is None:
                 diagnostic.both('invalid_reference', 'No usable reference fit was available.')
@@ -3906,9 +3924,10 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
             def bound_hit(value, nuisance):
                 """Check the fitted nuisance parameters in their original units."""
-                return _kinetic_bound_touched(nuisance, free_lower, free_upper) or (
-                    extra_at_bound is not None and extra_at_bound(np.insert(nuisance, index, value))
-                )
+                if _kinetic_bound_touched(nuisance, free_lower, free_upper,
+                                          initial_state_roles=initial_state_roles):
+                    return True
+                return extra_at_bound is not None and extra_at_bound(np.insert(nuisance, index, value))
 
             if bound_hit(reference[index], reference[free]):
                 diagnostic.both('nuisance_bound', 'A nuisance parameter reached a reference bound.')
@@ -3931,9 +3950,9 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                       params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf,
-                      diagnostics=None):
+                      initial_state_roles=(), diagnostics=None):
     """Profile the derived second-arm Kd2 while respecting both rate bounds."""
-    if _kinetic_bound_touched(params, low_bounds, high_bounds):
+    if _kinetic_bound_touched(params, low_bounds, high_bounds, initial_state_roles=initial_state_roles):
         if diagnostics is not None:
             diagnostics['Kd2'] = _ProfileDiagnostic()
             diagnostics['Kd2'].both('fit_at_bound', 'A parameter in the saved kinetic fit touched a bound.')
@@ -3983,7 +4002,7 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         fit_model, signal_groups, fitted_groups, mask_groups,
         ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
         reference_start=reference_start, high_limits=high_limits, adapt_model=adapt_ratio_model,
-        diagnostics=diagnostics,
+        initial_state_roles=initial_state_roles, diagnostics=diagnostics,
     )['Kd2']
 
 
