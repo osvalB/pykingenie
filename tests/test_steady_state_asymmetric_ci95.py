@@ -164,13 +164,23 @@ def test_steady_state_saturation_has_no_lower_crossing():
     assert details["Bound factors"] == (5,)
 
 
-def test_steady_state_zero_concentration_allows_zero_kd_bound(titration):
+def test_steady_state_blank_preserves_positive_kd_bound_and_profile(titration):
     concentrations, signal = titration
     fitter = fit_titration(np.r_[0.0, concentrations], np.r_[0.0, signal])
 
     row = fitter.fit_params_ss.iloc[0]
-    assert fitter.low_bounds[0] == 0
+    assert fitter.low_bounds[0] == pytest.approx(concentrations.min() / 1e3)
+    assert fitter.signal_ss_fit[0][0] == 0
     assert 0 < row["Kd_min95"] < row["Kd [µM]"] < row["Kd_max95"]
+
+
+def test_explicit_zero_kd_bound_still_allows_a_positive_profile(titration):
+    concentrations, signal = titration
+    fit = fit_titration(np.r_[0.0, concentrations], np.r_[0.0, signal])
+    lower, upper = steady_state_one_site_asymmetric_ci95(
+        fit.Kd_ss, fit.signal_ss, fit.lig_conc_lst_per_id, fit.params[1:],
+        fit.low_bounds[1:], fit.high_bounds[1:], kd_bounds=(0., fit.high_bounds[0]))
+    assert 0 < lower < fit.Kd_ss < upper
 
 
 def two_group_titration(signal_model, amplitudes, shape, *, scale=1.0, excluded=(), **options):
