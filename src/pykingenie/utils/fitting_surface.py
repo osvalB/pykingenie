@@ -2365,10 +2365,15 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
     smax_start = start + n_t0s
     t0_slice = slice(start, smax_start)
 
+    # Near a timing limit the bound-scaled gradient can be tiny while
+    # the optimum is still on the limit. Resolve that distinction in
+    # fixed-rate profiles without changing the primary fit or LOO.
+    tolerances = dict(gtol=None, ftol=1e-12, xtol=1e-12) if n_t0s and (fixed_Kd or fixed_koff) else {}
+
     def solve(seed):
         return curve_fit_log_scale(
             fit_fx_points, 1, signal_points, p0=seed, bounds=(low_bounds, high_bounds),
-            jac=jac_points,
+            jac=jac_points, **tolerances,
             local_smax=None if shared_smax else slice(smax_start, smax_start + _n_traces),
         )
 

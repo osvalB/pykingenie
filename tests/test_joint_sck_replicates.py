@@ -504,13 +504,16 @@ def test_sck_trial_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monke
     fitter.high_bounds[-1] = cap
 
     original = surface.fit_one_site_assoc_and_disso
-    reference_caps, trial_caps = [], []
+    reference_caps, trial_caps = [], {"Kd": [], "koff": []}
 
     def record_refit(*args, **kwargs):
         assert kwargs["cycle_id"] == fitter.cycle_id
         is_trial = kwargs.get("fixed_Kd") or kwargs.get("fixed_koff")
         bounds = kwargs["high_bounds"][-1]
-        (trial_caps if is_trial else reference_caps).append(bounds)
+        if is_trial:
+            trial_caps["Kd" if kwargs.get("fixed_Kd") else "koff"].append(bounds)
+        else:
+            reference_caps.append(bounds)
         result = original(*args, **kwargs)
         if is_trial and bounds == cap:
             result[0][-1] = cap
@@ -520,8 +523,12 @@ def test_sck_trial_amplitude_bound_retry_preserves_the_cycle_ids(tmp_path, monke
     fitter.calculate_ci95()
 
     assert reference_caps == [5 * cap, 5 * cap]
-    assert trial_caps.count(cap) == 2
-    assert all(bound in (cap, 5 * cap) for bound in trial_caps)
+    # Each profile subdivides the blocked step before retrying at 5x.
+    for attempts in trial_caps.values():
+        first_retry = attempts.index(5 * cap)
+        assert first_retry > 1
+        assert attempts[:first_retry] == [cap] * first_retry
+        assert all(bound == 5 * cap for bound in attempts[first_retry:])
     assert fitter.high_bounds[-1] == cap
     ci = fitter.fit_params_kinetics_ci95
     assert np.all(ci["95% CI lower"] < [fitter.Kd, fitter.k_off])

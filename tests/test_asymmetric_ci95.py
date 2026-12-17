@@ -573,9 +573,9 @@ def test_refit_at_each_limit_reaches_the_desired_rss(noisy_fit, parameter, monke
         assert rss == pytest.approx(rss_desired, rel=1e-6)
 
 
-@pytest.mark.parametrize("shift", [0.249, 0.4])
-def test_profile_recovers_interior_crossings_without_widening_onset(shift):
-    rng = np.random.default_rng(0)
+@pytest.mark.parametrize("shift,seed", [(0.249, 0), (-0.249, 0), (0.24996, 24), (0.24996, 33), (0.4, 0)])
+def test_profile_recovers_interior_crossings_without_widening_onset(shift, seed):
+    rng = np.random.default_rng(seed)
     ta, td = np.arange(0., 90.01, 0.5), np.arange(0., 100.01, 0.5)
     doses = [0.1, 0.3, 0.6, 1.2]
     assoc, disso = [], []
@@ -605,6 +605,14 @@ def test_profile_recovers_interior_crossings_without_widening_onset(shift):
             assert params[2] == pytest.approx(0.25)
             assert np.isnan(limits).all() and np.isnan(reported).all()
             assert details["Lower status"].eq("fit_at_bound").all()
+            continue
+        if shift == 0.24996:
+            # The saved onset is interior, but at the lower Kd and upper
+            # koff crossing the optimal onset would exceed the limit.
+            assert params[2] < 0.25 - 1.e-5
+            assert np.isnan(limits).all() and np.isnan(reported).all()
+            side = "Lower status" if k == 0 else "Upper status"
+            assert details[side].iloc[k] == "nuisance_bound"
             continue
         assert limits[0] < params[k] < limits[1]
         np.testing.assert_allclose(reported, limits, rtol=1e-8)
