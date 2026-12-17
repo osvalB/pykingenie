@@ -308,12 +308,13 @@ def test_kinetic_profile_remains_unresolved_without_an_interior_crossing(crossin
 
 @pytest.mark.parametrize(("target_factor", "expected_hit"), [
     (1.8, False),
-    (3.0, True),
+    (3.0, False),
     (4.5, True),
     (7.0, True),
 ], ids=["clean-bracket", "bound-past-crossing", "bound-at-bracket", "bound-before-crossing"])
-def test_profile_discards_both_endpoints_on_any_trial_bound(target_factor, expected_hit):
+def test_profile_requires_an_interior_crossing_before_the_nuisance_bound(target_factor, expected_hit):
     def fit_fixed(value, start):
+        assert not start[0]  # A blocked trial must never seed a new fit.
         return np.log(value / ESTIMATE) ** 2, [value >= 4 * ESTIMATE]
 
     limits, hit = _profile_kinetic_ci95(
@@ -570,6 +571,77 @@ def test_refit_at_each_limit_reaches_the_desired_rss(noisy_fit, parameter, monke
         # Refit from the global optimum, independent of the warm starts
         rss = _rss_with_fixed(data, rest, **fixed(limit))
         assert rss == pytest.approx(rss_desired, rel=1e-6)
+
+
+@pytest.mark.parametrize("shift", [0.249, 0.4])
+def test_profile_recovers_interior_crossings_without_widening_onset(shift):
+    rng = np.random.default_rng(0)
+    ta, td = np.arange(0., 90.01, 0.5), np.arange(0., 100.01, 0.5)
+    doses = [0.1, 0.3, 0.6, 1.2]
+    assoc, disso = [], []
+    for dose in doses:
+        y = one_site_association_analytical(np.maximum(ta - shift, 0.), 0., 10., 0.04, 0.6, dose)
+        assoc.append(y + rng.normal(0., 0.0003, len(ta)))
+        disso.append(y[-1] * np.exp(-0.04 * td) + rng.normal(0., 0.0003, len(td)))
+    data = (assoc, [ta] * 4, doses, disso, [td + 90.] * 4)
+    fit = KineticsFitter(data[1], assoc, doses, data[4], disso)
+    fit.get_steady_state()
+    fit.Kd_ss = 0.6
+    fit.fit_one_site_assoc_and_disso(fixed_t0=False)
+    params = fit.params.copy()
+    fit.calculate_ci95()
+    np.testing.assert_array_equal(fit.params, params)
+    y = np.concatenate(assoc + disso)
+    prediction = np.concatenate(fit.signal_assoc_fit + fit.signal_disso_fit)
+    target = get_desired_rss(y, prediction, len(y), len(params))
+    options = dict(smax_idx=[0] * 4, shared_smax=True, fixed_t0=False)
+    details = fit.df_fit_ci95_details
+    for k, helper in enumerate((one_site_assoc_and_disso_asymmetric_ci95,
+                                one_site_assoc_and_disso_asymmetric_ci95_koff)):
+        rest = [np.delete(v, k) for v in (params, fit.low_bounds, fit.high_bounds)]
+        limits = helper(params[k], target, *data, *rest, **options)
+        reported = details.loc[:, ["95% CI lower", "95% CI upper"]].to_numpy()[k]
+        if shift > 0.25:
+            assert params[2] == pytest.approx(0.25)
+            assert np.isnan(limits).all() and np.isnan(reported).all()
+            assert details["Lower status"].eq("fit_at_bound").all()
+            continue
+        assert limits[0] < params[k] < limits[1]
+        np.testing.assert_allclose(reported, limits, rtol=1e-8)
+        for value in limits:
+            fixed = dict(fixed_Kd=True, Kd_value=value) if k == 0 else dict(fixed_koff=True, koff_value=value)
+            p, _, a, d = fit_one_site_assoc_and_disso(*data, *rest, **options, **fixed)
+            assert -0.25 < p[1] < 0.25
+            assert get_rss(y, np.concatenate(a + d)) == pytest.approx(target, rel=1e-6)
+
+
+@pytest.mark.parametrize("parameter", ["Kd", "Kd_fixed_koff", "koff"])
+def test_exported_profiles_preserve_each_groups_timing_bounds_on_retry(noisy_fit, monkeypatch, parameter):
+    data, _, target = noisy_fit
+    helper = (one_site_assoc_and_disso_asymmetric_ci95_koff if parameter == "koff"
+              else one_site_assoc_and_disso_asymmetric_ci95)
+    fixed = parameter == "Kd_fixed_koff"
+    opts = dict(fixed_koff=True, koff_value=KOFF) if fixed else {}
+    first = 0 if fixed else 1
+    timing = slice(first, first + 2)
+    start = [1.] * first + [0., 0.] + [5.] * len(CONCS)
+    lower = [0.1] * first + [-0.1, -0.2] + [1.] * len(CONCS)
+    upper = [2.] * first + [0.15, 0.25] + [10.] * len(CONCS)
+    attempts = []
+
+    def at_limit(*args, **kwargs):
+        params, lo, hi = args[5:8]
+        attempts.append(hi[-1])
+        np.testing.assert_array_equal(lo[timing], lower[timing])
+        np.testing.assert_array_equal(hi[timing], upper[timing])
+        params[first] = hi[first]
+        return params, None, data[0], data[3]
+
+    monkeypatch.setattr(fitting_surface, "fit_one_site_assoc_and_disso", at_limit)
+    limits = helper(1., target, *data, start, lower, upper, smax_idx=[0, 0, 1, 1],
+                    shared_smax=False, fixed_t0=False, **opts)
+    assert np.isnan(limits).all()
+    assert attempts == [10., 50., 500., 10000.]
 
 
 @pytest.mark.parametrize("shared_smax", [False, True], ids=["per-trace", "shared"])

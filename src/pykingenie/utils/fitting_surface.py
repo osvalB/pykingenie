@@ -1614,19 +1614,17 @@ def _distinct_dose_times(points):
     return distinct
 
 
-def _check_association_doses(concentrations, times, masks, chained, disso_durations, smax_groups):
+def _has_unscored_predecessor(chained, retained):
+    """Does a fully masked exposure supply the starting signal of a later trace?"""
+    return any(link and not samples.size for link, samples in zip(chained[1:], retained))
+
+
+def _check_association_doses(concentrations, times, chained, disso_durations, smax_groups):
     """Check the dose information actually retained in this fit or refit."""
     previous_samples = 0
     by_smax = {}
-    for i, (dose, t) in enumerate(zip(concentrations, times)):
-        retained = t if masks is None else t[np.asarray(masks[i], dtype=bool)]
+    for i, (dose, retained) in enumerate(zip(concentrations, times)):
         positive = retained[np.isfinite(retained) & (retained > 0)]
-        # An unscored exposure can transmit a measured state across a
-        # wash. It adds no samples, and a private Smax could absorb the
-        # carryover, so only bridge it on the same response scale.
-        if (previous_samples and chained[i] and not retained.size
-                and smax_groups[i] == smax_groups[i - 1]):
-            continue
         if previous_samples and chained[i] and positive.size and disso_durations[i - 1] > 0:
             # The first injection supplies at most a plateau and k_obs.
             # The second can measure carryover directly at t=0. The pair
@@ -1807,19 +1805,14 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     for _k, _n in enumerate(_lengths):
         _offsets[_k + 1] = _offsets[_k] + _n
 
-    if not fixed_Kd and not fixed_koff:
-        # Count exactly the observations scored by the optimizer, trace by trace.
-        retained_masks = None if mask is None else np.split(mask, _offsets[1:-1])
-        smax_groups = smax_idx if shared_smax else range(_n_traces)
-        _check_association_doses(analyte_conc_lst, time_lst, retained_masks, chained, durations, smax_groups)
-
     def fit_fx(dummyVariable, *args):
         """Evaluate the global one-site association model for the optimizer."""
         Kd = Kd_value if fixed_Kd else args[0]
         Koff = koff_value if fixed_koff else args[1 - sum([fixed_Kd])]
         t0 = args[2 - sum([fixed_Kd, fixed_koff])] if not fixed_t0 else 0
 
-        out = np.empty(_total)
+        # The design check passes a complex parameter vector.
+        out = np.empty(_total, dtype=np.result_type(float, Kd))
         prev_disso_end = 0.0
         for i in range(_n_traces):
             t            = assoc_grid[i]
@@ -1837,6 +1830,27 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
 
     # Edited with AI assistance: optional masks of the points to fit (trim_time).
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
+
+    if not fixed_Kd and not fixed_koff:
+        retained = time_lst if mask is None else [
+            t[m] for t, m in zip(time_lst, np.split(mask, _offsets[1:-1]))]
+        if _has_unscored_predecessor(chained, retained):
+            # A masked dose still contributes its exposure and possibly a
+            # private Smax. Count independent constraints on the actual model.
+            def jac_points(x, *args):
+                """Complex-step derivatives through every association and wash."""
+                params = np.array(args, dtype=complex)
+                jac = np.empty((signal_points.size, len(args)))
+                for j, value in enumerate(args):
+                    params[j] = value + 1e-20j
+                    jac[:, j] = fit_fx_points(x, *params).imag / 1e-20
+                    params[j] = value
+                return jac
+
+            shifts = () if fixed_t0 else (0.,)
+            _check_kinetic_rate_rank(jac_points, analyte_conc_lst, assoc_grid, shifts, len(initial_parameters))
+        else:
+            _check_association_doses(analyte_conc_lst, retained, chained, durations, responses)
 
     global_fit_params, cov = _curve_fit_with_local_smax(
         fit_fx_points, 1, signal_points, initial_parameters, (low_bounds, high_bounds),
@@ -1997,17 +2011,19 @@ def _check_joint_affinity(concentrations, times, groups, initial_states):
     )
 
 
-def _check_joint_rate_rank(jacobian, concentrations, times, shifts, n_params):
+def _check_kinetic_rate_rank(jacobian, concentrations, times, shifts, n_params):
     """Require two rate directions after accounting for fitted Smax and t0.
 
     A single post-switch sample need not identify a decay, and an unknown
     start time can absorb a change in affinity. Probe the actual retained
-    design with the analytical Jacobian, including linked starting states.
+    design with its Jacobian, including linked starting states.
     Use representative rates independent of the optimizer seed so that a
     saturated starting guess cannot rule out an informative experiment.
     """
     dose_scale = max(concentrations)
     time_scale = max(t[-1] for t in times)
+    if dose_scale <= 0 or time_scale <= 0:
+        raise _UnidentifiableAssociation("A positive dose and exposure time are required to estimate both rates.")
     probe = np.ones(n_params)
     probe[2:2 + len(shifts)] = shifts
     # Retry at another point to avoid a coincidental dependence (for
@@ -2340,8 +2356,10 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
                 for i in range(_n_traces)
             ]
             _check_joint_affinity(analyte_conc_lst, retained_assoc, groups, initial_states)
-        else:
-            _check_association_doses(analyte_conc_lst, retained_assoc, None, links, dissociation_end, groups)
+        elif not _has_unscored_predecessor(links, retained_assoc):
+            # With masked exposures the rank check below includes their
+            # carryover, even when no dissociation samples are scored.
+            _check_association_doses(analyte_conc_lst, retained_assoc, links, dissociation_end, groups)
 
     fit_fx_points, signal_points = _fit_points(fit_fx, all_signal, mask)
     smax_start = start + n_t0s
@@ -2355,7 +2373,7 @@ def fit_one_site_assoc_and_disso(assoc_signal_lst, assoc_time_lst, analyte_conc_
         )
 
     def check_timing(shifts):
-        _check_joint_rate_rank(jac_points, analyte_conc_lst, t_rel_assoc, shifts, len(initial_parameters))
+        _check_kinetic_rate_rank(jac_points, analyte_conc_lst, t_rel_assoc, shifts, len(initial_parameters))
 
     def check_solution(params):
         # Treat roundoff at a sample time like the flat side of onset.
@@ -3620,11 +3638,12 @@ def _asymmetric_ci95_limits(fit_fixed, estimate, rss_desired, initial_parameters
 
 
 class _KineticProfileBoundHit(Exception):
-    """Stop this profile attempt when a reference fit or trial touches a bound."""
+    """Signal that a reference fit or trial touched a bound."""
 
-    def __init__(self, *, retry):
-        """Record whether the profile search may retry with wider bounds."""
+    def __init__(self, *, retry, above_target=False):
+        """Record whether to refine this step or retry with wider bounds."""
         self.retry = retry
+        self.above_target = above_target
 
 
 def _kinetic_bound_touched(values, lower, upper, *, initial_state_roles=()):
@@ -3664,8 +3683,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
                           *, bounds=None, best_rss=None, at_bound=None, linear=False, diagnostic=None):
     """Find RSS threshold crossings around a fitted parameter.
 
-    Refits start from the nuisance parameters of the nearest evaluated
-    trial, measured on the chosen search scale.
+    Refits start from the nearest admissible trial on the search scale.
+    A coarse trial can hit a nuisance bound beyond a valid RSS crossing.
+    Refine that step before retrying with wider bounds.
 
     Parameters
     ----------
@@ -3757,7 +3777,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
             refits[value] = rss, fitted
         rss, fitted = refits[value]
         if at_bound is not None and at_bound(value, fitted):
-            raise _KineticProfileBoundHit(retry=True)
+            # Never seed a refit from a rejected trial.
+            del refits[value]
+            raise _KineticProfileBoundHit(retry=True, above_target=rss > rss_desired)
         return rss - rss_desired
 
     try:
@@ -3772,6 +3794,27 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
     except (RuntimeError, ValueError) as error:
         diagnostic.both('optimization_failed', str(error))
         return limits, False
+
+    def bracket(inner, outer):
+        """Find a clean bracket if the trial overshot a nuisance limit."""
+        trial = outer
+        for _ in range(25):
+            try:
+                if excess(trial) >= 0:
+                    return inner, trial
+                if trial == outer:
+                    return None  # Still below target. Continue the coarse search.
+                inner = trial
+            except _KineticProfileBoundHit as hit:
+                if not hit.above_target:
+                    raise
+                outer = trial
+            # The blocked point is outside the target. Only an interior
+            # refit can supply the opposite sign for the root solver.
+            trial = (inner + outer) / 2
+            if trial == inner or trial == outer:
+                break
+        raise _KineticProfileBoundHit(retry=True)
 
     if not linear:
         log_estimate = np.log(estimate)
@@ -3806,8 +3849,9 @@ def _profile_kinetic_ci95(fit_fixed, estimate, rss_desired, initial_parameters, 
             if outer == inner:
                 continue
             try:
-                if excess(outer) >= 0:
-                    root = brentq(excess, *sorted((inner, outer)), xtol=xtol, rtol=1e-8)
+                interval = bracket(inner, outer)
+                if interval is not None:
+                    root = brentq(excess, *sorted(interval), xtol=xtol, rtol=1e-8)
                     excess(root)
                     limit = root
                     diagnostic.side(side, 'resolved')
@@ -4063,10 +4107,14 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
     )['Kd2']
 
 
-def _kinetic_ci95_fixed_threshold(fit_fixed, estimate, target, start, low_bounds, high_bounds, test_factors):
-    """Adapt nuisance bounds for callers that supply their own RSS threshold."""
+def _kinetic_ci95_fixed_threshold(fit_fixed, estimate, target, start, low_bounds, high_bounds, test_factors,
+                                    *, preserve_bounds=None):
+    """Adapt nuisance bounds while keeping the supplied timing limits fixed."""
     for factor in _KINETIC_BOUND_FACTORS:
         lower, upper = _kinetic_retry_bounds(low_bounds, high_bounds, factor)
+        if preserve_bounds is not None:
+            lower[preserve_bounds] = low_bounds[preserve_bounds]
+            upper[preserve_bounds] = high_bounds[preserve_bounds]
 
         def refit(value, initial):
             """Refit the nuisance parameters at a fixed trial value using the current bounds."""
@@ -4124,7 +4172,8 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
     shared_smax : bool, optional
         If True, the s_max parameters are shared between traces, default is False.
     fixed_t0 : bool, optional
-        If True, t0 is fixed to 0, otherwise we fit it, default is True.
+        If True, fix t0 at zero. Otherwise fit one t0 per Smax group and
+        retain its supplied bounds on every retry. Default is True.
     fixed_koff : bool, optional
         If True, koff is fixed to koff_value, default is False.
     koff_value : float, optional
@@ -4205,8 +4254,10 @@ def one_site_assoc_and_disso_asymmetric_ci95(kd_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
+    first_t0 = 0 if fixed_koff else 1
+    timing = None if fixed_t0 else slice(first_t0, first_t0 + len(np.unique(smax_idx)))
     return _kinetic_ci95_fixed_threshold(fit_fixed_kd, kd_estimated, rss_desired, initial_parameters,
-                                         low_bounds, high_bounds, _KD_CI_FACTORS)
+                                         low_bounds, high_bounds, _KD_CI_FACTORS, preserve_bounds=timing)
 
 def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
                                              assoc_signal_lst, assoc_time_lst, analyte_conc_lst,
@@ -4246,7 +4297,8 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
     shared_smax : bool, optional
         If True, the s_max parameters are shared between traces
     fixed_t0 : bool, optional
-        If True, t0 is fixed to 0, otherwise we fit it, default is True
+        If True, fix t0 at zero. Otherwise fit one t0 per Smax group and
+        retain its supplied bounds on every retry. Default is True.
 
     assoc_mask_lst, disso_mask_lst : list, optional
         Boolean array per association / dissociation trace, True for the points
@@ -4322,8 +4374,9 @@ def one_site_assoc_and_disso_asymmetric_ci95_koff(koff_estimated, rss_desired,
         rss = get_rss(_ref, fitted if _mask is None else fitted[_mask])
         return rss, params
 
+    timing = None if fixed_t0 else slice(1, 1 + len(np.unique(smax_idx)))
     return _kinetic_ci95_fixed_threshold(fit_fixed_koff, koff_estimated, rss_desired, initial_parameters,
-                                         low_bounds, high_bounds, _KOFF_CI_FACTORS)
+                                         low_bounds, high_bounds, _KOFF_CI_FACTORS, preserve_bounds=timing)
 
 
 def fit_bivalent_analyte_assoc_and_disso(

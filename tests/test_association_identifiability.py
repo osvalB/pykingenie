@@ -324,13 +324,57 @@ def test_cycle_id_alone_does_not_supply_a_decay_constraint(options):
         fitter.fit_one_site_association()
 
 
-def test_a_single_valid_loo_refit_does_not_give_zero_uncertainty():
-    fitter = series([1.0] * 3, linked=True, initial_state_traces=(2,))
-    fitter.fit_one_site_association(calc_loo=True)
-    # Only dropping the last injection retains a linked pair.
+@pytest.mark.parametrize("method", ["fit_one_site_association", "fit_one_site_assoc_and_disso"])
+def test_predicted_start_can_resolve_a_single_retained_association(method):
+    # No wash readings survive trimming. With a common Smax the second
+    # association still measures decay during the first injection's wash.
+    fitter = series([0.3, 0.3], linked=True, trim_time=13.)
+    getattr(fitter, method)(shared_smax=True, calc_loo=True)
+    assert fitter.df_fit_loo_details.Status.tolist() == ["success", "insufficient_information"]
     np.testing.assert_allclose(fitter.Kd_loo, [KD])
     np.testing.assert_allclose(fitter.k_off_loo, [KOFF])
     assert np.isnan(fitter.Kd_loo_std) and np.isnan(fitter.k_off_loo_std)
+    assert fitter.df_fit_loo.isna().all().all()
+
+
+def test_predicted_start_cannot_cross_an_explicit_restart():
+    fitter = series([1.0] * 3, linked=True, initial_state_traces=(2,))
+    fitter.fit_one_site_association(calc_loo=True)
+    assert fitter.df_fit_loo_details.Status.tolist() == ["success", "insufficient_information", "success"]
+    np.testing.assert_allclose(fitter.Kd_loo, [KD, KD])
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF, KOFF])
+
+
+def test_masked_injection_keeps_the_wash_before_it_even_without_a_wash_after_it():
+    fit = series([0.3] * 3, linked=True)
+    fit.time_disso_lst[1] = fit.time_disso_lst[1][:1]
+    fit.disso_lst[1] = fit.disso_lst[1][:1]
+    fit.time_assoc_lst[2] -= 12.
+    fit.time_disso_lst[2] -= 12.
+    elapsed = fit.time_assoc_lst[2] - fit.time_assoc_lst[2][0]
+    fit.assoc_lst[2] = one_site_association_analytical(elapsed, fit.assoc_lst[1][-1], SMAX, KOFF, KD, 0.3)
+    wash = fit.time_disso_lst[2] - fit.time_disso_lst[2][0]
+    fit.disso_lst[2] = fit.assoc_lst[2][-1] * np.exp(-KOFF * wash)
+    fit.fit_one_site_association(shared_smax=True, calc_loo=True)
+    assert fit.df_fit_loo_details.Status.tolist() == ["success"] * 3
+    np.testing.assert_allclose(fit.Kd_loo, [KD] * 3)
+    np.testing.assert_allclose(fit.k_off_loo, [KOFF] * 3)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_unscored_local_smax_still_costs_a_constraint(duplicate):
+    fitter = series([0.3] * 3, linked=True, trim_time=1.)
+    for i in (1, 2):
+        keep = [0, 60, 60, 120] if duplicate else [0, 60, 120]
+        fitter.time_assoc_lst[i] = fitter.time_assoc_lst[i][keep]
+        fitter.assoc_lst[i] = fitter.assoc_lst[i][keep]
+    fitter.fit_one_site_association(shared_smax=False, calc_loo=True)
+    # Omitting the first trace leaves four distinct observations for two
+    # rates and three local capacities. Duplicating rows adds no information.
+    assert fitter.df_fit_loo_details.Status.tolist() == ["insufficient_information"] * 2 + ["success"]
+    np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
+    np.testing.assert_allclose(fitter.Kd_loo, [KD])
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF])
     assert fitter.df_fit_loo.isna().all().all()
 
 

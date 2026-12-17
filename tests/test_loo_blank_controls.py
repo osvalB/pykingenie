@@ -52,7 +52,10 @@ def test_association_blanks_do_not_hide_failed_positive_omissions():
     analyzer.add_fitting(fit, "sample")
     fit.fit_one_site_association(calc_loo=True)
     assert fit.df_fit_loo_details.Trace.tolist() == [10, 11]
-    assert not fit.Kd_loo
+    # The first positive exposure leaves a predictable response on the
+    # last injection. The leading blanks supply no additional refits.
+    assert fit.df_fit_loo_details.Status.tolist() == ["success", "insufficient_information"]
+    assert fit.Kd_loo == pytest.approx([0.6])
     assert analyzer.check_loo_coverage()["sample"]["flag"] == "fail"
 
 

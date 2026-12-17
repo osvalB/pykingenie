@@ -607,7 +607,7 @@ can also constrain the off-rate when the model carries the response across
 a nonzero dissociation between observed injections. Starting a new cycle
 or estimating a new initial response breaks that link.
 
-For the SCK exception, check each linked pair after trimming. Both
+For SCK with observations on each injection, check each linked pair after trimming. Both
 injections must retain a sample at a positive elapsed time and the first
 must have a positive dose. Count distinct elapsed times within each
 injection. The first contributes at most two positive times because it
@@ -667,11 +667,25 @@ This checks sensitivity to a curve's **readings** assuming its dose and
 timing are valid. It cannot simulate a failed injection. A genuinely
 unknown start, for example after a missing wash, still needs an estimate.
 Explicit restarts and separate cycles break propagation. Local capacities
-remain local. An unscored injection with its own Smax may leave too little
-information to separate the rates. For repeated doses with shared Smax,
-two measured associations can still constrain wash decay across an
-unscored injection. The LOO standard deviation measures sensitivity to
-omission. It does not define a 95% confidence interval.
+remain local. The LOO standard deviation measures sensitivity to omission.
+It does not define a 95% confidence interval.
+
+When a fully masked injection supplies the next starting response, the
+1:1 association fit checks the sensitivity of the retained predictions
+to each fitted parameter. Kd and the off-rate must contribute two
+independent directions after accounting for the fitted capacities and
+any free starting states or onset time. The same check applies to a joint
+1:1 fit with no retained wash readings.
+
+* With **local Smax**, an omitted injection's capacity can still affect
+  the next response. Four distinct readings cannot determine two rates
+  and three independently contributing capacities. Such a refit is marked
+  ``insufficient_information``.
+* With **shared Smax**, the second of two identical doses can be enough.
+  Its starting response relative to its plateau constrains the decay
+  during the first wash, even if the first injection's readings are omitted.
+  Omitting the second dose leaves only the first association, which cannot
+  separate the two rates. One successful refit cannot supply an SD.
 
 Inspect ``fitter.df_fit_loo_details`` after running LOO to match each refit
 to the omitted curve. Each row identifies the original one-based ``Trace``,
@@ -957,7 +971,11 @@ A failed search for an inner crossing is recorded in ``Region error``.
 
 For example, a steady-state Kd can have a resolved lower limit and an
 upper limit marked ``target_not_reached``. A bound that stops a kinetic
-profile invalidates both limits for that attempt.
+profile invalidates both limits for that attempt. A coarse trial can reach
+a nuisance bound beyond an interior RSS crossing. In that case the search
+subdivides the step and requires an unblocked refit on each side of the
+crossing. A blocked trial can neither seed another refit nor serve as an
+endpoint. A saved fit at an onset bound still blocks both limits.
 
 A fitted starting occupancy of zero is allowed in the saved fit and every
 profile refit. For heterogeneous ligands this applies independently to
@@ -979,7 +997,9 @@ their bound checks. Post-fit QC still reports proximity to bounds.
 
 ``Bound factors`` lists the factors tried in order. Kinetic profiles start
 with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance
-parameters. The induced-fit signal ratio keeps its original lower and upper
+parameters. For joint 1:1 fits, the fitted onset keeps its original limits
+(default ±0.25 s), including in the exported Kd and off-rate interval
+helpers. The induced-fit signal ratio keeps its original lower and upper
 bounds throughout all retries, including reference refits and rate profiles.
 The ratio can still vary within those bounds when profiling a rate.
 Steady-state profiles start at 5 and can expand response
