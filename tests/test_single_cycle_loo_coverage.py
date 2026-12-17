@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.utils import fitting_surface
 from pykingenie.main import KineticsAnalyzer
 from pykingenie.utils.signal_surface import (
     one_site_association_analytical,
@@ -19,7 +20,6 @@ from .test_surface_csv_single_cycle_models import CASES as SIMULATION_CASES
 CONCENTRATIONS = [0.01, 0.03, 0.1, 0.3, 1.0]
 NOISE_SD = 0.002
 NOISE_SEED = 10  # Common noise realization selected for the coverage fixtures.
-LOO_WIDTH = 2
 
 
 def one_to_one_simulation():
@@ -104,7 +104,7 @@ def simulate_single_cycle(spec):
 
 
 @pytest.mark.parametrize('case', list(CASES))
-def test_single_cycle_loo_covers_true_parameters(case):
+def test_single_cycle_loo_recovers_rates_and_reports_fold_spread(case, monkeypatch):
     spec = CASES[case]
     fitter = simulate_single_cycle(spec)
     assert len(fitter.lig_conc_lst) == 5
@@ -115,7 +115,19 @@ def test_single_cycle_loo_covers_true_parameters(case):
     analyzer.add_fitting(fitter, case)
     successful, failed = analyzer.submit_kinetics_fitting(shared_smax=True, **spec['fit'])
     assert successful == [fitter] and not failed
+    # Every omitted injection has known timing. No model should add
+    # occupancy parameters at the start of the following injection.
+    original = fitting_surface._initial_state_layout
+    layouts = []
+
+    def record_layout(*args, **kwargs):
+        values = original(*args, **kwargs)
+        layouts.append(values[-1])
+        return values
+
+    monkeypatch.setattr(fitting_surface, "_initial_state_layout", record_layout)
     fitter.calc_leave_one_out_errors()
+    assert layouts == [{}] * len(CONCENTRATIONS)
     details = fitter.df_fit_loo_details
     assert details["Trace"].tolist() == [1, 2, 3, 4, 5]
     assert details["Status"].eq("success").all()
@@ -153,21 +165,19 @@ def test_single_cycle_loo_covers_true_parameters(case):
             estimates = getattr(fitter, f'{name}_loo')
             assert len(estimates) == len(CONCENTRATIONS), label
             np.testing.assert_array_equal(details[label], estimates)
-            np.testing.assert_allclose(estimates, truth, rtol=tolerance, err_msg=label)
             mean = getattr(fitter, f'{name}_loo_mean')
             sd = getattr(fitter, f'{name}_loo_std')
 
+        column = "Ktr [signal/(µM·s)] - Replicate 0" if label == "Ktr" else label
         if label not in excluded:
-            column = "Ktr [signal/(µM·s)] - Replicate 0" if label == "Ktr" else label
             assert qc.at[column, "Full fit"] == pytest.approx(fitted)
             assert qc.at[column, "CV (%)"] == pytest.approx(100 * sd / abs(mean))
             assert qc.at[column, "Valid refits"] == len(CONCENTRATIONS)
 
-        lower, upper = mean - LOO_WIDTH * sd, mean + LOO_WIDTH * sd
-        result = (
-            f'{case} / {label}: true={truth:.6g}, full fit={fitted:.6g}, '
-            f'LOO mean={mean:.6g}, SD={sd:.4g}, band=[{lower:.6g}, {upper:.6g}]'
-        )
-        print(result)
-        assert sd <= tolerance * abs(truth), result
-        assert lower <= truth <= upper, result
+        # The folds share observations. Their SD measures sensitivity to
+        # omissions and does not define a confidence interval for the truth.
+        refits = details[column].to_numpy()
+        assert mean == pytest.approx(np.mean(refits))
+        assert sd == pytest.approx(np.std(refits))
+        assert sd <= tolerance * abs(truth), label
+        np.testing.assert_allclose(refits, truth, rtol=tolerance, err_msg=label)

@@ -114,7 +114,7 @@ def test_existing_fitter_recovers_single_cycle_parameters(tmp_path):
         assert fitter.signal_assoc_fit[i][0] == pytest.approx(expected, abs=1e-12)
 
 
-def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkeypatch):
+def test_leave_one_out_propagates_state_through_unscored_injections(tmp_path, monkeypatch):
     """Deleting observations must not reset an occupied surface to zero."""
     path = tmp_path / "cycles.csv"
     _, concentrations, _ = write_cycles(path)
@@ -141,39 +141,26 @@ def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkey
 
     assert len(refits) == len(fitter.Kd_loo) == len(fitter.k_off_loo) == 3
     for omitted, (inputs, result) in enumerate(refits):
-        retained = [i for i in range(3) if i != omitted]
-        np.testing.assert_allclose(
-            [t[0] for t in inputs["assoc_time_lst"]],
-            [fitter.time_assoc_lst[i][0] for i in retained],
-        )
+        count = 3 if omitted < 2 else 2
+        assert len(inputs["assoc_time_lst"]) == count
+        for phase in ("assoc", "disso"):
+            for i, time in enumerate(inputs[phase + "_time_lst"]):
+                np.testing.assert_array_equal(time, getattr(fitter, "time_" + phase + "_lst")[i])
+                masks = inputs[phase + "_mask_lst"]
+                if i == omitted:
+                    assert not masks[i].any()
+                else:
+                    assert masks is None or masks[i].all()
+        assert "fit_initial_state_at" not in inputs
         params, _, associations, dissociations = result
-        np.testing.assert_allclose(params[:3], [0.2, 0.02, 10], rtol=0.05)
-        if omitted < 2:
-            assert inputs["fit_initial_state_at"] == (omitted,)
-            assert len(params) == 4
-            assert 0 < params[3] < 1
-            assert associations[omitted][0] == pytest.approx(params[2] * params[3])
-        else:
-            assert "fit_initial_state_at" not in inputs
-            assert len(params) == 3
-        continuity = detect_time_list_continuos(
-            inputs["assoc_time_lst"], inputs["disso_time_lst"]
-        )
-        for i, continuous in enumerate(continuity):
-            if not continuous:
-                # First omission: injection 2 needs a nonzero estimated start.
-                # Middle omission: injection 3 needs one, even with injection 1 retained.
-                assert associations[i][0] > 0.5
-                assert associations[i][0] == pytest.approx(
-                    inputs["assoc_signal_lst"][i][0], rel=0.01
-                )
-            elif i == 0:
-                assert associations[i][0] == pytest.approx(0)
-            else:
-                tail, head = inputs["cycle_transitions"][i]
-                assert head == 0.0
-                expected = dissociations[i - 1][-1] * np.exp(-params[1] * tail)
-                assert associations[i][0] == pytest.approx(expected, abs=1e-12)
+        np.testing.assert_allclose(params, [0.2, 0.02, 10], rtol=0.05)
+        assert associations[0][0] == pytest.approx(0)
+        for i in range(1, count):
+            tail, head = inputs["cycle_transitions"][i]
+            assert head == 0.0
+            expected = dissociations[i - 1][-1] * np.exp(-params[1] * tail)
+            assert expected > 0.5
+            assert associations[i][0] == pytest.approx(expected, abs=1e-12)
 
 
 @pytest.mark.parametrize("period", [None, 0, -1, np.nan, "unknown", 10])

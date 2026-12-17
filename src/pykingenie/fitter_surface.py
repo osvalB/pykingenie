@@ -358,6 +358,10 @@ def _leave_one_out_parameters(params, low_bounds, high_bounds, smax_ids, omitted
                               shared_smax, n_global, group_blocks=(), response_width=1):
     """Select parameters and bounds for the traces and groups retained by a LOO fit.
 
+    With omitted=None all injections remain in the model. The held-out
+    responses are excluded by masks. The solver rebuilds the original
+    restart parameters from the retained observations in either case.
+
     Parameters are ordered as global rates, optional per-group blocks (such as
     t0 and Ktr), then one response block per group or per trace. Return the
     original retained group IDs as well, so group-specific results stay aligned.
@@ -518,11 +522,20 @@ def _loo_summary(estimates, informative=None):
     return mean, std, summary
 
 
-def _loo_state_refit_indices(assoc_times, disso_times, cycle_id=None, cycle_transitions=None):
-    """Find omissions whose successor needs a new starting state at the vacated index."""
-    _, chained = association_state_flags(
-        assoc_times, disso_times, cycle_id, cycle_transitions=cycle_transitions)
-    return {i - 1 for i in np.flatnonzero(chained)}
+def _held_out_phase(signals, masks, index):
+    """Supply finite placeholders and exclude every held-out sample.
+
+    The solver requires one response per clock entry and rejects phases
+    with only missing values. No held-out reading can enter a start guess.
+    """
+    signals = list(signals)
+    signals[index] = np.zeros(len(signals[index]))
+    if masks is None:
+        masks = [np.ones(len(y), dtype=bool) for y in signals]
+    else:
+        masks = list(masks)
+    masks[index] = np.zeros(len(signals[index]), dtype=bool)
+    return signals, masks
 
 
 class KineticsFitter(KineticsFitterGeneral):
@@ -2025,6 +2038,55 @@ class KineticsFitter(KineticsFitterGeneral):
                     observed.discard(i)
         return sorted(observed) if len(observed) > 1 else []
 
+    def _loo_fit_inputs(self, i, *, n_global, association_only=False, fixed_t0=True,
+                        fit_ktr=False, response_width=1, start=None):
+        """Keep a linked exposure in the model but exclude its measured responses.
+
+        The native solver updates the state at every trial, including both
+        bound forms for multistate models. Remove independent and terminal
+        traces so their private amplitudes and group parameters disappear.
+        """
+        empty, chained = self._kinetic_state_flags(association_only)
+        linked = i + 1 < len(chained) and chained[i + 1]
+        # A missing wash can make the full fit extrapolate the start from
+        # this trace's own readings. A held-out trace cannot supply that guess.
+        usable_start = empty[i] or chained[i] or i in self.initial_state_traces
+        propagate = linked and usable_start
+        omitted = None if propagate else i
+        restart = linked and not usable_start
+        if association_only and self._uses_association_timing() and not propagate:
+            # Keep an untimed start unknown even if it becomes first in its cycle.
+            restart = i + 1 < len(empty) and not empty[i + 1]
+
+        def retained(values):
+            return values if propagate or values is None else remove_at(values, i)
+
+        p0, low, high, ids, groups = _leave_one_out_parameters(
+            self.params if start is None else start, self.low_bounds, self.high_bounds,
+            self.smax_id, omitted, self.shared_smax, n_global,
+            group_blocks=(1,) * ((not fixed_t0) + fit_ktr), response_width=response_width,
+        )
+        ta, td = retained(self.time_assoc_lst), retained(self.time_disso_lst)
+        options = dict(analyte_conc_lst=retained(self.lig_conc_lst), smax_idx=ids,
+                       initial_parameters=p0, low_bounds=low, high_bounds=high,
+                       shared_smax=self.shared_smax)
+        if association_only:
+            options.update(signal_lst=retained(self.assoc_lst), time_lst=ta)
+            options.update(self._association_fit_options(ta, td, omitted=omitted, restart=restart))
+            if propagate:
+                options['signal_lst'], options['mask_lst'] = _held_out_phase(
+                    self.assoc_lst, options['mask_lst'], i)
+        else:
+            options.update(assoc_signal_lst=retained(self.assoc_lst), assoc_time_lst=ta,
+                           disso_signal_lst=retained(self.disso_lst), disso_time_lst=td, fixed_t0=fixed_t0)
+            options.update(self._joint_fit_options(ta, td, omitted=omitted, restart=restart))
+            if propagate:
+                options['assoc_signal_lst'], options['assoc_mask_lst'] = _held_out_phase(
+                    self.assoc_lst, options['assoc_mask_lst'], i)
+                options['disso_signal_lst'], options['disso_mask_lst'] = _held_out_phase(
+                    self.disso_lst, options['disso_mask_lst'], i)
+        return options, groups
+
     def _store_loo_results(self, *, ktrs=None, informative=None, **estimates):
         """Keep individual refits and summarize each parameter independently."""
         row = {}
@@ -2116,55 +2178,11 @@ class KineticsFitter(KineticsFitterGeneral):
         refits = _LOORefits(self, 'Kd', 'k_off')
 
         support = self._association_loo_support()
-        state_refits = set()
-        if self._uses_association_timing():
-            # An estimated start following a missing wash must remain estimated
-            # if omitting the predecessor makes it the first trace in a cycle.
-            starts_empty, _ = association_state_flags(
-                self.time_assoc_lst, self.time_disso_lst, self.cycle_id,
-                cycle_transitions=self.cycle_transitions)
-            state_refits = set(np.flatnonzero(~starts_empty[1:]))
 
-        # Iterate over replicates that may share Smax ID
         for i in self._loo_omissions():
-
-            temp_assoc_lst = copy.deepcopy(self.assoc_lst)
-            temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
-
-            # Remove element ii from replicate i 
-            temp_assoc_lst = remove_at(temp_assoc_lst, i)
-            temp_time_assoc_lst = remove_at(temp_time_assoc_lst, i)
-
-            temp_lig_conc_lst = copy.deepcopy(self.lig_conc_lst)
-            temp_lig_conc_lst = remove_at(temp_lig_conc_lst, i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
-                _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
-                    shared_smax=self.shared_smax, n_global=2,
-                    group_blocks=(), response_width=1,
-                )
-            )
-
             try:
-
-                time_disso = (None if self.time_disso_lst is None
-                              else remove_at(self.time_disso_lst, i))
-                options = self._association_fit_options(
-                    temp_time_assoc_lst, time_disso, omitted=i, restart=i in state_refits)
-                # run the fitting function on the modified lists
-                fit_loo, _, _ = fit_one_site_association(
-                    temp_assoc_lst,
-                    temp_time_assoc_lst,
-                    temp_lig_conc_lst,
-                    temp_p0,
-                    low_bounds=temp_low_bounds,
-                    high_bounds=temp_high_bounds,
-                    smax_idx=temp_smax_idx,
-                    shared_smax=self.shared_smax,
-                    **options
-                )
-
+                options, _ = self._loo_fit_inputs(i, n_global=2, association_only=True)
+                fit_loo, _, _ = fit_one_site_association(**options)
                 refits.record(i, fit_loo, informative=support[i])
             except Exception as error:
                 refits.failed(i, error)
@@ -2701,64 +2719,16 @@ class KineticsFitter(KineticsFitterGeneral):
 
         fit_ktr = self.fit_ktr
         fixed_t0 = self.fixed_t0
-        shared_smax = self.shared_smax
         refits = _LOORefits(self, 'Kd', 'k_off', fit_ktr=fit_ktr)
-
-        state_refits = set()
-        if fit_ktr or self.is_single_cycle or self.cycle_id is not None:
-            state_refits = _loo_state_refit_indices(
-                self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
-
+        fit_fx = fit_one_site_assoc_and_disso_ktr if fit_ktr else fit_one_site_assoc_and_disso
         omissions = self._loo_omissions()
         if fit_ktr:
             group_counts = Counter(self.smax_id[i] for i in omissions)
         for i in omissions:
-
-            temp_assoc_lst = copy.deepcopy(self.assoc_lst)
-            temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
-
-            temp_disso_lst = copy.deepcopy(self.disso_lst)
-            temp_time_disso_lst = copy.deepcopy(self.time_disso_lst)
-
-            # Remove element ii from replicate i 
-            temp_assoc_lst = remove_at(temp_assoc_lst, i)
-            temp_time_assoc_lst = remove_at(temp_time_assoc_lst, i)
-            temp_disso_lst = remove_at(temp_disso_lst, i)
-            temp_time_disso_lst = remove_at(temp_time_disso_lst, i)
-
-            temp_lig_conc_lst = copy.deepcopy(self.lig_conc_lst)
-            temp_lig_conc_lst = remove_at(temp_lig_conc_lst, i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, retained_groups = (
-                _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
-                    shared_smax=shared_smax, n_global=2,
-                    group_blocks=(1,) * ((not fixed_t0) + fit_ktr), response_width=1,
-                )
-            )
-
-            kwargs = {
-                'assoc_signal_lst' : temp_assoc_lst,
-                'assoc_time_lst' : temp_time_assoc_lst,
-                'analyte_conc_lst' : temp_lig_conc_lst,
-                'disso_signal_lst' : temp_disso_lst,
-                'disso_time_lst' : temp_time_disso_lst,
-                'shared_smax' : shared_smax,
-                'smax_idx' : temp_smax_idx,
-                'fixed_t0' : fixed_t0,
-                'initial_parameters' : temp_p0,
-                'low_bounds' : temp_low_bounds,
-                'high_bounds' : temp_high_bounds,
-                **self._joint_fit_options(
-                    temp_time_assoc_lst, temp_time_disso_lst, omitted=i,
-                    restart=i in state_refits)
-            }
-
-            fit_fx = fit_one_site_assoc_and_disso_ktr if fit_ktr else fit_one_site_assoc_and_disso
-
             try:
-                # Run the fitting function on the modified lists.
-                fit_loo, _, _, _ = fit_fx(**kwargs)
+                options, retained_groups = self._loo_fit_inputs(
+                    i, n_global=2, fixed_t0=fixed_t0, fit_ktr=fit_ktr)
+                fit_loo, _, _, _ = fit_fx(**options)
                 ktrs = []
                 if fit_ktr:
                     n_retained = len(retained_groups)
@@ -3019,61 +2989,15 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        shared_smax = self.shared_smax
-        fixed_t0 = self.fixed_t0
-        fit_sigma = self.fit_sigma
-        state_refits = _loo_state_refit_indices(
-            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
-
         names = ['Kd', 'k_off']
-        if fit_sigma:
+        if self.fit_sigma:
             names.append('sigma')
         refits = _LOORefits(self, *names)
-
-        # Iterate over replicates that may share Smax ID
         for i in self._loo_omissions():
-
-            temp_assoc_lst = copy.deepcopy(self.assoc_lst)
-            temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
-
-            temp_disso_lst = copy.deepcopy(self.disso_lst)
-            temp_time_disso_lst = copy.deepcopy(self.time_disso_lst)
-
-            # Remove element ii from replicate i 
-            temp_assoc_lst = remove_at(temp_assoc_lst, i)
-            temp_time_assoc_lst = remove_at(temp_time_assoc_lst, i)
-            temp_disso_lst = remove_at(temp_disso_lst, i)
-            temp_time_disso_lst = remove_at(temp_time_disso_lst, i)
-
-            temp_lig_conc_lst = copy.deepcopy(self.lig_conc_lst)
-            temp_lig_conc_lst = remove_at(temp_lig_conc_lst, i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
-                _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
-                    shared_smax=shared_smax, n_global=2 + fit_sigma,
-                    group_blocks=(1,) * (not fixed_t0), response_width=2,
-                )
-            )
-
-            kwargs_loo = {
-                'assoc_signal_lst' : temp_assoc_lst,
-                'assoc_time_lst' : temp_time_assoc_lst,    
-                'analyte_conc_lst' : temp_lig_conc_lst,
-                'disso_signal_lst' : temp_disso_lst,
-                'disso_time_lst' : temp_time_disso_lst,
-                'initial_parameters' : temp_p0,
-                'low_bounds' : temp_low_bounds,
-                'high_bounds' : temp_high_bounds,
-                'shared_smax' : shared_smax,
-                'smax_idx' : temp_smax_idx,
-                'fixed_t0' : fixed_t0,
-                'fit_sigma' : fit_sigma,
-                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i, restart=i in state_refits),
-            }
-
             try:
-                fit_loo, _, _, _ = fit_two_site_assoc_and_disso(**kwargs_loo)
+                options, _ = self._loo_fit_inputs(
+                    i, n_global=2 + self.fit_sigma, fixed_t0=self.fixed_t0, response_width=2)
+                fit_loo, _, _, _ = fit_two_site_assoc_and_disso(fit_sigma=self.fit_sigma, **options)
                 refits.record(i, fit_loo)
             except Exception as error:
                 refits.failed(i, error)
@@ -3395,60 +3319,16 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        shared_smax = self.shared_smax
-        fixed_t0 = self.fixed_t0
-
         # The solver and its bounds use increasing Kd. A legacy full fit may
         # label the sites in reverse, so restore its labels before recording.
         reversed_sites = self.params[0] > self.params[2]
         start = _swap_heterogeneous_sites(self.params) if reversed_sites else self.params
         refits = _LOORefits(self, 'Kd1', 'k_off1', 'Kd2', 'k_off2', 'fraction_site1')
-        state_refits = _loo_state_refit_indices(
-            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
-
         for i in self._loo_omissions():
-
-            temp_assoc_lst = copy.deepcopy(self.assoc_lst)
-            temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
-            temp_disso_lst = copy.deepcopy(self.disso_lst)
-            temp_time_disso_lst = copy.deepcopy(self.time_disso_lst)
-
-            temp_assoc_lst = remove_at(temp_assoc_lst, i)
-            temp_time_assoc_lst = remove_at(temp_time_assoc_lst, i)
-            temp_disso_lst = remove_at(temp_disso_lst, i)
-            temp_time_disso_lst = remove_at(temp_time_disso_lst, i)
-
-            temp_lig_conc_lst = copy.deepcopy(self.lig_conc_lst)
-            temp_lig_conc_lst = remove_at(temp_lig_conc_lst, i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
-                _leave_one_out_parameters(
-                    start, self.low_bounds, self.high_bounds, self.smax_id, i,
-                    shared_smax=shared_smax, n_global=5,
-                    group_blocks=(1,) * (not fixed_t0), response_width=1,
-                )
-            )
-
-            kwargs_loo = {
-                'assoc_signal_lst': temp_assoc_lst,
-                'assoc_time_lst': temp_time_assoc_lst,
-                'analyte_conc_lst': temp_lig_conc_lst,
-                'disso_signal_lst': temp_disso_lst,
-                'disso_time_lst': temp_time_disso_lst,
-                'initial_parameters': temp_p0,
-                'low_bounds': temp_low_bounds,
-                'high_bounds': temp_high_bounds,
-                'shared_smax': shared_smax,
-                'smax_idx': temp_smax_idx,
-                'fixed_t0': fixed_t0,
-                'order_kd': True,
-                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i, restart=i in state_refits),
-            }
-
             try:
+                options, _ = self._loo_fit_inputs(i, n_global=5, fixed_t0=self.fixed_t0, start=start)
                 fit_loo, _, _, _ = fit_two_site_heterogeneous_ligand_assoc_and_disso(
-                    **kwargs_loo
-                )
+                    order_kd=True, **options)
                 if reversed_sites:
                     fit_loo = _swap_heterogeneous_sites(fit_loo)
                 refits.record(i, fit_loo)
@@ -3722,7 +3602,7 @@ class KineticsFitter(KineticsFitterGeneral):
         """Estimate the bivalent analyte fit uncertainty by leaving out one curve at a time.
 
         If the omitted curve feeds into another injection in a single-cycle run,
-        fit the starting bound state of that injection from the retained data.
+        propagate both bound populations through the unscored injection.
 
         Notes
         -----
@@ -3731,26 +3611,10 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function is AI generated.
         refits = _LOORefits(self, 'Kd1', 'k_off1', 'k_a2', 'k_d2')
-        state_refits = _loo_state_refit_indices(
-            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
-
         for i in self._loo_omissions():
-            temp_time_assoc_lst = remove_at(copy.deepcopy(self.time_assoc_lst), i)
-            temp_time_disso_lst = remove_at(copy.deepcopy(self.time_disso_lst), i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = _leave_one_out_parameters(
-                self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
-                shared_smax=self.shared_smax, n_global=4,
-                group_blocks=(1,) * (not self.fixed_t0), response_width=1)
-
             try:
-                fit_loo, _, _, _ = fit_bivalent_analyte_assoc_and_disso(
-                    remove_at(copy.deepcopy(self.assoc_lst), i), temp_time_assoc_lst,
-                    remove_at(copy.deepcopy(self.lig_conc_lst), i),
-                    remove_at(copy.deepcopy(self.disso_lst), i), temp_time_disso_lst,
-                    temp_p0, temp_low_bounds, temp_high_bounds,
-                    smax_idx=temp_smax_idx, shared_smax=self.shared_smax, fixed_t0=self.fixed_t0,
-                    **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i, restart=i in state_refits))
+                options, _ = self._loo_fit_inputs(i, n_global=4, fixed_t0=self.fixed_t0)
+                fit_loo, _, _, _ = fit_bivalent_analyte_assoc_and_disso(**options)
                 refits.record(i, fit_loo)
             except Exception as error:
                 refits.failed(i, error)
@@ -4302,7 +4166,6 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #15).
 
-        shared_smax = self.shared_smax
         fit_signal_ratio = getattr(self, 'fit_signal_ratio', False)
         n_global = 4 + bool(fit_signal_ratio)
 
@@ -4310,52 +4173,11 @@ class KineticsFitter(KineticsFitterGeneral):
         if fit_signal_ratio:
             names.append('signal_ratio')
         refits = _LOORefits(self, *names)
-        state_refits = _loo_state_refit_indices(
-            self.time_assoc_lst, self.time_disso_lst, self.cycle_id, self.cycle_transitions)
-
         for i in self._loo_omissions():
-
-            temp_assoc_lst = copy.deepcopy(self.assoc_lst)
-            temp_time_assoc_lst = copy.deepcopy(self.time_assoc_lst)
-
-            temp_disso_lst = copy.deepcopy(self.disso_lst)
-            temp_time_disso_lst = copy.deepcopy(self.time_disso_lst)
-
-            # Remove element ii from replicate i 
-            temp_assoc_lst = remove_at(temp_assoc_lst, i)
-            temp_time_assoc_lst = remove_at(temp_time_assoc_lst, i)
-            temp_disso_lst = remove_at(temp_disso_lst, i)
-            temp_time_disso_lst = remove_at(temp_time_disso_lst, i)
-
-            temp_lig_conc_lst = copy.deepcopy(self.lig_conc_lst)
-            temp_lig_conc_lst = remove_at(temp_lig_conc_lst, i)
-
-            temp_p0, temp_low_bounds, temp_high_bounds, temp_smax_idx, _ = (
-                _leave_one_out_parameters(
-                    self.params, self.low_bounds, self.high_bounds, self.smax_id, i,
-                    shared_smax=shared_smax, n_global=n_global,
-                    group_blocks=(), response_width=1,
-                )
-            )
-
-            kwargs_loo = {
-                'fit_signal_ratio' : fit_signal_ratio,
-                'assoc_signal_lst' : temp_assoc_lst,
-                'assoc_time_lst' : temp_time_assoc_lst,    
-                'analyte_conc_lst' : temp_lig_conc_lst,
-                'disso_signal_lst' : temp_disso_lst,
-                'disso_time_lst' : temp_time_disso_lst,
-                'initial_parameters' : temp_p0,
-                'low_bounds' : temp_low_bounds,
-                'high_bounds' : temp_high_bounds,
-                'shared_smax' : shared_smax,
-                'smax_idx' : temp_smax_idx,
-                'fixed_t0' : True,
-                **self._joint_fit_options(temp_time_assoc_lst, temp_time_disso_lst, omitted=i, restart=i in state_refits)
-            }
-
             try:
-                fit_loo, _, _, _ = fit_induced_fit_sites_assoc_and_disso(**kwargs_loo)
+                options, _ = self._loo_fit_inputs(i, n_global=n_global)
+                fit_loo, _, _, _ = fit_induced_fit_sites_assoc_and_disso(
+                    fit_signal_ratio=fit_signal_ratio, **options)
                 refits.record(i, fit_loo)
             except Exception as error:
                 refits.failed(i, error)
@@ -4447,6 +4269,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def calc_leave_one_out_errors(self):
         """Calculate leave-one-out estimates for the currently fitted model.
+
+        Linked injections retain their dose and timing. Each trial propagates
+        the modeled state through the omitted association and wash without
+        scoring their responses. Independent curves are removed entirely.
 
         Each parameter, including each fitted Ktr group, needs at least two
         finite refit estimates. Otherwise its mean, SD and table cell are NaN.

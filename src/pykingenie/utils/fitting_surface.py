@@ -1621,6 +1621,12 @@ def _check_association_doses(concentrations, times, masks, chained, disso_durati
     for i, (dose, t) in enumerate(zip(concentrations, times)):
         retained = t if masks is None else t[np.asarray(masks[i], dtype=bool)]
         positive = retained[np.isfinite(retained) & (retained > 0)]
+        # An unscored exposure can transmit a measured state across a
+        # wash. It adds no samples, and a private Smax could absorb the
+        # carryover, so only bridge it on the same response scale.
+        if (previous_samples and chained[i] and not retained.size
+                and smax_groups[i] == smax_groups[i - 1]):
+            continue
         if previous_samples and chained[i] and positive.size and disso_durations[i - 1] > 0:
             # The first injection supplies at most a plateau and k_obs.
             # The second can measure carryover directly at t=0. The pair

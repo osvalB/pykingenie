@@ -32,9 +32,11 @@ def test_repeated_dose_can_use_timed_washes_in_association_loo(shared):
     fitter.cycle_id = None
     fitter.fit_one_site_association(shared_smax=shared, calc_loo=True)
     np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
-    # Omitting the middle injection breaks the only usable pair in that fold.
-    np.testing.assert_allclose(fitter.Kd_loo, [KD, KD])
-    np.testing.assert_allclose(fitter.k_off_loo, [KOFF, KOFF])
+    # The recorded clock can carry binding across a hidden injection.
+    # A local capacity for that injection leaves the decay unresolved.
+    count = 3 if shared else 2
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * count)
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * count)
 
 
 def test_timing_and_explicit_ids_give_same_association_profiles_and_refits():

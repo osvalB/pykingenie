@@ -134,12 +134,13 @@ the final association reading.
 For consecutive injections in a recorded SCK cycle, the model carries binding
 state through a sampling gap using the recorded switch time. It evaluates the
 dissociation up to the switch and the next association from that switch. Only
-measured points enter the residuals. If an entire injection is omitted, the
-next retained injection gets a new starting-state estimate. RSS and
-leave-one-out refits use the same rules. If the injection order is recorded
-but the switch time is unavailable, the first measured association time is
-used as the switch. Without recorded injection order, the fitter uses its
-existing timing heuristic.
+measured points enter the residuals. If an injection is missing from the
+input sequence, the next retained injection may need a fitted starting
+state. An injection held out during leave-one-out analysis still has a
+known dose and clock, so its modeled state can propagate. If the order is
+recorded but the switch time is unavailable, the first measured association
+time is used as the switch. Without recorded injection order, the fitter
+uses its existing timing heuristic.
 
 In a 1:1 association-only SCK fit without cycle IDs, the fitter uses the
 same timing rules as the joint fit when dissociation times are available.
@@ -637,10 +638,40 @@ raise ``ValueError``. Use
 Leave-one-out uncertainty for surface kinetics
 ----------------------------------------------
 
-For both MCK and SCK, each refit omits one curve. With a single curve,
-there is no refit. Each reported parameter needs at least two finite
-estimates from successful refits. Otherwise its mean, standard deviation
+For both MCK and SCK, each refit excludes the observations of one curve.
+With a single curve, there is no refit. Each reported parameter needs at
+least two finite estimates from successful refits. Otherwise its mean, SD
 and cell in ``df_fit_loo`` are NaN. Individual refit estimates are retained.
+
+**Single-cycle carryover.** When a later injection continues the cycle,
+the omitted dose was still delivered. At each trial the model predicts
+binding through its association and wash using the trial rates, dose,
+capacity and phase times. Recorded delays, switches, wash tails and any
+fitted onset offset still apply. Neither phase supplies residuals or
+starting-signal observations. The next injection inherits the predicted
+state, including both bound populations in multistate models.
+
+For example, in a 1:1 fit with fixed onset, let ``B`` be the incoming
+response, ``C`` the omitted dose and ``ta`` and ``td`` its association and
+wash durations. The predicted response at the next switch is
+
+.. code-block:: python
+
+   from math import exp
+
+   equilibrium = Smax * C / (C + Kd)
+   end = equilibrium + (B - equilibrium) * exp(-koff * (1 + C / Kd) * ta)
+   next_start = end * exp(-koff * td)
+
+This checks sensitivity to a curve's **readings** assuming its dose and
+timing are valid. It cannot simulate a failed injection. A genuinely
+unknown start, for example after a missing wash, still needs an estimate.
+Explicit restarts and separate cycles break propagation. Local capacities
+remain local. An unscored injection with its own Smax may leave too little
+information to separate the rates. For repeated doses with shared Smax,
+two measured associations can still constrain wash decay across an
+unscored injection. The LOO standard deviation measures sensitivity to
+omission. It does not define a 95% confidence interval.
 
 Inspect ``fitter.df_fit_loo_details`` after running LOO to match each refit
 to the omitted curve. Each row identifies the original one-based ``Trace``,

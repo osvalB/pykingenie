@@ -300,20 +300,21 @@ def test_loo_omits_single_dose_folds_and_preserves_full_fit(shared):
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_same_dose_sck_uses_decay_unless_the_link_is_broken(shared):
+def test_same_dose_sck_loo_can_bridge_a_masked_step_with_shared_capacity(shared):
     fitter = series([1.0] * 3, linked=True)
     fitter.fit_one_site_association(shared_smax=shared, calc_loo=True)
     np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
-    # Omitting the middle injection restarts the last one. Only omitting
-    # either end leaves a connected pair with an intervening dissociation.
+    # A shared Smax carries the information through the unscored middle
+    # injection. Its own local Smax could absorb the wash decay instead.
     details = fitter.df_fit_loo_details
     assert details["Trace"].tolist() == [1, 2, 3]
     assert details["Cycle_ID"].tolist() == [1, 1, 1]
-    assert details["Status"].tolist() == ["success", "insufficient_information", "success"]
-    np.testing.assert_allclose(details["Kd [µM]"], [KD, np.nan, KD])
+    middle = "success" if shared else "insufficient_information"
+    assert details["Status"].tolist() == ["success", middle, "success"]
+    np.testing.assert_allclose(details["Kd [µM]"], [KD, KD if shared else np.nan, KD])
     assert fitter.fit_results["one_site_association"]["df_fit_loo_details"].equals(details)
-    np.testing.assert_allclose(fitter.Kd_loo, [KD, KD])
-    np.testing.assert_allclose(fitter.k_off_loo, [KOFF, KOFF])
+    np.testing.assert_allclose(fitter.Kd_loo, [KD] * (3 if shared else 2))
+    np.testing.assert_allclose(fitter.k_off_loo, [KOFF] * (3 if shared else 2))
 
 
 @pytest.mark.parametrize("options", [{"gap": 0.0}, {"initial_state_traces": (1,)}])

@@ -338,7 +338,7 @@ def test_qc_checks_the_final_injection_of_each_replicate(tmp_path):
 
 @pytest.mark.parametrize("region", ["association", "joint"])
 @pytest.mark.parametrize("trim_time", [0, 4])
-def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, monkeypatch, region, trim_time):
+def test_leave_one_out_propagates_through_recorded_sck_injections(tmp_path, monkeypatch, region, trim_time):
     analyzer = _experiment(tmp_path, "one_to_one", sparse=True, late_start=True)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=trim_time)
     fitter = analyzer.fittings["sample"]
@@ -354,19 +354,19 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
 
     def record_refit(*args, **kwargs):
         omitted = len(tested)
-        expected = list(fitter.cycle_transitions)
-        del expected[omitted]
-        if omitted < len(expected):
-            expected[omitted] = None
-        assert kwargs["cycle_transitions"] == tuple(expected)
-        switches = fitter.phase_switches
-        assert kwargs["phase_switches"] == switches[:omitted] + switches[omitted + 1:]
-        delays = fitter.association_delays
-        assert kwargs["association_delays"] == delays[:omitted] + delays[omitted + 1:]
-        if omitted + 1 < len(fitter.cycle_id) and fitter.cycle_id[omitted] == fitter.cycle_id[omitted + 1]:
-            assert kwargs["fit_initial_state_at"] == (omitted,)
-        else:
-            assert "fit_initial_state_at" not in kwargs
+        cycles = fitter.cycle_id
+        linked = omitted + 1 < len(cycles) and cycles[omitted] == cycles[omitted + 1]
+        assert "fit_initial_state_at" not in kwargs
+        for name in ("cycle_transitions", "cycle_id", "phase_switches", "association_delays"):
+            values = getattr(fitter, name)
+            expected = values if linked else values[:omitted] + values[omitted + 1:]
+            assert kwargs[name] == expected
+        if linked:
+            for phase in (["assoc"] if region == "association" else ["assoc", "disso"]):
+                masks = kwargs["mask_lst" if region == "association" else phase + "_mask_lst"]
+                for j, times in enumerate(getattr(fitter, "time_" + phase + "_lst")):
+                    expected = (times - times[0] >= trim_time) & (j != omitted)
+                    np.testing.assert_array_equal(masks[j], expected)
         tested.append(omitted)
         return solver(*args, **kwargs)
 
@@ -375,7 +375,7 @@ def test_leave_one_out_recovers_rates_after_missing_sck_injections(tmp_path, mon
     assert len(tested) == len(fitter.cycle_id)
 
     # Omitting the first injection of any cycle leaves a nonzero initial
-    # signal at the next injection. Its state must come from the observations.
+    # signal at the next injection. Its state follows the recorded timing.
     assert len(fitter.Kd_loo) == len(fitter.k_off_loo) == len(fitter.cycle_id)
     np.testing.assert_allclose(fitter.Kd_loo, KD, rtol=0.03)
     np.testing.assert_allclose(fitter.k_off_loo, KOFF, rtol=0.03)

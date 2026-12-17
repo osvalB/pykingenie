@@ -50,8 +50,11 @@ def test_joint_fit_with_trimmed_dissociations_can_use_two_doses_or_sck_carryover
         fitter.fit_one_site_assoc_and_disso(shared_smax=shared, calc_loo=True)
         np.testing.assert_allclose(fitter.params[:2], [KD, KOFF])
     assert independent.Kd_loo == []
-    # Omitting the middle injection breaks the only remaining carryover path.
-    np.testing.assert_allclose(linked.Kd_loo, [KD, KD], rtol=1e-4)
+    # The middle exposure can transmit decay across the two measured
+    # associations when they share its capacity.
+    count = 3 if shared else 2
+    np.testing.assert_allclose(linked.Kd_loo, [KD] * count, rtol=1e-4)
+    np.testing.assert_allclose(linked.k_off_loo, [KOFF] * count, rtol=1e-4)
 
 
 def test_joint_fit_respects_restarted_sck_injection():
