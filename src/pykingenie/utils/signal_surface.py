@@ -1276,7 +1276,8 @@ def solve_two_site_heterogeneous_ligand_association(
     s2_0 : float, optional
         Initial signal from interaction 2, default is 0.
     t0 : float, optional
-        Initial time offset, default is 0.
+        Onset offset in seconds, default 0. Both populations retain
+        their starting values until onset.
 
     Returns
     -------
@@ -1289,8 +1290,10 @@ def solve_two_site_heterogeneous_ligand_association(
     Rmax1 = Rmax * fraction_site1
     Rmax2 = Rmax * (1 - fraction_site1)
 
-    signal1 = one_site_association_analytical(time, s1_0, Rmax1, koff1, Kd1, a_conc, t0)
-    signal2 = one_site_association_analytical(time, s2_0, Rmax2, koff2, Kd2, a_conc, t0)
+    # Apply the shift once. Before onset both sites retain any SCK carryover.
+    elapsed = np.maximum(time - t0, 0.)
+    signal1 = one_site_association_analytical(elapsed, s1_0, Rmax1, koff1, Kd1, a_conc)
+    signal2 = one_site_association_analytical(elapsed, s2_0, Rmax2, koff2, Kd2, a_conc)
     total_signal = signal1 + signal2
 
     return np.column_stack((total_signal, signal1, signal2))

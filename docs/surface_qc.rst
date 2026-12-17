@@ -511,12 +511,15 @@ One-curve and missing-phase cases
 Association start time
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Joint 1:1, mass transport and 2:1 fits start at the recorded association
-origin by default. With ``fixed_t0=False``, each Smax group has a fitted
+Joint 1:1, mass transport, 2:1, heterogeneous-ligand and bivalent-analyte
+fits start at the recorded association origin by default. With
+``fixed_t0=False``, each Smax group has a fitted
 offset between −0.25 and +0.25 seconds, even when individual curves have
 their own amplitudes. A positive value delays binding. The response stays
 at its initial value until onset, including any signal carried over from
-a previous injection. A negative value advances binding.
+a previous injection. For heterogeneous ligands, both site populations
+stay at their own starting values until onset. A negative value advances
+binding.
 
 The timing limits stay fixed during transport refits and confidence
 interval retries. Inspect offsets at a limit before interpreting the
@@ -670,13 +673,18 @@ Explicit restarts and separate cycles break propagation. Local capacities
 remain local. The LOO standard deviation measures sensitivity to omission.
 It does not define a 95% confidence interval.
 
-When a fully masked injection supplies the next starting response, the
-1:1 association fit checks the sensitivity of the retained predictions
-to each fitted parameter. Kd and the off-rate must contribute two
+The 1:1 association fit checks the sensitivity of the retained predictions
+to each fitted parameter whenever it fits an initial occupancy or a fully
+masked injection supplies the next starting response. Kd and the off-rate must contribute two
 independent directions after accounting for the fitted capacities and
 any free starting states or onset time. The same check applies to a joint
 1:1 fit with no retained wash readings.
 
+* With **fitted initial occupancy**, two readings in the first injection
+  and one in the second may leave four unknowns for three observations.
+  The two rates, shared Smax and starting fraction cannot all be determined.
+  This check applies to the original fit and each omission, including
+  removal of the last injection. Duplicate timestamps add no new constraint.
 * With **local Smax**, an omitted injection's capacity can still affect
   the next response. Four distinct readings cannot determine two rates
   and three independently contributing capacities. Such a refit is marked
@@ -997,9 +1005,10 @@ their bound checks. Post-fit QC still reports proximity to bounds.
 
 ``Bound factors`` lists the factors tried in order. Kinetic profiles start
 with the fitted bounds (1) and can retry at 5, 50 and 1000 for nuisance
-parameters. For joint 1:1 fits, the fitted onset keeps its original limits
-(default ±0.25 s), including in the exported Kd and off-rate interval
-helpers. The induced-fit signal ratio keeps its original lower and upper
+parameters. Every fitted onset keeps its original limits during reference
+refits and profile searches, including the derived bivalent Kd2 profile
+and the exported 1:1 Kd and off-rate interval helpers. New fits use ±0.25 s.
+Previously saved fits retain the timing bounds used for those fits. The induced-fit signal ratio keeps its original lower and upper
 bounds throughout all retries, including reference refits and rate profiles.
 The ratio can still vary within those bounds when profiling a rate.
 Steady-state profiles start at 5 and can expand response

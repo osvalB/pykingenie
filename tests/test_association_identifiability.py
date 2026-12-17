@@ -361,6 +361,37 @@ def test_masked_injection_keeps_the_wash_before_it_even_without_a_wash_after_it(
     np.testing.assert_allclose(fit.k_off_loo, [KOFF] * 3)
 
 
+@pytest.mark.parametrize("copies", [1, 12])
+def test_fitted_start_requires_enough_information_after_terminal_omission(copies):
+    def partial_cycle(n):
+        fit = series([0.3] * n, linked=True, trim_time=1., initial_state_traces=(0,))
+        incoming = 0.15 * SMAX
+        for i, time in enumerate(fit.time_assoc_lst):
+            signal = one_site_association_analytical(time - time[0], incoming, SMAX, KOFF, KD, 0.3)
+            wash = fit.time_disso_lst[i]
+            fit.disso_lst[i] = signal[-1] * np.exp(-KOFF * (wash - wash[0]))
+            incoming = fit.disso_lst[i][-1]
+            fit.assoc_lst[i] = signal
+            if i < 2:
+                indices = [0, 30, 120] if i == 0 else [0, 120]
+                fit.time_assoc_lst[i] = np.repeat(time[indices], copies)
+                fit.assoc_lst[i] = np.repeat(signal[indices], copies)
+        return fit
+
+    # Three distinct readings cannot separate Kd, koff, Smax and the
+    # incoming fraction. Repeated readings do not change that constraint.
+    with pytest.raises(ValueError, match="both Kd and k_off"):
+        partial_cycle(2).fit_one_site_association(shared_smax=True)
+
+    fit = partial_cycle(3)
+    fit.fit_one_site_association(shared_smax=True, calc_loo=True)
+    np.testing.assert_allclose(fit.params, [KD, KOFF, SMAX, 0.15], rtol=1e-6)
+    assert fit.df_fit_loo_details.Status.tolist() == ["success", "success", "insufficient_information"]
+    np.testing.assert_allclose(fit.Kd_loo, [KD, KD], rtol=1e-6)
+    np.testing.assert_allclose(fit.k_off_loo, [KOFF, KOFF], rtol=1e-6)
+    assert fit.Kd_loo_std < 1e-6
+
+
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_unscored_local_smax_still_costs_a_constraint(duplicate):
     fitter = series([0.3] * 3, linked=True, trim_time=1.)

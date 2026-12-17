@@ -24,7 +24,7 @@ COARSE_GRID = dict(ka2_rmax_values=[0.01, 0.1, 1.0], kd2_factors=[1.0], koff1_fa
 
 
 def _simulate(p=TRUTH, noise=0.0, seed=0, rmax_values=None, single_cycle=False,
-              concentrations=CONCS, time_assoc=TIME_ASSOC, time_disso=TIME_DISSO):
+              concentrations=CONCS, time_assoc=TIME_ASSOC, time_disso=TIME_DISSO, t0=0.):
     rng = np.random.default_rng(seed)
     t_assoc_lst, t_disso_lst, assoc_lst, disso_lst = [], [], [], []
     x0, offset = (0.0, 0.0), 0.0
@@ -33,7 +33,7 @@ def _simulate(p=TRUTH, noise=0.0, seed=0, rmax_values=None, single_cycle=False,
         if not single_cycle:
             x0 = (0.0, 0.0)
         assoc = solve_bivalent_analyte_association(time_assoc, conc, p['Kd1'], p['koff1'],
-                                                   p['ka2'], p['kd2'], rmax, *x0)
+                                                   p['ka2'], p['kd2'], rmax, *x0, t0=t0)
         disso = solve_bivalent_analyte_dissociation(time_disso, p['koff1'], p['ka2'], p['kd2'],
                                                     rmax, *assoc[-1, 1:])
         x0 = tuple(disso[-1, 1:])
@@ -269,6 +269,31 @@ def test_unresolved_local_rmax_masks_only_its_own_covariance(profile, monkeypatc
     assert (np.diag(expected)[unresolved + 1:unresolved + 4] > 0).all()
     expected[unresolved, :] = expected[:, unresolved] = np.nan
     np.testing.assert_array_equal(cov, expected)
+
+
+@pytest.mark.parametrize("shift", [-0.2, 0.2])
+def test_bivalent_fit_recovers_onset_in_standard_range(shift):
+    fit = _fitter(t0=shift)
+    fit.fit_bivalent_analyte_assoc_and_disso(fixed_t0=False, **COARSE_GRID)
+    assert (fit.low_bounds[4], fit.high_bounds[4]) == (-0.25, 0.25)
+    assert fit.params[4] == pytest.approx(shift, abs=1e-5)
+    _assert_recovered(fit)
+
+
+def test_bivalent_ci_preserves_saved_timing_including_derived_kd2(monkeypatch):
+    from pykingenie.utils import fitting_surface
+    from .test_asymmetric_ci95 import capture_resolved_profiles
+
+    fit = _fitter(t0=0.06, noise=0.01, trim_time=1.)
+    fit.fit_bivalent_analyte_assoc_and_disso(fixed_t0=False, **COARSE_GRID)
+    fit.low_bounds[4], fit.high_bounds[4] = -0.01, 0.1
+    monkeypatch.setattr(fitting_surface, "_KINETIC_BOUND_FACTORS", (5,))
+    resolved = capture_resolved_profiles(monkeypatch)
+    fit.calculate_ci95()
+    assert len(resolved) == 5  # Four native rates/affinities and derived Kd2.
+    for (lower, upper), _, _ in resolved:
+        assert (lower[4], upper[4]) == (-0.01, 0.1)
+        assert upper[-1] == pytest.approx(5 * fit.high_bounds[-1])
 
 
 def test_fit_shared_t0_without_steady_state():

@@ -65,6 +65,7 @@ from .fitter import KineticsFitterGeneral, _StaleFitError, store_fit_result, upd
 from .qc import _DEFAULT_POSTFIT_QC
 
 
+_ONSET_LIMIT_SECONDS = 0.25
 _DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
 _MAX_WASH_GAIN = 100.
 
@@ -2553,8 +2554,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
             for _ in self.smax_guesses_unq:
                 p0.insert(2,0)
-                low_bounds.insert(2, -0.25)
-                high_bounds.insert(2, 0.25)
+                low_bounds.insert(2, -_ONSET_LIMIT_SECONDS)
+                high_bounds.insert(2, _ONSET_LIMIT_SECONDS)
                 smax_param_start += 1
 
         base_count = len(p0)
@@ -2844,8 +2845,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 p0_low += [1e-3]
                 p0_high += [1e3]
 
-            p0_low += [-0.25] * n_unq_smax
-            p0_high += [0.25] * n_unq_smax
+            p0_low += [-_ONSET_LIMIT_SECONDS] * n_unq_smax
+            p0_high += [_ONSET_LIMIT_SECONDS] * n_unq_smax
 
             amp_start = insert_idx + n_unq_smax
             p0_low += [x/50 for x in p0[amp_start:]]
@@ -3027,7 +3028,8 @@ class KineticsFitter(KineticsFitterGeneral):
         shared_smax : bool, optional
             Whether to share Rmax across curves with the same Smax ID.
         fixed_t0 : bool, optional
-            Whether to fix the time offset (t0) to zero.
+            Fix t0 at zero by default. Set False to fit one onset offset
+            per Smax group between -0.25 and +0.25 seconds.
         Kd1_values : list, optional
             Candidate Kd1 values for the grid search.
         Kd2_values : list, optional
@@ -3166,9 +3168,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
         n_unq_smax = len(np.unique(self.smax_id))
         if not fixed_t0:
-            p0 += [0.0 for _ in range(n_unq_smax)]
-            low_bounds += [-0.01 for _ in range(n_unq_smax)]
-            high_bounds += [0.1 for _ in range(n_unq_smax)]
+            p0 += [0.0] * n_unq_smax
+            low_bounds += [-_ONSET_LIMIT_SECONDS] * n_unq_smax
+            high_bounds += [_ONSET_LIMIT_SECONDS] * n_unq_smax
 
         p0 += best_smax
         low_bounds += [max(x / 50, 1e-12) for x in best_smax]
@@ -3376,7 +3378,8 @@ class KineticsFitter(KineticsFitterGeneral):
             If the fit cannot resolve a local Rmax, its fitted value is retained
             and its standard error and correlations are reported as NaN.
         fixed_t0 : bool, optional
-            Whether to fix the time offset (t0) to zero, default is True.
+            Fix t0 at zero by default. Set False to fit one onset offset
+            per Smax group between -0.25 and +0.25 seconds.
         ka2_rmax_values : list, optional
             Grid values of k_a2 * Rmax, in 1/s: the initial rate at which a bound
             analyte binds its second ligand on an empty surface. Default is
@@ -3506,8 +3509,8 @@ class KineticsFitter(KineticsFitterGeneral):
 
             if not fixed_t0:
                 p0 += [0.0] * n_unq_smax
-                low_bounds += [-0.01] * n_unq_smax
-                high_bounds += [0.1] * n_unq_smax
+                low_bounds += [-_ONSET_LIMIT_SECONDS] * n_unq_smax
+                high_bounds += [_ONSET_LIMIT_SECONDS] * n_unq_smax
 
             p0 += rmax_0
             if shared_smax:
@@ -3674,8 +3677,8 @@ class KineticsFitter(KineticsFitterGeneral):
         occupancy, leave every endpoint NaN. A blocking bound during profiling
         invalidates both endpoints for that attempt. Retries expand nuisance
         bounds by factors of 5, 50, and 1000 within physical limits and refit
-        the RSS reference. Joint 1:1, mass transport and 2:1 fits keep
-        their t0 bounds on retry. The induced-fit signal ratio also keeps its
+        the RSS reference. All fitted onset times retain their original
+        bounds on retry. The induced-fit signal ratio also keeps its
         original bounds during rate profiles.
         Heterogeneous-ligand profiles use an affinity-ordered reference.
         The reported intervals follow the saved site labels, even when
@@ -3740,9 +3743,6 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_options = {'fit_sigma': self.fit_sigma}
                 if self.fit_sigma:
                     profile_indices['sigma'] = 2
-                if not fit_settings['fixed_t0']:
-                    t0_start = 3 if self.fit_sigma else 2
-                    preserve_bounds = slice(t0_start, t0_start + len(np.unique(self.smax_id)))
             elif model == 'two_site_heterogeneous_ligand_association_and_dissociation':
                 joint_fit = fit_two_site_heterogeneous_ligand_assoc_and_disso
                 fit_options = {'order_kd': True}
@@ -3805,8 +3805,11 @@ class KineticsFitter(KineticsFitterGeneral):
                 )
                 fit_options = {'s0_guesses': s0_guesses}
 
-            if model == 'one_site_association_and_dissociation' and not fit_settings['fixed_t0']:
-                preserve_bounds = slice(2, 2 + len(np.unique(self.smax_id)))
+            if model != 'one_site_if_assoc_and_disso' and not fit_settings['fixed_t0']:
+                # Onsets follow the global kinetic parameters. Group-specific
+                # Ktr values come after the onsets in transport fits.
+                t0_start = 2 if model == 'one_site_association_and_dissociation' else len(profile_indices)
+                preserve_bounds = slice(t0_start, t0_start + len(np.unique(self.smax_id)))
             fit_model = partial(
                 joint_fit, self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
                 self.disso_lst, self.time_disso_lst, smax_idx=self.smax_id,
@@ -3870,7 +3873,8 @@ class KineticsFitter(KineticsFitterGeneral):
                 fit_model, signal_groups, fitted_groups, mask_groups,
                 self.params, self.low_bounds, self.high_bounds,
                 reference_start=reference_start, high_limits=high_limits,
-                initial_state_roles=initial_state_roles, diagnostics=diagnostics,
+                preserve_bounds=preserve_bounds, initial_state_roles=initial_state_roles,
+                diagnostics=diagnostics,
             )
         if reversed_sites:
             intervals['Kd1'], intervals['Kd2'] = intervals['Kd2'], intervals['Kd1']

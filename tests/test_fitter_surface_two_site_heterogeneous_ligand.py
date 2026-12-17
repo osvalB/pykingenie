@@ -287,6 +287,35 @@ def test_fit_two_site_heterogeneous_ligand_grid_requires_kd1_lower_than_kd2():
         )
 
 
+@pytest.mark.parametrize("starts", [(0., 0.), (1.2, 0.7)])
+def test_heterogeneous_ligand_keeps_both_populations_until_onset(starts):
+    time = np.array([0., 0.05, 0.2, 0.3, 5.])
+    options = dict(a_conc=10., Kd1=0.1, koff1=0.03, Kd2=5., koff2=0.2,
+                   Rmax=10., fraction_site1=0.35, s1_0=starts[0], s2_0=starts[1])
+    actual = solve_two_site_heterogeneous_ligand_association(time, t0=0.2, **options)
+    np.testing.assert_allclose(actual[:3, 1:], np.tile(starts, (3, 1)), atol=1e-14)
+    np.testing.assert_allclose(actual[:3, 0], sum(starts), atol=1e-14)
+    expected = solve_two_site_heterogeneous_ligand_association(time[3:] - 0.2, **options)
+    np.testing.assert_allclose(actual[3:], expected)
+
+
+@pytest.mark.parametrize("shift", [-0.2, 0.06, 0.2])
+def test_heterogeneous_ligand_recovers_untrimmed_onset(shift):
+    # Generate the time course independently of the solver's t0 handling.
+    fit, _ = _create_heterogeneous_ligand_kinetic_fitter(smax_id=[0] * 4)
+    for i, c in enumerate(fit.lig_conc_lst):
+        t = np.maximum(fit.time_assoc_lst[i] - shift, 0.)
+        wash = fit.time_disso_lst[i]
+        first = 3.5 * c / (c + 0.1) * (-np.expm1(-0.03 * (1 + c / 0.1) * t))
+        second = 6.5 * c / (c + 5.) * (-np.expm1(-0.2 * (1 + c / 5.) * t))
+        fit.assoc_lst[i] = first + second
+        fit.disso_lst[i] = first[-1] * np.exp(-0.03 * wash) + second[-1] * np.exp(-0.2 * wash)
+    fit.fit_two_site_heterogeneous_ligand_assoc_and_disso(
+        Kd1_values=[0.1], Kd2_values=[5.], fixed_t0=False)
+    assert (fit.low_bounds[5], fit.high_bounds[5]) == (-0.25, 0.25)
+    np.testing.assert_allclose(fit.params, [0.1, 0.03, 5., 0.2, 0.35, shift, 10.], atol=1e-6)
+
+
 def test_fit_two_site_heterogeneous_ligand_uses_defaults_and_shared_t0():
     fitter_surface, truth = _create_heterogeneous_ligand_kinetic_fitter(
         name_lst=None,
@@ -512,6 +541,29 @@ def _noisy_heterogeneous_profile_fitter(fraction=0.35, noise_sd=0.003, *, fixed_
         Kd1_values=[0.1], Kd2_values=[5.0], shared_smax=False, fixed_t0=fixed_t0,
     )
     return fitter
+
+
+@pytest.mark.parametrize("noise,expected", [(0.001, 5), (0.003, 4)])
+def test_heterogeneous_ci_retries_preserve_each_saved_onset_range(monkeypatch, noise, expected):
+    from pykingenie.utils import fitting_surface
+
+    fit = _noisy_heterogeneous_profile_fitter(noise_sd=noise)
+    np.testing.assert_array_equal(fit.low_bounds[5:7], [-0.25, -0.25])
+    np.testing.assert_array_equal(fit.high_bounds[5:7], [0.25, 0.25])
+    # Saved fits can have older or group-specific limits.
+    fit.low_bounds[5:7] = [-0.01, -0.2]
+    fit.high_bounds[5:7] = [0.1, 0.15]
+    monkeypatch.setattr(fitting_surface, "_KINETIC_BOUND_FACTORS", (5,))
+    resolved = capture_resolved_profiles(monkeypatch)
+    fit.calculate_ci95()
+    assert len(resolved) == expected
+    if expected == 4:
+        # At higher noise the upper Kd1 search needs an onset outside the saved range.
+        assert fit.df_fit_ci95_details["Upper status"].iloc[0] == "nuisance_bound"
+    for (lower, upper), _, _ in resolved:
+        np.testing.assert_array_equal(lower[5:7], [-0.01, -0.2])
+        np.testing.assert_array_equal(upper[5:7], [0.1, 0.15])
+        assert upper[-1] == pytest.approx(5 * fit.high_bounds[-1])
 
 
 def test_heterogeneous_ci95_refits_to_the_masked_rss_threshold_in_site_order(monkeypatch):

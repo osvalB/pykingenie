@@ -1503,8 +1503,8 @@ class KineticsAnalyzer:
         fixed_t0 : bool, optional
             Fix the association time offset at zero by default. Set False
             to fit one offset per Smax group in joint 1:1, mass transport,
-            2:1, heterogeneous ligand and bivalent analyte fits. Joint 1:1,
-            mass transport and 2:1 offsets are limited to ±0.25 seconds.
+            2:1, heterogeneous ligand and bivalent analyte fits. Each
+            fitted offset is limited to ±0.25 seconds.
             Induced-fit and single-phase models keep their fixed timing.
         Kd1_values : list, optional
             Candidate Kd1 values for the heterogeneous ligand grid search.

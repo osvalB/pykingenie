@@ -1834,9 +1834,12 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     if not fixed_Kd and not fixed_koff:
         retained = time_lst if mask is None else [
             t[m] for t, m in zip(time_lst, np.split(mask, _offsets[1:-1]))]
-        if _has_unscored_predecessor(chained, retained):
-            # A masked dose still contributes its exposure and possibly a
-            # private Smax. Count independent constraints on the actual model.
+        masked_predecessor = _has_unscored_predecessor(chained, retained)
+        if not masked_predecessor:
+            _check_association_doses(analyte_conc_lst, retained, chained, durations, responses)
+        if masked_predecessor or state_layout:
+            # The dose count cannot account for a masked exposure's private
+            # Smax or a free starting occupancy, even after a terminal omission.
             def jac_points(x, *args):
                 """Complex-step derivatives through every association and wash."""
                 params = np.array(args, dtype=complex)
@@ -1849,8 +1852,6 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
 
             shifts = () if fixed_t0 else (0.,)
             _check_kinetic_rate_rank(jac_points, analyte_conc_lst, assoc_grid, shifts, len(initial_parameters))
-        else:
-            _check_association_doses(analyte_conc_lst, retained, chained, durations, responses)
 
     global_fit_params, cov = _curve_fit_with_local_smax(
         fit_fx_points, 1, signal_points, initial_parameters, (low_bounds, high_bounds),
@@ -2012,7 +2013,7 @@ def _check_joint_affinity(concentrations, times, groups, initial_states):
 
 
 def _check_kinetic_rate_rank(jacobian, concentrations, times, shifts, n_params):
-    """Require two rate directions after accounting for fitted Smax and t0.
+    """Require two rate directions after accounting for capacities, starts and timing.
 
     A single post-switch sample need not identify a decay, and an unknown
     start time can absorb a change in affinity. Probe the actual retained
@@ -2040,8 +2041,8 @@ def _check_kinetic_rate_rank(jacobian, concentrations, times, shifts, n_params):
 
     raise _UnidentifiableAssociation(
         "The retained observations cannot distinguish both Kd and k_off "
-        "from Smax and any fitted start times. Retain more distinct samples "
-        "or fix t0 if its value is known."
+        "from Smax and any fitted starting occupancies or start times. "
+        "Retain more distinct samples or fix known starting conditions."
     )
 
 
@@ -4056,8 +4057,8 @@ def _kinetic_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
 
 def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
                       params, low_bounds, high_bounds, *, reference_start=None, high_limits=np.inf,
-                      initial_state_roles=(), diagnostics=None):
-    """Profile the derived second-arm Kd2 while respecting both rate bounds."""
+                      initial_state_roles=(), preserve_bounds=None, diagnostics=None):
+    """Profile the derived second-arm Kd2 while respecting rate and onset bounds."""
     if _kinetic_bound_touched(params, low_bounds, high_bounds, initial_state_roles=initial_state_roles):
         if diagnostics is not None:
             diagnostics['Kd2'] = _ProfileDiagnostic()
@@ -4108,7 +4109,7 @@ def _bivalent_kd2_ci95(fit_model, signal_groups, fitted_groups, mask_groups,
         fit_model, signal_groups, fitted_groups, mask_groups,
         ratio_params, ratio_lower, ratio_upper, {'Kd2': 3},
         reference_start=reference_start, high_limits=high_limits, adapt_model=adapt_ratio_model,
-        initial_state_roles=initial_state_roles, diagnostics=diagnostics,
+        preserve_bounds=preserve_bounds, initial_state_roles=initial_state_roles, diagnostics=diagnostics,
     )['Kd2']
 
 
