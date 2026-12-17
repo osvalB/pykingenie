@@ -219,6 +219,18 @@ For example, if the first dissociation response is missing, the second
 response still occurs at its recorded elapsed time. The fitter does not
 interpolate missing responses. Raw exports retain the original readings.
 
+A missing timestamp at a phase boundary moves the measured endpoint to
+the first or last finite timestamp in acquisition order. Both the SCK
+sampling gaps and the timing check for carryover use these endpoints.
+A recorded switch still determines how much of the gap belongs to each
+phase. A wash without any finite timestamp cannot establish carryover.
+
+A curve without any finite association pairs contributes neither a
+steady-state response nor a starting estimate of the group's Smax. Its
+position remains missing in the steady-state output. The remaining curves
+must still identify the model, with data in every Smax group. Joint
+kinetic fits still require measured points in each fitted phase.
+
 Pre-fit checks use the remaining finite pairs. The highest concentration
 needs at least ten such association readings for the equilibrium check.
 Kinetic fitting, leave-one-out refits, RSS profiles and residual statistics
@@ -310,7 +322,9 @@ group. Replicates at a dose add no new concentration. The design check
 counts concentrations that differ only by floating-point roundoff as one
 dose, including across groups. It uses the same relative tolerance as the
 association check (eight times machine epsilon). The solver still uses
-every observation and its original concentration.
+every observation and its original concentration. Zero-dose controls
+remain in the fit. Only finite positive doses set concentration-based
+starting values and bounds for Kd in steady-state and kinetic fits.
 
 * **1:1.** Each group needs one concentration to determine its amplitude.
   At least one group needs two distinct concentrations to determine the

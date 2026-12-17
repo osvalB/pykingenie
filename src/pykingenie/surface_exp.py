@@ -8,6 +8,7 @@ import numpy  as np
 import copy
 import warnings
 
+from .utils.observations import phase_edges
 from .utils.processing import if_string_to_list, find_index_of_previous_step_type
 
 class SurfaceBasedExperiment:
@@ -1057,11 +1058,13 @@ class SurfaceBasedExperiment:
         sensor = self.sensor_names.index(sensor_name)
         times = self.xs[sensor]
         boundary = self._recorded_phase_start(sensor, step)
-        if not len(times[step]) or pd.isna(boundary) or not np.isfinite(boundary):
+        start, _ = phase_edges(times[step])
+        if start is None or pd.isna(boundary) or not np.isfinite(boundary):
             return 0.0
-        if step and len(times[step - 1]) and times[step - 1][-1] > boundary:
+        previous = phase_edges(times[step - 1])[1] if step else None
+        if previous is not None and previous > boundary:
             return 0.0
-        return max(0.0, float(times[step][0] - boundary))
+        return max(0.0, float(start - boundary))
 
     def _has_dissociation(self, association_step):
         """Check whether the immediately following step is a recorded dissociation."""
@@ -1076,22 +1079,25 @@ class SurfaceBasedExperiment:
             return None
         assoc, disso = self.xs[sensor][step:step + 2]
         boundary = self._recorded_phase_start(sensor, step + 1)
-        if len(assoc) and len(disso) and pd.notna(boundary) and assoc[-1] <= boundary <= disso[0]:
-            return float(boundary - assoc[0]), float(disso[0] - boundary)
+        start, end = phase_edges(assoc)
+        wash, _ = phase_edges(disso)
+        if start is not None and wash is not None and pd.notna(boundary) and end <= boundary <= wash:
+            return float(boundary - start), float(wash - boundary)
         return None
 
     def _sck_transition(self, sensor_name, step):
         """Return the SCK sampling gaps in seconds, or None when either phase is empty."""
         sensor = self.sensor_names.index(sensor_name)
         disso, assoc = self.xs[sensor][step - 1:step + 1]
-        if not len(disso) or not len(assoc):
+        _, before = phase_edges(disso)
+        after, _ = phase_edges(assoc)
+        if before is None or after is None:
             return None
-        before, after = disso[-1], assoc[0]
         boundary = self._phase_start_time(sensor, step)
         if before > after:
             # The injection order is known, but these timestamps cannot time the gap.
             return 0.0, 0.0
-        if boundary is None or not before <= boundary <= after:
+        if pd.isna(boundary) or not before <= boundary <= after:
             boundary = after
         return float(boundary - before), float(after - boundary)
 
@@ -1211,12 +1217,14 @@ class SurfaceBasedExperiment:
         if step_type == 'DISASSOC':
             first -= 1
 
-        if len(clock[first]):
-            origin = clock[first][0]
-        else:
+        origin, _ = phase_edges(clock[first])
+        if origin is None:
             # An excluded first injection can have no association readings.
             # Use the same reference for all subsequent phases in the cycle.
             origin = self._phase_start_time(sensor, first)
             if pd.isna(origin) or not np.isfinite(origin):
-                origin = next(t[0] for t in clock[first:step_index + 1] if len(t))
+                origin = next((start for start, _ in map(phase_edges, clock[first:step_index + 1])
+                               if start is not None), None)
+                if origin is None:
+                    return time
         return time - origin

@@ -5,7 +5,7 @@ from numbers import Real
 
 import numpy as np
 
-from .observations import time_mask
+from .observations import phase_edges, time_mask
 from .processing import association_state_flags, concat_signal_lst
 
 from .signal_surface import (
@@ -264,11 +264,16 @@ def _sck_sampling_gaps(cycle_transitions, count, association_delays=None):
             raise ValueError("association_delays must have one finite nonnegative delay per trace.")
         heads[:] = delays
     if cycle_transitions is not None:
+        if len(cycle_transitions) != count:
+            raise ValueError("cycle_transitions must have one entry per association trace.")
         for trace, transition in enumerate(cycle_transitions[1:], start=1):
             if transition is not None:
+                gaps = np.asarray(transition, dtype=float)
+                if gaps.shape != (2,) or not np.isfinite(gaps).all() or (gaps < 0).any():
+                    raise ValueError(f"cycle_transitions[{trace}] needs two finite nonnegative gaps.")
                 if heads[trace]:
                     raise ValueError("A linked injection already has a delay in cycle_transitions.")
-                tails[trace - 1], heads[trace] = transition
+                tails[trace - 1], heads[trace] = gaps
     return tails, heads
 
 
@@ -289,7 +294,10 @@ def _association_switch_gaps(assoc_times, phase_switches):
             if not all(isinstance(x, Real) and not isinstance(x, bool) and np.isfinite(x) and x >= 0
                        for x in (duration, delay)):
                 raise ValueError(f"phase_switches[{i}] needs finite nonnegative times in seconds.")
-            span = float(time[-1]) - float(time[0])
+            first, last = phase_edges(time)
+            if first is None:
+                raise ValueError(f"No finite timestamps for trace {i + 1}.")
+            span = float(last) - float(first)
             if duration < span and not np.isclose(duration, span, rtol=1e-12, atol=1e-12):
                 raise ValueError(f"phase_switches[{i}] precedes the last association reading.")
             assoc_tails[i] = max(0.0, duration - span)
@@ -1724,7 +1732,9 @@ def fit_one_site_association(signal_lst, time_lst, analyte_conc_lst,
     assoc_grid = [np.r_[t, t[-1] + tail] if tail else t for t, tail in zip(time_lst, assoc_tails)]
     durations = None
     if disso_time_lst is not None:
-        durations = np.array([t[-1] - t[0] if len(t) else 0.0 for t in disso_time_lst]) + disso_heads + tails
+        spans = [last - first if first is not None else 0.0
+                 for first, last in map(phase_edges, disso_time_lst)]
+        durations = np.asarray(spans) + disso_heads + tails
     mask = _concat_masks([mask_lst], [signal_lst])
 
     start = 3 - sum([fixed_t0, fixed_Kd, fixed_koff])

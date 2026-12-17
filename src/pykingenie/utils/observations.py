@@ -3,13 +3,25 @@
 import numpy as np
 
 
+def phase_edges(time):
+    """Return the first and last finite timestamps in acquisition order, or two Nones."""
+    if time is None or not len(time):
+        return None, None
+    if np.isfinite(time[0]) and np.isfinite(time[-1]):
+        return time[0], time[-1]
+    times = np.asarray(time, dtype=float)
+    valid = np.flatnonzero(np.isfinite(times))
+    if not valid.size:
+        return None, None
+    return times[valid[0]], times[valid[-1]]
+
+
 def phase_origin(time):
     """Use the first recorded timestamp, even when its response is missing."""
-    time = np.asarray(time, dtype=float)
-    finite = np.isfinite(time)
-    if not finite.any():
+    start, _ = phase_edges(time)
+    if start is None:
         raise ValueError("No finite timestamps in phase.")
-    return time[finite.argmax()]
+    return start
 
 
 def time_mask(time, trim_time):

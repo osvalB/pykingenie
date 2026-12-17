@@ -12,6 +12,7 @@ import pandas as pd
 
 import matplotlib.colors as mcolors
 
+from .observations import phase_edges, phase_origin
 from .palettes import set1_colors, set3_colors, VIRIDIS
 
 __all__ = [
@@ -199,9 +200,9 @@ def guess_experiment_type(files):
 
     return 'surface'
 
-def _has_wash_times(times, i):
-    """Return whether the indexed wash has any recorded timestamps."""
-    return times is not None and i < len(times) and times[i] is not None and len(times[i]) > 0
+def _wash_end(times, i):
+    """An absent or wholly untimed wash cannot establish carryover."""
+    return phase_edges(times[i])[1] if times is not None and i < len(times) else None
 
 
 def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
@@ -228,19 +229,9 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     continuos = []
 
     for i, element in enumerate(assoc_time_lst):
-
-        if i == 0:
-
-            continuos.append(element[0] < tolerance)
-
-        elif not _has_wash_times(disso_time_lst, i - 1):
-            # A missing wash has no measured endpoint to establish continuity.
-            continuos.append(False)
-
-        else:
-
-            prev_time = disso_time_lst[i-1][-1]
-            continuos.append(element[0] < prev_time+tolerance)
+        start = phase_origin(element)
+        previous = 0.0 if i == 0 else _wash_end(disso_time_lst, i - 1)
+        continuos.append(previous is not None and start < previous + tolerance)
 
     return continuos
 
@@ -271,7 +262,7 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_tr
     if cycle_id is None:
         if cycle_transitions is not None:
             raise ValueError("cycle_id is required with recorded transitions.")
-        starts = np.asarray([i == 0 or time[0] < 2 for i, time in enumerate(assoc_times)],
+        starts = np.asarray([i == 0 or phase_origin(time) < 2 for i, time in enumerate(assoc_times)],
                             dtype=bool)
         return continuous & starts, continuous & ~starts
 
@@ -297,7 +288,7 @@ def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_tr
         # A recorded transition identifies adjacent injections, but cannot
         # recover the duration of a wash that was never measured.
         for i in np.flatnonzero(recorded):
-            continuous[i] = _has_wash_times(disso_times, i - 1)
+            continuous[i] = _wash_end(disso_times, i - 1) is not None
     return starts, continuous & ~starts
 
 

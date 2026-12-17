@@ -143,9 +143,29 @@ def _has_distinct_dissociation_times(times, signals):
     return False
 
 
+def _positive_doses(concentrations):
+    """Blanks are observations, but cannot set a scale for a positive affinity."""
+    doses = np.asarray(concentrations, dtype=float)
+    return doses[np.isfinite(doses) & (doses > 0)]
+
+
+def _steady_state_kd_range(concentrations):
+    """Seed and bound Kd on the same positive concentration scale."""
+    doses = _positive_doses(concentrations)
+    if not doses.size:
+        raise _UnidentifiableSteadyState("too few distinct positive concentrations in an Smax group")
+    return np.median(doses), np.min(doses) / 1e3, np.max(doses) * 1e3
+
+
+def _group_smax_guess(signals):
+    """Estimate capacity from measured responses without filling missing signals."""
+    measured = np.asarray(signals)[np.isfinite(signals)]
+    return 1.5 * np.max(measured) if measured.size else np.nan
+
+
 def without_excluded_curves(method):
     """
-    Make a steady-state fit leave out the curves listed in steady_state_excluded.
+    Omit excluded curves and curves without a measured association response.
 
     The other curves of the fitter are not changed. The steady-state signals of all the
     curves are kept for the plots, and the curves that were left out have no fitted signal.
@@ -163,12 +183,15 @@ def without_excluded_curves(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         """Fit the retained curves and restore the complete input lists even if fitting fails."""
-        if not self.steady_state_excluded:
+        kept = [
+            i for i, (time, signal) in enumerate(zip(self.time_assoc_lst, self.assoc_lst, strict=True))
+            if i + 1 not in self.steady_state_excluded and observed_mask(time, signal).any()
+        ]
+        if len(kept) == len(self.assoc_lst):
             return method(self, *args, **kwargs)
 
         names = ('time_assoc_lst', 'assoc_lst', 'lig_conc_lst', 'smax_id')
         all_curves = {name: getattr(self, name) for name in names}
-        kept = [i for i in range(len(self.assoc_lst)) if i + 1 not in self.steady_state_excluded]
         if {self.smax_id[i] for i in kept} != set(self.smax_id):
             raise _UnidentifiableSteadyState("no retained curves in an Smax group")
         # Resolve per-trace names before exclusions can change the group order.
@@ -907,8 +930,11 @@ class KineticsFitter(KineticsFitterGeneral):
         """Subsample long traces while preserving both endpoints of each phase."""
         def indices(time):
             """Select grid-search sample indices while retaining the last measured point."""
-            selected = subset_data(np.arange(len(time)))
-            selected[-1:] = len(time) - 1
+            finite = np.flatnonzero(np.isfinite(time))
+            if not finite.size:
+                raise ValueError("No finite timestamps in phase.")
+            selected = subset_data(finite)
+            selected[-1:] = finite[-1]
             return selected
 
         assoc = [indices(t) for t in self.time_assoc_lst]
@@ -1122,8 +1148,7 @@ class KineticsFitter(KineticsFitterGeneral):
             self.signal_ss.append([signals_steady_state[i] for i in idx])
             self.lig_conc_lst_per_id.append([self.lig_conc_lst[i] for i in idx])
 
-            smax = np.max(self.signal_ss[i])
-            smax_guesses_unq.append(smax*1.5)
+            smax_guesses_unq.append(_group_smax_guess(self.signal_ss[i]))
 
         self.smax_guesses_unq    = smax_guesses_unq
         self.smax_guesses_shared = [smax_guesses_unq[group] for group in self.smax_id]
@@ -1284,11 +1309,9 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.get_steady_state()
 
-        Kd_init = np.median(self.lig_conc_lst_per_id[0])
+        Kd_init, kd_min, kd_max = _steady_state_kd_range(self.lig_conc_lst_per_id[0])
         p0      = [Kd_init] + [np.max(signal) for signal in self.signal_ss]
 
-        kd_min  = np.min(self.lig_conc_lst_per_id[0]) / 1e3
-        kd_max  = np.max(self.lig_conc_lst_per_id[0]) * 1e3
 
         low_bounds  = [kd_min]  
         high_bounds = [kd_max]  
@@ -1414,11 +1437,7 @@ class KineticsFitter(KineticsFitterGeneral):
         # Shared affinities need a dose scale independent of Smax group order.
         # Keep blanks in the fit, but do not use them to seed log parameters.
         _check_steady_state_doses(self.lig_conc_lst_per_id, amplitudes=1, shared=3)
-        doses = np.asarray(self.lig_conc_lst, dtype=float)
-        ligand_values = doses[np.isfinite(doses) & (doses > 0)]
-        Kd_init = np.median(ligand_values)
-        kd_min = np.min(ligand_values) / 1e3
-        kd_max = np.max(ligand_values) * 1e3
+        Kd_init, kd_min, kd_max = _steady_state_kd_range(self.lig_conc_lst)
         kd_mid = Kd_init
 
         Kd1_init = max(kd_min * 10, Kd_init / 10)
@@ -1552,9 +1571,7 @@ class KineticsFitter(KineticsFitterGeneral):
 
         self.get_steady_state()
 
-        Kd_init = np.median(self.lig_conc_lst_per_id[0])
-        kd_min  = np.min(self.lig_conc_lst_per_id[0]) / 1e3
-        kd_max  = np.max(self.lig_conc_lst_per_id[0]) * 1e3
+        Kd_init, kd_min, kd_max = _steady_state_kd_range(self.lig_conc_lst_per_id[0])
 
         # Per-group two-site amplitudes: [Rmax_PL_i, Rmax_LPL_i]
         p0_rmax = []
@@ -1727,8 +1744,11 @@ class KineticsFitter(KineticsFitterGeneral):
         """Return rate guesses, bounds and switch responses from one decay fit."""
         if not self._fit_in_progress:
             self._refresh_seed_inputs()
+        positive = _positive_doses(self.lig_conc_lst)
         if self.is_single_cycle:
-            self.Kd_ss = np.median(self.lig_conc_lst)
+            if not positive.size:
+                raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
+            self.Kd_ss = np.median(positive)
             seed = getattr(self, '_steady_state_seed', None)
             self._steady_state_seed = (self.Kd_ss, seed[1] if seed else None)
 
@@ -1736,8 +1756,6 @@ class KineticsFitter(KineticsFitterGeneral):
         if self._kd_ss_at_bound:
             kd_guess = None
         if kd_guess is None or not (np.isfinite(kd_guess) and kd_guess > 0):
-            concentrations = np.asarray(self.lig_conc_lst, dtype=float)
-            positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
             if not positive.size:
                 raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
             kd_guess = float(np.median(positive))
@@ -1805,7 +1823,7 @@ class KineticsFitter(KineticsFitterGeneral):
         scales = [1.5 * max(samples, default=fallback) for samples in retained]
 
         # Only replace automatic guesses. Leave the raw steady-state data intact.
-        defaults = [1.5 * np.max(group) for group in self.signal_ss]
+        defaults = [_group_smax_guess(group) for group in self.signal_ss]
         groups = range(len(scales)) if shared_smax else self.smax_id
         return [scales[g] if guess == defaults[g] or not np.isfinite(guess) else guess
                 for g, guess in zip(groups, guesses)]
@@ -2049,7 +2067,7 @@ class KineticsFitter(KineticsFitterGeneral):
                 points[group] = None
                 eligible.append(True)
                 continue
-            elapsed = np.asarray(time) - np.min(time)
+            elapsed = np.asarray(time) - phase_origin(time)
             if masks is not None:
                 elapsed = elapsed[masks[i]]
             positive = elapsed[np.isfinite(elapsed) & (elapsed > 0)]
@@ -2478,7 +2496,7 @@ class KineticsFitter(KineticsFitterGeneral):
         self.model = "one_site_association_and_dissociation"
 
         # Extend the lower bound using the Kd seed and the doses in this fit.
-        low_bounds[0] = np.min([p0[0] / 1e3, *self.lig_conc_lst])
+        low_bounds[0] = np.min([p0[0] / 1e3, *_positive_doses(self.lig_conc_lst)])
 
         smax_guesses = self._kinetic_smax_guesses(shared_smax, wash_starts)
         _, upper_factor = self._kinetic_steady_state_defaults()
@@ -3131,7 +3149,10 @@ class KineticsFitter(KineticsFitterGeneral):
         # Edited with AI assistance: keep only the pairs whose Kd2 is within the lower
         # bound of the final fit (10 * min_kd, computed below in the same way). Otherwise
         # the best pair could start the final fit outside its bounds, and the fit failed.
-        min_conc = np.min(self.lig_conc_lst)
+        positive = _positive_doses(self.lig_conc_lst)
+        if not positive.size:
+            raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
+        min_conc = np.min(positive)
         candidate_pairs = [(Kd1, Kd2) for Kd1, Kd2 in candidate_pairs
                            if Kd2 >= np.min([Kd1, Kd2, min_conc/10])*10]
 
@@ -3207,8 +3228,8 @@ class KineticsFitter(KineticsFitterGeneral):
         best_smax = best_params[3:3 + len(smax_init)].tolist()
 
         p0 = [best_Kd1, best_koff1, best_Kd2, best_koff2, best_fraction]
-        min_kd = np.min([best_Kd1, best_Kd2, np.min(self.lig_conc_lst)/10])
-        max_kd = np.max([best_Kd1, best_Kd2, np.max(self.lig_conc_lst)*10])
+        min_kd = np.min([best_Kd1, best_Kd2, min_conc/10])
+        max_kd = np.max([best_Kd1, best_Kd2, np.max(positive)*10])
 
         min_koff = np.min([best_koff1, best_koff2, 1e-3])
         max_koff = np.max([best_koff1, best_koff2, 10.0])

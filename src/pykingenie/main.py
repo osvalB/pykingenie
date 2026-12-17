@@ -16,6 +16,7 @@ from .qc import (
     _DEFAULT_PREFIT_QC, _DEFAULT_POSTFIT_QC, _DEFAULT_POSTERROR_QC,
 )
 
+from .utils.observations import phase_edges, phase_origin
 from .utils.processing import get_plotting_df
 from .utils.fit_results import _validate_active_result
 from .utils.fitting_surface import _UnidentifiableAssociation
@@ -42,16 +43,15 @@ def _validate_explicit_cycles(data, cycles, assoc_times, disso_times):
     """Reject overlapping injection windows on different sensors in one explicit cycle."""
     selected = data["Select"] & (data["Concentration_micromolar"] > 0) & data["Cycle_ID"].notna()
     latest = {}
-    for row in sorted(data.index[selected], key=lambda i: assoc_times[i][0]):
+    for row in sorted(data.index[selected], key=lambda i: phase_origin(assoc_times[i])):
         sample = data.at[row, "SampleID"]
         sensor = data.at[row, "Sensor"]
         experiment, cycle = cycles[row]
         key = (sample, experiment, cycle)
-        start = assoc_times[row][0]
-        end = assoc_times[row][-1]
-        wash = disso_times[row]
-        if wash is not None and len(wash):
-            end = max(end, wash[-1])
+        start, end = phase_edges(assoc_times[row])
+        _, wash_end = phase_edges(disso_times[row])
+        if wash_end is not None:
+            end = max(end, wash_end)
 
         # Retain the furthest end so a shorter trace cannot hide an overlap.
         if key in latest:
@@ -751,7 +751,7 @@ class KineticsAnalyzer:
             time_diss  = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'DISASSOC', replicate, 'x')
             time_assoc = experiment.get_step_xy(sensor, loading_loc, analyte_loc, 'ASSOC', replicate, 'x')
 
-            if not len(time_assoc) and df.at[row, 'Select'] and df.at[row, 'Concentration_micromolar'] > 0:
+            if phase_edges(time_assoc)[0] is None and df.at[row, 'Select'] and df.at[row, 'Concentration_micromolar'] > 0:
                 raise ValueError(
                     f"Selected injection on sensor {sensor!r} at analyte location {analyte_loc} "
                     "has no association readings. Exclude it before fitting.")
@@ -816,7 +816,7 @@ class KineticsAnalyzer:
 
             step_order = set()
             for cycle, rows in cycle_rows.items():
-                if any(not len(time_assoc_all[row]) for row in rows):
+                if any(phase_edges(time_assoc_all[row])[0] is None for row in rows):
                     sources = {acquisitions[row][0] for row in rows}
                     if len(sources) == 1 and None not in sources:
                         step_order.add(cycle)
@@ -826,12 +826,12 @@ class KineticsAnalyzer:
                 cycle = cycles_all[row]
                 if cycle in step_order:
                     return cycle_indices[cycle], acquisitions[row][1]
-                times = time_assoc_all[row]
-                if not len(times):
-                    times = time_diss_all[row]
-                if times is None or not len(times):
+                start, _ = phase_edges(time_assoc_all[row])
+                if start is None:
+                    start, _ = phase_edges(time_diss_all[row])
+                if start is None:
                     raise ValueError("Cannot order an injection without timestamps or acquisition order.")
-                return cycle_indices.get(cycle, len(cycle_indices)), times[0]
+                return cycle_indices.get(cycle, len(cycle_indices)), start
 
             ids.sort(key=sort_key)
             time_assoc_lst = [time_assoc_all[i] for i in ids]
@@ -894,7 +894,7 @@ class KineticsAnalyzer:
                 dissociation_signal_lst=[diss_all[i] for i in ids],
                 smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
                 name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
-                is_single_cycle=(cycle_id is not None or any(t[0] > 1 for t in time_assoc_lst)
+                is_single_cycle=(cycle_id is not None or any(phase_origin(t) > 1 for t in time_assoc_lst)
                                  or len(time_assoc_lst) == 1),
                 trim_time=trim_time,
                 dissociation_baselines=[baseline_all[i] for i in ids],
