@@ -473,22 +473,18 @@ class _LOORefits:
         """Record why the retained curves cannot identify the fitted parameters."""
         self.rows.append(self._row(i, 'insufficient_information', reason))
 
-    def record(self, i, params, *, ktrs=(), informative=True):
+    def record(self, i, params, *, ktrs=(), uninformative_reason=None):
         """Store the shared estimates and available group rates with the omission status."""
         # The shared parameters precede nuisance parameters in every model.
         values = {label: params[j] for j, label in enumerate(self.columns.values())}
         values.update((self.ktr_columns[group], value) for group, value in ktrs)
         status, reason = 'success', None
-        if not informative:
-            status = 'uninformative'
-            if self.fitter.model == 'one_site_association':
-                reason = 'The omitted independent association curve adds no rate information.'
-            else:
-                reason = 'The omitted curve has fewer than two distinct retained dissociation times.'
+        if uninformative_reason is not None:
+            status, reason = 'uninformative', uninformative_reason
         elif not all(np.isfinite(v) for v in values.values()):
             status, reason = 'non_finite', 'One or more refit estimates are non-finite.'
         self.rows.append({**self._row(i, status, reason), **values})
-        self.informative.append(informative)
+        self.informative.append(uninformative_reason is None)
 
     def store(self):
         """Update the fitter with per-parameter summaries and a row for every omission."""
@@ -2112,7 +2108,6 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def _association_loo_support(self):
         """Identify independent omissions that can change a rate estimate."""
-        masks = trim_masks(self.time_assoc_lst, self.trim_time)
         groups = self.smax_id if self.shared_smax else range(len(self.assoc_lst))
         points = {}
         eligible = []
@@ -2130,10 +2125,12 @@ class KineticsFitter(KineticsFitterGeneral):
                 points[group] = None
                 eligible.append(True)
                 continue
-            elapsed = np.asarray(time) - phase_origin(time)
-            if masks is not None:
-                elapsed = elapsed[masks[i]]
-            positive = elapsed[np.isfinite(elapsed) & (elapsed > 0)]
+            # Trim on the recorded clock, then count measured times from
+            # the modeled onset. Missing responses never move the origin.
+            keep = observed_mask(time, self.assoc_lst[i], self.trim_time)
+            delay = self.association_delays[i] if self.association_delays is not None else 0.
+            elapsed = np.asarray(time)[keep] - phase_origin(time) + delay
+            positive = elapsed[elapsed > 0]
             dose = np.asarray(dose).item()
             usable = bool(positive.size and np.isfinite(dose) and dose > 0)
             eligible.append(usable)
@@ -2184,7 +2181,8 @@ class KineticsFitter(KineticsFitterGeneral):
             try:
                 options, _ = self._loo_fit_inputs(i, n_global=2, association_only=True)
                 fit_loo, _, _ = fit_one_site_association(**options)
-                refits.record(i, fit_loo, informative=support[i])
+                reason = None if support[i] else 'The omitted independent association curve adds no rate information.'
+                refits.record(i, fit_loo, uninformative_reason=reason)
             except Exception as error:
                 refits.failed(i, error)
 
@@ -2390,7 +2388,10 @@ class KineticsFitter(KineticsFitterGeneral):
                     fold_signals, fold_times, remove_at(params, s0_index),
                     low_bounds=remove_at(lower, s0_index), high_bounds=remove_at(upper, s0_index),
                 )
-                refits.record(trace, fit_loo, informative=_has_distinct_dissociation_times([times[i]], [signals[i]]))
+                reason = None
+                if not _has_distinct_dissociation_times([times[i]], [signals[i]]):
+                    reason = 'The omitted curve has fewer than two distinct retained dissociation times.'
+                refits.record(trace, fit_loo, uninformative_reason=reason)
             except Exception as error:
                 refits.failed(trace, error)
 

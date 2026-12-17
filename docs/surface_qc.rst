@@ -731,8 +731,9 @@ or limitation.
 * ``success`` means the refit returned finite estimates.
 * ``insufficient_information`` means the retained data cannot determine
   the requested parameters.
-* ``uninformative`` means the omitted dissociation curve supplied no rate
-  information. The estimate is shown but excluded from the summary.
+* ``uninformative`` means the omitted association or dissociation curve
+  supplied no rate information. The estimate is shown but excluded from
+  the summary.
 * ``non_finite`` means at least one returned estimate was non-finite.
   Other finite estimates still contribute to their parameter summaries.
 * ``failed`` records a refit exception, including its type and message.
@@ -747,7 +748,10 @@ The summary applies the following rules.
   above. With two independent curves at different doses, neither refit qualifies.
   A successful omission contributes to the summary only if the omitted
   curve can inform the rates. For an independent curve starting empty,
-  skip blanks and curves with no positive elapsed time after trimming.
+  count only finite time-response pairs after trimming. Measure elapsed
+  time from injection onset, including any recorded delay to the first
+  reading. A missing response leaves the clock origin unchanged. Skip
+  blanks and curves with no positive elapsed time.
   A single retained dose-time pair can determine its own free Smax alone.
   It can contribute when its Smax is shared with another informative
   observation. Repeated readings of the same pair count once. Linked

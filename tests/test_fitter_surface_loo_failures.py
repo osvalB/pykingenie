@@ -133,8 +133,13 @@ def test_loo_skips_invalid_data_and_keeps_successful_fit(model, method_name, exp
     assert details["Injection_concentration_micromolar"].tolist() == fitter.lig_conc_lst
     assert details["Cycle_ID"].isna().all()
     assert details["Smax_ID"].tolist() == [0, 0, 0]
-    assert details["Status"].tolist() == ["failed", "failed", "success"]
-    assert details["Reason"].notna().tolist() == [True, True, False]
+    # Omitting the all-missing association permits a finite refit, but
+    # that omission removes no observations that could constrain the rates.
+    association = model == "association"
+    assert details["Status"].tolist() == ["failed", "failed", "uninformative" if association else "success"]
+    assert details["Reason"].notna().tolist() == [True, True, association]
+    if association:
+        assert "association" in details.at[2, "Reason"]
     values = details[fitter.df_fit_loo.columns]
     assert values.iloc[:2].isna().all(axis=None)
     np.testing.assert_allclose(values.iloc[2], list(expected.values()), rtol=1e-5)

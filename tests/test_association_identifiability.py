@@ -235,6 +235,45 @@ def test_uninformative_association_omissions_keep_estimates_without_reporting_sd
     assert fit.fit_results[fit.active_fit_result]["df_fit_loo"].isna().all(axis=None)
 
 
+@pytest.mark.parametrize("trim,missing", [(0., np.nan), (1., np.nan), (1., np.inf)])
+def test_association_loo_ignores_timestamps_without_finite_responses(trim, missing):
+    fit = series([0.5, 2., 0.1, 0.2], trim_time=trim)
+    for i in (2, 3):
+        # Only the sample at 1 s has a finite response at positive elapsed time.
+        keep = [0, 1, 2, 3] if trim else [0, 2, 3]
+        fit.time_assoc_lst[i] = fit.time_assoc_lst[i][keep]
+        fit.assoc_lst[i] = fit.assoc_lst[i][keep]
+        fit.assoc_lst[i][-1] = missing
+    fit.fit_one_site_association(shared_smax=False, calc_loo=True)
+    np.testing.assert_allclose(fit.params[:2], [KD, KOFF], rtol=1e-6)
+    assert fit.df_fit_loo_details.Status.tolist() == [
+        "insufficient_information", "insufficient_information", "uninformative", "uninformative"]
+    np.testing.assert_allclose(fit.Kd_loo, [KD, KD], rtol=1e-6)
+    assert np.isnan([fit.Kd_loo_std, fit.k_off_loo_std]).all()
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, "sample")
+    assert analyzer.check_loo_coverage()["sample"]["flag"] == "fail"
+    assert analyzer.check_loo_robustness()["sample"]["flag"] == "not_evaluated"
+
+
+@pytest.mark.parametrize("delay", [0., 2.])
+def test_association_loo_uses_the_modeled_origin_for_independent_samples(delay):
+    fit = series([0.1, 0.3, 0.6, 1.2], association_delays=[delay] * 4)
+    for i in range(4):
+        # Both representations measure binding at 2 and 60 s. A missing
+        # response at the recorded start still leaves the phase clock intact.
+        keep = [4, 120] if delay else [0, 4, 120]
+        fit.time_assoc_lst[i] = fit.time_assoc_lst[i][keep]
+        fit.assoc_lst[i] = fit.assoc_lst[i][keep]
+        if not delay:
+            fit.assoc_lst[i][0] = np.nan
+    fit.fit_one_site_association(shared_smax=False, calc_loo=True)
+    assert fit.df_fit_loo_details.Status.tolist() == ["success"] * 4
+    np.testing.assert_allclose(fit.Kd_loo, [KD] * 4, rtol=1e-6)
+    np.testing.assert_allclose(fit.k_off_loo, [KOFF] * 4, rtol=1e-6)
+    assert np.isfinite([fit.Kd_loo_std, fit.k_off_loo_std]).all()
+
+
 def test_mixed_association_omissions_use_only_informative_estimates_for_sd():
     fit = series([0.5, 0.1, 1.0, 2.0], trim_time=1.0)
     fit.time_assoc_lst[1] = fit.time_assoc_lst[1][:3]
