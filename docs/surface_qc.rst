@@ -1043,12 +1043,12 @@ retains its reported width, even when the interval is narrow.
 
 For estimates that meet these conditions, the width is the upper 95%
 limit divided by the lower 95% limit. For example, an estimate of 4 nM
-with limits of 2 and 10 nM gives a 5-fold width and a warning. The
+with limits of 2 and 5 nM gives a 2.5-fold width and a warning. The
 default thresholds are inclusive.
 
-* ``pass`` below 5-fold
-* ``warn`` from 5-fold up to, but excluding, 25-fold
-* ``fail`` at 25-fold or above
+* ``pass`` below 2.5-fold
+* ``warn`` from 2.5-fold up to, but excluding, 12.5-fold
+* ``fail`` at 12.5-fold or above
 
 **A single ``target_not_reached`` endpoint fails the parameter.** This
 applies even when the other limit is resolved, discarded or unevaluated.

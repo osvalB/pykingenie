@@ -1818,7 +1818,7 @@ class KineticsAnalyzer:
         ----------
         rss_width_warn, rss_width_fail : float, optional
             Per-call overrides for the inclusive warning and failure thresholds
-            on the upper/lower 95% confidence limit ratio. Defaults are 5 and 25.
+            on the upper/lower 95% confidence limit ratio. Defaults are 2.5 and 12.5.
 
         Returns
         -------

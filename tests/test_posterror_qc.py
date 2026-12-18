@@ -126,7 +126,7 @@ def test_legacy_sites_match_full_fit_order_and_fraction_is_excluded():
     rows = analyzer.classify_posterror_qc()['sample']['parameters']
     assert rows['Parameter'].tolist() == names[:-1]
     assert rows['Full fit'].tolist() == params[:-1]
-    assert rows['RSS precision'].tolist() == ['pass', 'pass', 'warn', 'fail']
+    assert rows['RSS precision'].tolist() == ['pass', 'warn', 'warn', 'fail']
 
 
 def test_attempted_but_empty_or_legacy_results_preserve_warnings():
@@ -206,7 +206,7 @@ def test_rss_summary_keeps_saved_sites_without_loo_rows(legacy_loo):
     rows = result['parameters']
     assert rows['Parameter'].tolist() == names
     assert rows['Full fit'].tolist() == params[:4]
-    assert rows['RSS precision'].tolist() == ['pass', 'pass', 'fail', 'pass']
+    assert rows['RSS precision'].tolist() == ['pass', 'warn', 'fail', 'pass']
     assert any(f'RSS precision: {names[2]}:' in reason for reason in result['reasons'])
     raw = result['checks']['rss_precision']['parameters']
     assert raw['Full fit'].tolist() == [.1, .03, 5., .2]

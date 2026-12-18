@@ -33,25 +33,26 @@ def controlled_fit(rows, *, model='one_site_dissociation', params=(1.5,)):
 
 
 @pytest.mark.parametrize('width, expected', [
-    (4.999, 'pass'), (5, 'warn'), (24.999, 'warn'), (25, 'fail'), (30, 'fail'),
+    (2.499, 'pass'), (2.5, 'warn'), (12.499, 'warn'), (12.5, 'fail'), (30, 'fail'),
 ])
 def test_inclusive_thresholds(width, expected):
-    analyzer = controlled_fit([profile(KOFF, 0.3, 0.3 * width)], params=[1.])
+    analyzer = controlled_fit([profile(KOFF, 0.6, 0.6 * width)], params=[1.])
     result = analyzer.check_rss_precision()['sample']
     row = result['parameters'].iloc[0]
     assert result['flag'] == row['Flag'] == expected
     assert row['Width (fold)'] == pytest.approx(width)
+    assert analyzer.classify_posterror_qc()['sample']['flag'] == expected
     assert bool(result['reasons']) == (expected != 'pass')
 
 
-@pytest.mark.parametrize('estimate', [0.29, 1.5, 0., -1., np.nan, np.inf])
+@pytest.mark.parametrize('estimate', [0.59, 1.5, 0., -1., np.nan, np.inf])
 def test_resolved_profile_must_contain_a_positive_finite_estimate(estimate):
-    # The upper limit is 1.4997, below 1.5 even though the width passes.
-    analyzer = controlled_fit([profile(KOFF, 0.3, 0.3 * 4.999)], params=[estimate])
+    # The upper limit is 1.4994, below 1.5 even though the width passes.
+    analyzer = controlled_fit([profile(KOFF, 0.6, 0.6 * 2.499)], params=[estimate])
     result = analyzer.check_rss_precision()['sample']
     row = result['parameters'].iloc[0]
     assert result['flag'] == row['Flag'] == 'fail'
-    assert row['Width (fold)'] == pytest.approx(4.999)
+    assert row['Width (fold)'] == pytest.approx(2.499)
     assert 'estimate' in row['Reason']
 
 
@@ -131,7 +132,7 @@ def test_transport_groups_are_matched_by_label_with_fitted_t0():
     result = analyzer.check_rss_precision()['sample']
     assert result['flag'] == 'warn'
     table = result['parameters'].set_index('Parameter')
-    assert table.loc[groups, 'Flag'].tolist() == ['pass', 'fail']
+    assert table.loc[groups, 'Flag'].tolist() == ['warn', 'fail']
     assert table.loc[groups, 'Full fit'].tolist() == [3., 9.]
 
 
@@ -234,7 +235,7 @@ def test_missing_primary_profiles_warn():
 
 def test_independent_configuration_and_one_call_overrides():
     analyzer = controlled_fit([profile(KOFF, upper=10.)])
-    assert analyzer.posterror_qc == PostErrorQCConfig(rss_width_warn=5, rss_width_fail=25)
+    assert analyzer.posterror_qc == PostErrorQCConfig(rss_width_warn=2.5, rss_width_fail=12.5)
     assert analyzer.check_rss_precision(rss_width_warn=11)['sample']['flag'] == 'pass'
     assert analyzer.check_rss_precision(rss_width_fail=10)['sample']['flag'] == 'fail'
     assert analyzer.check_rss_precision()['sample']['flag'] == 'warn'
@@ -247,7 +248,7 @@ def test_independent_configuration_and_one_call_overrides():
 
 @pytest.mark.parametrize('overrides', [
     {'rss_width_warn': 0.9}, {'rss_width_warn': np.nan}, {'rss_width_fail': np.inf},
-    {'rss_width_fail': True}, {'rss_width_fail': 5}, {'rss_width_warn': 26},
+    {'rss_width_fail': True}, {'rss_width_fail': 2.5}, {'rss_width_warn': 12.5},
 ])
 def test_reject_invalid_widths(overrides):
     with pytest.raises(ValueError, match='rss_width_'):

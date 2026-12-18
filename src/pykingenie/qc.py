@@ -330,9 +330,9 @@ class PostErrorQCConfig:
         Minimum coefficient of variation in percent for a parameter failure.
         Default 60. Only a primary parameter can fail the overall check.
     rss_width_warn : float, optional
-        Minimum upper/lower 95% confidence limit ratio for a warning. Default 5.
+        Minimum upper/lower 95% confidence limit ratio for a warning. Default 2.5.
     rss_width_fail : float, optional
-        Minimum ratio for a parameter failure. Default 25. Failure to reach
+        Minimum ratio for a parameter failure. Default 12.5. Failure to reach
         the RSS threshold on either side also fails the parameter.
     loo_coverage_pass : float, optional
         Coverage must exceed this percentage to pass. Default 75.
@@ -348,8 +348,8 @@ class PostErrorQCConfig:
 
     loo_cv_warn: float = 30.0
     loo_cv_fail: float = 60.0
-    rss_width_warn: float = 5.0
-    rss_width_fail: float = 25.0
+    rss_width_warn: float = 2.5
+    rss_width_fail: float = 12.5
     loo_coverage_pass: float = 75.0
     loo_coverage_fail: float = 40.0
     loo_influence_warn: float = 3.0
