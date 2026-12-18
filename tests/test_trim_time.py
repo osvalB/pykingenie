@@ -16,6 +16,7 @@ from pykingenie import BiacoreExperiment, KineticsAnalyzer, KineticsFitter
 from pykingenie.utils.fitting_surface import (
     _concat_masks,
     fit_one_site_assoc_and_disso,
+    fit_one_site_dissociation,
     trim_masks,
 )
 from pykingenie.utils.signal_surface import (
@@ -164,6 +165,154 @@ def test_trim_without_spike_is_unbiased(trim_time):
     fit.fit_one_site_assoc_and_disso()
     assert fit.k_off == pytest.approx(KOFF, rel=0.01)
     assert fit.Kd == pytest.approx(KD, rel=0.01)
+
+
+def test_dissociation_trim_rejects_unrepresentable_start():
+    """A large sampling gap must not turn finite observations into an infinite S0."""
+    t = np.arange(0, 5, 0.1)
+    times = np.r_[0., 400 + t]
+    signal = np.r_[0., np.exp(-2 * t)]
+    fit = KineticsFitter([t], [t], [0.1], [times], [signal], trim_time=0.5)
+    with pytest.raises(ValueError, match="Cannot extrapolate finite S0 bounds"):
+        fit.fit_one_site_dissociation()
+
+
+def test_fast_dissociation_after_spike_trim():
+    """Trimming over 80% of the decay must not pin the initial response to a bound."""
+    koff = 2.0
+    doses = [0.1, 0.35, 1.4]
+    ta = np.arange(0, 30.01, 0.05)
+    td = np.arange(0, 40.01, 0.05)
+    assoc = [one_site_association_analytical(ta, 0, 5, koff, 1, c) for c in doses]
+    s0 = np.array([a[-1] for a in assoc])
+    clean = [a * np.exp(-koff * td) for a in s0]
+    fit = KineticsFitter([ta] * 3, assoc, doses, [td + 31] * 3, clean,
+                         cycle_id=(None,) * 3, trim_time=1)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'fast')
+    successful, failed = analyzer.submit_kinetics_fitting(fitting_region='dissociation')
+
+    assert successful == [fit] and not failed
+    assert fit.k_off == pytest.approx(koff)
+    assert analyzer.postfit_qc_results['fast']['flag'] == 'pass'
+    np.testing.assert_allclose(fit.params[1:], s0, rtol=1e-6)
+    np.testing.assert_allclose(fit.fit_params_kinetics['S0'], s0, rtol=1e-6)
+    np.testing.assert_allclose(fit.signal_disso_fit, clean, atol=1e-7)
+    np.testing.assert_allclose(fit.low_bounds[1:], s0 / 5, rtol=1e-6)
+    np.testing.assert_allclose(fit.high_bounds[1:], s0 * 5, rtol=1e-6)
+    fit.calc_leave_one_out_errors()
+    assert fit.k_off_loo == pytest.approx([koff] * 3)
+
+
+def test_dissociation_trim_uses_each_retained_time_for_errors_and_refits():
+    """Compare unequal sampling gaps with independent fits in both time frames."""
+    rng = np.random.default_rng(97)
+    t = np.arange(0, 9, 0.05)
+    times = [t + 10, t[(t < 1) | (t >= 1.3)] + 20]
+    elapsed = [time - time[0] for time in times]
+    keep = [dt >= 1 for dt in elapsed]
+    signals = [s0 * np.exp(-2 * dt) + rng.normal(0, 0.001, len(dt)) + 50 * (dt < 1)
+               for s0, dt in zip([2., 5.], elapsed)]
+    args = ([t] * 2, [np.zeros_like(t)] * 2, [0.1, 1.])
+    fit = KineticsFitter(*args, times, signals, trim_time=1)
+    fit.fit_one_site_dissociation(calc_loo=True)
+    fit.calculate_ci95()
+
+    # Removing the skipped points outright must give the same rate and RSS profile.
+    sliced = KineticsFitter(*args, [x[m] for x, m in zip(times, keep)],
+                            [y[m] for y, m in zip(signals, keep)])
+    sliced.fit_one_site_dissociation(calc_loo=True)
+    sliced.calculate_ci95()
+    assert fit.k_off == pytest.approx(sliced.k_off)
+    assert fit.k_off_loo == pytest.approx(sliced.k_off_loo)
+    lower, upper = fit.fit_params_kinetics_ci95.iloc[0, 1:]
+    assert lower < fit.k_off < upper
+    np.testing.assert_allclose([lower, upper], sliced.fit_params_kinetics_ci95.iloc[0, 1:].astype(float))
+
+    # A direct fit with broad S0 bounds gives an independent covariance at phase start.
+    params, cov, predicted = fit_one_site_dissociation(
+        signals, times, [2., 2., 5.], [1e-7, 0.1, 0.1], [10., 20., 20.], mask_lst=keep)
+    np.testing.assert_allclose(fit.params, params, rtol=1e-5)
+    for curve, expected in zip(fit.signal_disso_fit, predicted):
+        np.testing.assert_allclose(curve, expected, rtol=1e-5)
+    sd = np.sqrt(np.diag(cov))
+    np.testing.assert_allclose(fit.fit_params_kinetics_error['S0'], 100 * sd[1:] / params[1:], rtol=1e-5)
+    np.testing.assert_allclose(fit.fit_params_kinetics_correlation, cov / np.outer(sd, sd), rtol=1e-5)
+
+
+@pytest.mark.parametrize('pair', [[1., 1.], [0.8315798149545911, 0.8325193106186448]])
+@pytest.mark.filterwarnings("ignore:Covariance of the parameters could not be estimated")
+def test_dissociation_lower_bound_after_trimming_highest_dose(pair):
+    """A flat or rising pair has its best fit at the minimum permitted rate."""
+    ta = np.arange(51.)
+    assoc = 1 - np.exp(-0.1 * ta)
+    td = np.arange(52) / 10
+    fit = KineticsFitter([ta] * 2, [assoc] * 2, [0.1, 1.4],
+                         [td + 51, np.arange(4.) + 51],
+                         [np.r_[np.ones(50), pair], np.ones(4)], trim_time=5)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'sample')
+    successful, failed = analyzer.submit_kinetics_fitting(fitting_region='dissociation', force=True)
+
+    assert successful == [fit] and not failed
+    qc = analyzer.postfit_qc_results['sample']
+    assert qc['flag'] == 'fail'
+    assert 'at a fitting bound: k_off' in qc['reasons']
+    rate = fit.low_bounds[0]
+    assert fit.k_off == pytest.approx(rate, rel=1e-6, abs=0)
+    decay = np.exp(-rate * td[-2:])
+    s0 = (decay @ pair) / (decay @ decay)
+    assert fit.params[1] == pytest.approx(s0)
+    np.testing.assert_allclose(fit.signal_disso_fit[0], s0 * np.exp(-rate * td))
+    assert np.isnan(fit.signal_disso_fit[1]).all()
+    assert np.isinf(fit.fit_params_kinetics_error['S0'].iloc[0])
+
+
+def test_dissociation_lower_bound_covariance_with_unequal_delays():
+    """Use the original time coordinates to check the transformed covariance."""
+    t = np.arange(5) / 10
+    times = [np.r_[0., delay + t] for delay in (5., 5.25)]
+    signals = [np.r_[50., scale * (1 + 1e-4 * t)] for scale in (1., 2.)]
+    fit = KineticsFitter([t] * 2, [t] * 2, [0.1, 1.], times, signals, trim_time=5)
+    fit.fit_one_site_dissociation()
+    rate = fit.low_bounds[0]
+    assert fit.k_off == pytest.approx(rate, rel=1e-6, abs=0)
+
+    jac = np.zeros((10, 3))
+    rss = 0.
+    for i, (time, signal) in enumerate(zip(times, signals)):
+        decay = np.exp(-rate * time[1:])
+        s0 = (decay @ signal[1:]) / (decay @ decay)
+        assert fit.params[i + 1] == pytest.approx(s0)
+        residual = signal[1:] - s0 * decay
+        rss += residual @ residual
+        rows = slice(i * 5, (i + 1) * 5)
+        jac[rows, 0] = -time[1:] * s0 * decay
+        jac[rows, i + 1] = decay
+    cov = np.linalg.inv(jac.T @ jac) * rss / (10 - 3)
+    sd = np.sqrt(np.diag(cov))
+    np.testing.assert_allclose(fit.fit_params_kinetics_error['S0'], 100 * sd[1:] / fit.params[1:], rtol=1e-5)
+    np.testing.assert_allclose(fit.fit_params_kinetics_correlation, cov / np.outer(sd, sd), rtol=1e-5)
+
+
+def test_dissociation_lower_bound_respects_amplitude_limits():
+    """The projected amplitude can be below one fifth of the retained maximum."""
+    t = np.arange(8) / 100
+    signal = np.r_[np.zeros(7), 1.]
+    fit = KineticsFitter([t], [t], [0.1], [t], [signal])
+    fit.fit_one_site_dissociation()
+    assert fit.params == pytest.approx([1e-7, 0.2], rel=1e-6, abs=0)
+    np.testing.assert_allclose(fit.signal_disso_fit[0], 0.2 * np.exp(-1e-7 * t))
+
+
+def test_dissociation_lower_bound_in_leave_one_out():
+    """Only the fold that leaves the flat response alone should hit the bound."""
+    t = np.arange(5) / 10
+    signals = [np.exp(-0.3 * t), np.ones_like(t)]
+    fit = KineticsFitter([t] * 2, [t] * 2, [0.1, 1.], [t] * 2, signals)
+    fit.fit_one_site_dissociation(calc_loo=True)
+    assert fit.low_bounds[0] < fit.k_off < 0.3
+    assert fit.k_off_loo == pytest.approx([fit.low_bounds[0], 0.3], rel=1e-5, abs=0)
 
 
 @pytest.mark.parametrize('model', ['association', 'dissociation', 'mass_transport',

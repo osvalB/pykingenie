@@ -49,4 +49,5 @@ nbsphinx_codecell_lexer = 'python'
 
 
 def setup(app):
+    """Register the project stylesheet for the Sphinx HTML build."""
     app.add_css_file('custom.css')

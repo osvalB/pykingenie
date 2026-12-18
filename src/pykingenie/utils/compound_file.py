@@ -93,6 +93,7 @@ def _read_compound_bytes(data):
     n_sectors = (len(data) - sector_size) // sector_size if len(data) > sector_size else 0
 
     def sector(index):
+        """Read a regular sector after checking its index against the file size."""
         if index > _MAX_REGULAR or index >= n_sectors + 1:
             raise ValueError(f"Sector {index} is outside the file.")
         start = (index + 1) * sector_size
@@ -124,6 +125,7 @@ def _read_compound_bytes(data):
         return sectors
 
     def read_chain(start, size=None):
+        """Join the sectors in a FAT chain and optionally trim the result to a byte count."""
         content = b''.join(sector(s) for s in chain(start, fat, len(fat)))
         return content if size is None else content[:size]
 
@@ -152,6 +154,7 @@ def _read_compound_bytes(data):
         mini_fat = list(struct.unpack(f'<{len(raw) // 4}I', raw))
 
     def read_stream(entry):
+        """Read a regular or mini stream and verify that it contains its declared byte count."""
         if entry['size'] == 0:
             return b''
         if entry['size'] < mini_cutoff:
@@ -167,6 +170,7 @@ def _read_compound_bytes(data):
     streams, visited = {}, set()
 
     def walk(index, prefix):
+        """Traverse the directory tree and collect stream contents by storage path."""
         pending = [index]
         while pending:
             i = pending.pop()

@@ -457,8 +457,10 @@ def _one_site_traces(continuous):
 @pytest.mark.parametrize('shared_smax', [True, False])
 @pytest.mark.parametrize('fixed_t0', [True, False])
 @pytest.mark.parametrize('fixed', [None, 'Kd', 'koff'])
+@pytest.mark.parametrize('phase_switches', [None, ((204., 3.), None, (204., 3.))])
+@pytest.mark.parametrize('fit_start', [False, True])
 def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, shared_smax,
-                                                    fixed_t0, fixed):
+                                                    fixed_t0, fixed, phase_switches, fit_start):
     # This test is AI generated.
     import pykingenie.utils.fitting_surface as fs
 
@@ -472,10 +474,14 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
     monkeypatch.setattr(fs, 'curve_fit_log_scale', capture)
 
     assoc_y, assoc_t, concs, disso_y, disso_t = _one_site_traces(continuous)
+    if phase_switches is not None:
+        # Leave both sides of the recorded switch unobserved.
+        disso_t = [time + 6 if switch is not None else time for time, switch in zip(disso_t, phase_switches)]
     smax_idx = [0, 0, 0]
     n_smax = 1 if shared_smax else 3
     p = ([] if fixed == 'Kd' else [0.12]) + ([] if fixed == 'koff' else [0.012])
-    p += [] if fixed_t0 else [0.5]
+    # Central differences require a smooth point away from the onset clamp.
+    p += [] if fixed_t0 else [0.2]
     p += [1.8 + 0.1 * k for k in range(n_smax)]
     low = [x / 10 if x > 0 else -5 for x in p]
     high = [x * 10 for x in p]
@@ -484,8 +490,21 @@ def test_one_site_assoc_and_disso_analytic_jacobian(monkeypatch, continuous, sha
         assoc_y, assoc_t, concs, disso_y, disso_t, p, low, high,
         smax_idx=smax_idx, shared_smax=shared_smax, fixed_t0=fixed_t0,
         fixed_Kd=fixed == 'Kd', Kd_value=0.1,
-        fixed_koff=fixed == 'koff', koff_value=0.01)
+        fixed_koff=fixed == 'koff', koff_value=0.01,
+        phase_switches=phase_switches, fit_initial_state_at=(0,) if fit_start else None,
+        association_delays=(0.5, 0, 0) if phase_switches and not fit_start else None)
 
+    if fit_start:
+        p += [0.27]
+    if not fixed_t0 and phase_switches and not fit_start:
+        # At the kink, use the derivative from the clamped side (later onset).
+        column = 2 - int(fixed is not None)
+        onset = p.copy()
+        onset[column] = 0.5
+        later = onset.copy()
+        later[column] += 1e-7
+        assert captured['f'](1, *later)[0] == captured['f'](1, *onset)[0]
+        assert captured['jac'](1, *onset)[0, column] == 0.
     analytic = captured['jac'](1, *p)
     numeric = _numeric_jacobian(captured['f'], p)
     np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)

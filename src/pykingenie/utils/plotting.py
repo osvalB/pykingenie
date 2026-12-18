@@ -6,7 +6,11 @@ import pandas as pd
 import plotly.graph_objs as go
 from plotly.subplots import make_subplots
 
+from .fit_results import _validate_plotted_fits
 from .processing import (
+    _has_kinetic_phase,
+    _kinetic_group_names,
+    _kinetic_trace_groups,
     subset_data,
     sample_type_to_letter,
     combine_sequences,
@@ -14,9 +18,22 @@ from .processing import (
 )
 
 
-from .math  import median_filter
+from .math import median_filter
+from .signal_surface import (
+    steady_state_one_site,
+    steady_state_two_site,
+    steady_state_two_site_cooperative,
+    steady_state_two_site_heterogeneous_ligand,
+)
 
 PLOT_TICKS_LENGTH_CST = 8
+
+_STEADY_STATE_MODELS = (
+    (steady_state_two_site_heterogeneous_ligand, ('Rmax', 'Kd1 [µM]', 'Kd2 [µM]', 'fraction_site1')),
+    (steady_state_two_site_cooperative, ('Rmax_PL', 'Rmax_LPL', 'Kd [µM]', 'sigma')),
+    (steady_state_two_site, ('Rmax_PL', 'Rmax_LPL', 'Kd [µM]')),
+    (steady_state_one_site, ('Smax', 'Kd [µM]')),
+)
 
 __all__ = [
     'config_fig',
@@ -300,6 +317,61 @@ def plot_traces_all(pyKinetics, legends_df,
 
     return subplot_fig
 
+
+def _steady_state_plot_model(fit, group):
+    """Select a group's saved model, inferring it only for fits without a steady-state key."""
+    table = getattr(fit, 'fit_params_ss', None)
+    if not isinstance(table, pd.DataFrame) or group >= len(table) or not table.columns.is_unique:
+        return None
+
+    # Steady-state fit keys match the signal function names. A cooperative fit
+    # missing sigma must never fall through to the independent two-site model.
+    key = getattr(fit, 'fit_model', None)
+    has_key = isinstance(key, str) and key.startswith('steady_state_')
+    row = table.iloc[group]
+    for model, columns in _STEADY_STATE_MODELS:
+        if has_key and key != model.__name__:
+            continue
+        if all(column in row for column in columns):
+            try:
+                parameters = row[list(columns)].to_numpy(dtype=float, na_value=np.nan)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if np.isfinite(parameters).all():
+                return model, parameters
+            break
+    return None
+
+
+def _steady_state_fit_line(fit, group, concentrations, predictions):
+    """Draw a smooth model only if it reproduces this group's saved predictions."""
+    positive = np.isfinite(concentrations) & (concentrations > 0)
+    predicted = positive & np.isfinite(predictions)
+    doses, saved = concentrations[predicted], predictions[predicted]
+    order = np.argsort(doses)
+    fallback = doses[order], saved[order]
+    if not doses.size:
+        return fallback
+
+    visible = concentrations[positive]
+    low, high = visible.min(), visible.max()
+    selected = _steady_state_plot_model(fit, group)
+    if selected is None or low == high:
+        return fallback
+
+    model, parameters = selected
+    try:
+        with np.errstate(divide='raise', invalid='raise', over='raise'):
+            # A fixed absolute tolerance could hide a mismatch at low signal scales.
+            if not np.allclose(model(doses, *parameters), saved, rtol=1e-7, atol=0):
+                return fallback
+            grid = np.geomspace(low, high, 128)
+            response = model(grid, *parameters)
+    except (ValueError, FloatingPointError):
+        return fallback
+    return (grid, response) if np.isfinite(response).all() else fallback
+
+
 def plot_steady_state(pyKinetics,
                       plot_width=30,
                       plot_height=20,
@@ -310,13 +382,17 @@ def plot_steady_state(pyKinetics,
                       marker_size=5,
                       line_width=2,
                       plot_fit=False):
-    """
-    Plot steady-state data for a KineticsAnalyzer experiment.
+    """Plot steady-state data for a KineticsAnalyzer experiment.
+
+    A gray × marks each observation excluded from the steady-state fit,
+    even when the fitted line is hidden. The line evaluates the saved model
+    on a separate concentration grid when it agrees with the saved predictions.
+    Otherwise the line connects finite predictions at positive concentrations.
 
     Parameters
     ----------
     pyKinetics : KineticsAnalyzer
-        The KineticsAnalyzer instance containing the experiment data.
+        Analyzer with steady-state observations prepared for each fitting.
     plot_width : int, optional
         Width of the plot. Default is 30.
     plot_height : int, optional
@@ -339,35 +415,50 @@ def plot_steady_state(pyKinetics,
     Returns
     -------
     go.Figure
-        A Plotly figure containing steady-state plots.
+        Steady-state subplots with observations, exclusion markers, and
+        fitted curves when enabled and available.
     """
 
+    # Even without a fitted line, the exclusion markers use saved predictions.
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     pyKinetics_fittings = pyKinetics.fittings.values()
 
-    # Create individual figures and collect traces
-    fig_lst        = []
-    subplot_titles = []
-    for fit in pyKinetics_fittings:
+    # The analyzer keys identify panels even if the fitter has no group labels.
+    fig_lst = []
+    subplot_titles = [str(sample) for sample in pyKinetics.fittings]
+    excluded_legend_shown = False
+    for sample, fit in zip(subplot_titles, pyKinetics_fittings, strict=True):
         fig = go.Figure()
         yFit  = fit.signal_ss_fit
-        names = fit.names
-        # Remove the string after the last underscore
-        selected_name = names[0]
-        selected_name = "_".join(selected_name.split("_")[:-1])
-        subplot_titles.append(selected_name)
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
+        excluded_concentrations = []
+        excluded_signals = []
         for i, x in enumerate(fit.lig_conc_lst_per_id):
             x = np.array(x)
-            y = fit.signal_ss[i]
-            fig.add_trace(go.Scatter(x=x, y=y, mode='markers',
-                                     name=names[i], marker=dict(size=marker_size)))
-            if yFit is not None and plot_fit:
-                x_fit = np.array(x)
-                y_fit = np.array(yFit[i])
-                idx = np.argsort(x_fit)
-                fig.add_trace(go.Scatter(x=x_fit[idx], y=y_fit[idx], mode='lines',
-                                         name=names[i],
-                                         line=dict(color='black', width=line_width),
-                                         showlegend=False))
+            y = np.asarray(fit.signal_ss[i])
+            y_fit = np.asarray(yFit[i]) if yFit is not None else None
+            # The fitter stores NaN predictions at the excluded observations.
+            excluded = np.isnan(y_fit) if y_fit is not None else np.zeros(x.shape, dtype=bool)
+            if (~excluded).any():
+                fig.add_trace(go.Scatter(x=x[~excluded], y=y[~excluded], mode='markers',
+                                         name=names[i], marker=dict(size=marker_size)))
+            excluded_concentrations.extend(x[excluded])
+            excluded_signals.extend(y[excluded])
+            if y_fit is not None and plot_fit:
+                fit_x, fit_y = _steady_state_fit_line(fit, i, x, y_fit)
+                if fit_x.size > 1 and fit_x[0] < fit_x[-1]:
+                    fig.add_trace(go.Scatter(x=fit_x, y=fit_y, mode='lines',
+                                             name=names[i],
+                                             line=dict(color='black', width=line_width),
+                                             showlegend=False))
+        if excluded_concentrations:
+            fig.add_trace(go.Scatter(
+                x=excluded_concentrations, y=excluded_signals, mode='markers',
+                name='Excluded (not at equilibrium)', legendgroup='steady_state_excluded',
+                showlegend=not excluded_legend_shown,
+                marker=dict(symbol='x', color='#666666', size=marker_size * 1.4),
+            ))
+            excluded_legend_shown = True
         fig_lst.append(fig)
 
     n_plots = len(fig_lst)
@@ -450,7 +541,10 @@ def plot_association_dissociation(
     rolling_window=0.1,
     vertical_spacing=0.08):
     """
-    Plot association and dissociation traces for a KineticsAnalyzer experiment.
+    Plot association traces and any recorded dissociation phases for each sample.
+
+    For a time-limited dissociation fit, the observations span the entire
+    phase and the fitted line uses the prediction times within the limit.
 
     Parameters
     ----------
@@ -489,6 +583,7 @@ def plot_association_dissociation(
         A Plotly figure containing association-dissociation traces.
     """
 
+    _validate_plotted_fits(pyKinetics.fittings)
     pyKinetics_fittings = pyKinetics.fittings.values()
 
     lig_conc_lst = pyKinetics.get_experiment_properties('lig_conc_lst', fittings=True)
@@ -497,7 +592,8 @@ def plot_association_dissociation(
     min_lig = np.min(all_lig_conc)
     max_lig = np.max(all_lig_conc)
 
-    n_subplots = sum(len(fit.lig_conc_lst_per_id) for fit in pyKinetics_fittings) if split_by_smax_id else len(pyKinetics_fittings)
+    groups_by_sample = {sample: _kinetic_trace_groups(fit) for sample, fit in pyKinetics.fittings.items()}
+    n_subplots = sum(map(len, groups_by_sample.values())) if split_by_smax_id else len(pyKinetics_fittings)
 
     # Set number of rows: 2 if less than 8 plots, else 3
     nrows = 2 if n_subplots < 9 else 3
@@ -512,21 +608,11 @@ def plot_association_dissociation(
 
     # Obtain the subplot titles
     subplot_titles = []
-    for fit in pyKinetics_fittings:
-
-        names = fit.names
-        # Remove the string after the last underscore
-
-        # Add one title per fitting dataset, that shares the same thermodynamic parameters.
-        if not split_by_smax_id:
-
-            selected_name = names[0]
-            selected_name = "_".join(selected_name.split("_")[:-1])
-            subplot_titles.append(selected_name)
-        
-        # Add one title per fitting dataset, that shares both the thermodynamic parameters and the smax_id. 
+    for sample, fit in pyKinetics.fittings.items():
+        if split_by_smax_id:
+            subplot_titles.extend(_kinetic_group_names(sample, fit, groups_by_sample[sample]))
         else:
-            subplot_titles += names
+            subplot_titles.append(str(sample))
 
     fig = make_subplots(
         rows=nrows, 
@@ -538,9 +624,8 @@ def plot_association_dissociation(
 
     subplot_idx = 0
 
-    for fit in pyKinetics_fittings:
+    for sample, fit in pyKinetics.fittings.items():
 
-        lig_conc = fit.lig_conc_lst_per_id
         fitted_curves_assoc = fit.signal_assoc_fit
         fitted_curves_disso = fit.signal_disso_fit
         time_assoc = fit.time_assoc_lst
@@ -548,9 +633,8 @@ def plot_association_dissociation(
         raw_curves_assoc = fit.assoc_lst
         raw_curves_disso = fit.disso_lst
 
-        fc_counter = 0
-        for i, l in enumerate(lig_conc):
-            n_traces = len(l)
+        for i, group in enumerate(groups_by_sample[sample]):
+            n_traces = len(group)
             max_points_per_trace = np.ceil(max_points_per_plot / n_traces).astype(int)
 
             row = row_col_info[subplot_idx][0]
@@ -559,8 +643,7 @@ def plot_association_dissociation(
             if split_by_smax_id:
                 subplot_idx += 1
 
-            for j in range(n_traces):
-                l_conc = l[j]
+            for fc_counter, l_conc in group:
                 color = get_colors_from_numeric_values([l_conc], min_lig, max_lig)[0]
 
                 # Association
@@ -593,10 +676,12 @@ def plot_association_dissociation(
                         row=row, col=col
                     )
 
-                # Dissociation
+                # Association-only experiments have no dissociation samples.
+                if not _has_kinetic_phase(time_disso, raw_curves_disso, fc_counter):
+                    continue
                 x_disso = np.array(time_disso[fc_counter])
                 y_disso = np.array(raw_curves_disso[fc_counter])
-                if smooth_curves_fit:
+                if smooth_curves_fit and x_disso.size > 1:
                     y_disso = median_filter(y_disso, x_disso, rolling_window)
                 x_disso = subset_data(x_disso, max_points_per_trace)
                 y_disso = subset_data(y_disso, max_points_per_trace)
@@ -610,19 +695,21 @@ def plot_association_dissociation(
                     ),
                     row=row, col=col
                 )
-                if fitted_curves_disso:
+                if (fitted_curves_disso and fitted_curves_disso[fc_counter] is not None
+                        and np.isfinite(fitted_curves_disso[fc_counter]).any()):
+                    fit_times = getattr(fit, 'time_disso_lst_subset', time_disso)
+                    x_fit_disso = subset_data(np.asarray(fit_times[fc_counter]), max_points_per_trace)
                     y_fit_disso = np.array(fitted_curves_disso[fc_counter])
                     y_fit_disso = subset_data(y_fit_disso, max_points_per_trace)
                     fig.add_trace(
                         go.Scatter(
-                            x=x_disso, y=y_fit_disso, mode='lines',
+                            x=x_fit_disso, y=y_fit_disso, mode='lines',
                             line=dict(width=line_width, color='black'),
                             name=f'Disso fit {i+1} {l_conc:.2g}',
                             showlegend=False
                         ),
                         row=row, col=col
                     )
-                fc_counter += 1
 
         # If not splitting by smax_id, we only increment the subplot index once
         if not split_by_smax_id:

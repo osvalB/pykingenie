@@ -3,6 +3,7 @@
 import re
 import math
 import itertools
+import warnings
 from pathlib import Path
 from os import PathLike
 
@@ -11,6 +12,7 @@ import pandas as pd
 
 import matplotlib.colors as mcolors
 
+from .observations import phase_edges, phase_origin
 from .palettes import set1_colors, set3_colors, VIRIDIS
 
 __all__ = [
@@ -198,6 +200,11 @@ def guess_experiment_type(files):
 
     return 'surface'
 
+def _wash_end(times, i):
+    """An absent or wholly untimed wash cannot establish carryover."""
+    return phase_edges(times[i])[1] if times is not None and i < len(times) else None
+
+
 def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     """
     Detect which association steps come directly after a dissociation step.
@@ -222,17 +229,68 @@ def detect_time_list_continuos(assoc_time_lst, disso_time_lst, tolerance=3):
     continuos = []
 
     for i, element in enumerate(assoc_time_lst):
-
-        if i == 0:
-
-            continuos.append(element[0] < tolerance)
-
-        else:
-
-            prev_time = disso_time_lst[i-1][-1]
-            continuos.append(element[0] < prev_time+tolerance)
+        start = phase_origin(element)
+        previous = 0.0 if i == 0 else _wash_end(disso_time_lst, i - 1)
+        continuos.append(previous is not None and start < previous + tolerance)
 
     return continuos
+
+
+def association_state_flags(assoc_times, disso_times, cycle_id=None, *, cycle_transitions=None):
+    """Identify associations starting empty and those continuing a prior step.
+
+    Parameters
+    ----------
+    assoc_times, disso_times : sequence of array_like
+        Acquisition times for each association and dissociation, in trace order.
+    cycle_id : sequence, optional
+        Consecutive injections share a cycle ID. None marks an independent
+        injection. Without IDs, use the historical timing rules.
+    cycle_transitions : sequence, optional
+        One entry per trace. A (dissociation tail, association head) pair
+        confirms adjacency to the preceding trace in the same cycle. With
+        None, use the timing heuristic for that transition.
+
+    Returns
+    -------
+    starts_empty, chained : numpy.ndarray
+        Boolean flags for starting from zero and for carrying the preceding
+        dissociation's state. A trace with neither flag needs a model-specific
+        initial state.
+    """
+    continuous = np.asarray(detect_time_list_continuos(assoc_times, disso_times), dtype=bool)
+    if cycle_id is None:
+        if cycle_transitions is not None:
+            raise ValueError("cycle_id is required with recorded transitions.")
+        starts = np.asarray([i == 0 or phase_origin(time) < 2 for i, time in enumerate(assoc_times)],
+                            dtype=bool)
+        return continuous & starts, continuous & ~starts
+
+    if len(cycle_id) != len(assoc_times):
+        raise ValueError("cycle_id must have one entry per association trace.")
+
+    seen = set()
+    starts = np.empty(len(cycle_id), dtype=bool)
+    previous = None
+    for index, current in enumerate(cycle_id):
+        starts[index] = current is None or current != previous
+        if starts[index] and current is not None:
+            if current in seen:
+                raise ValueError("Injections with the same cycle_id must be consecutive.")
+            seen.add(current)
+        previous = current
+    if cycle_transitions is not None:
+        if len(cycle_transitions) != len(cycle_id):
+            raise ValueError("cycle_transitions must have one entry per association trace.")
+        recorded = np.asarray([transition is not None for transition in cycle_transitions])
+        if np.any(recorded & starts):
+            raise ValueError("Recorded transitions require a preceding trace in the same cycle.")
+        # A recorded transition identifies adjacent injections, but cannot
+        # recover the duration of a wash that was never measured.
+        for i in np.flatnonzero(recorded):
+            continuous[i] = _wash_end(disso_times, i - 1) is not None
+    return starts, continuous & ~starts
+
 
 def find_loading_column(df, step_number):
     """
@@ -305,6 +363,64 @@ def expand_parameter_list(parameter_lst, id_list):
 
     expanded_parameters = [parameter_lst[i] for i in id_list]
     return expanded_parameters
+
+
+def _has_kinetic_phase(times, signals, index):
+    """Skip missing phases and warn if recorded samples cannot be paired."""
+    for values in (times, signals):
+        if values is None or index >= len(values) or values[index] is None:
+            return False
+
+    time_shape = np.shape(times[index])
+    signal_shape = np.shape(signals[index])
+    if 0 in time_shape or 0 in signal_shape:
+        return False
+    if len(time_shape) != 1 or time_shape != signal_shape:
+        warnings.warn(
+            f"Trace {index + 1} has unpaired time and response samples "
+            f"(shapes {time_shape} and {signal_shape}). Skipping this phase.",
+            UserWarning, stacklevel=2,
+        )
+        return False
+    return True
+
+
+def _kinetic_phase_arrays(times, signals, index):
+    """Return paired samples for QC, keeping a missing phase at its original index."""
+    if not _has_kinetic_phase(times, signals, index):
+        return np.empty(0), np.empty(0)
+    return np.asarray(times[index], dtype=float), np.asarray(signals[index], dtype=float)
+
+
+def _kinetic_trace_groups(fit):
+    """Pair original trace indices with their doses in each Smax group.
+
+    A fitter stores signals, predictions and times in acquisition order.
+    Smax groups can be interleaved and doses can repeat within a group.
+    """
+    ids = getattr(fit, "smax_id", None)
+    doses = getattr(fit, "lig_conc_lst", None)
+    if ids is None:
+        # Grouped-only plotting inputs store their curves contiguously.
+        indices = itertools.count()
+        return [[(next(indices), c) for c in group] for group in fit.lig_conc_lst_per_id]
+
+    # KineticsFitter numbers groups from zero in order of first appearance.
+    groups = [[] for _ in set(ids)]
+    for index, group_id in enumerate(ids):
+        group = groups[group_id]
+        dose = doses[index] if doses is not None else fit.lig_conc_lst_per_id[group_id][len(group)]
+        group.append((index, dose))
+    return groups
+
+
+def _kinetic_group_names(sample, fit, groups):
+    """Use panel names from the analyzer or generate one per Smax group."""
+    names = getattr(fit, "names", None)
+    if names is not None and len(names) == len(groups):
+        return names
+    return [f"{sample}_id_{i}" for i in range(len(groups))]
+
 
 def combine_sequences(seq1, seq2):
     """

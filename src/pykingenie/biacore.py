@@ -117,10 +117,12 @@ def _cycle_date(events):
 
 
 def _ole_date_to_iso(date):
+    """Convert an OLE day count to an ISO timestamp, preserving a missing date as None."""
     return (_OLE_EPOCH + timedelta(days=date)).isoformat(timespec='seconds') if date is not None else None
 
 
 def _injection_type(label):
+    """Map an injection label to a step type, falling back to a generic injection."""
     label = label.lower()
     for word, step_type in _INJECTION_TYPES:
         if word in label:
@@ -396,6 +398,7 @@ class BiacoreExperiment(SurfaceBasedExperiment):
 
         rows, columns, types, ids, concs, labels = [], [], [], [], [], []
         def rack_order(item):
+            """Sort wells by numeric rack, row letter and numeric column."""
             rack, row, column = item[1][0].groups()
             return int(rack), row, int(column)
 

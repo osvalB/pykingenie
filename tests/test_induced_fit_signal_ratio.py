@@ -8,7 +8,9 @@ import pytest
 from scipy.integrate import solve_ivp
 
 from pykingenie.fitter_surface import KineticsFitter
+from pykingenie.main import KineticsAnalyzer
 from pykingenie.utils.fitting_surface import fit_induced_fit_sites_assoc_and_disso
+from pykingenie.utils.math import get_desired_rss, get_rss
 from pykingenie.utils.signal_surface import (
     solve_induced_fit_association,
     solve_induced_fit_dissociation,
@@ -164,6 +166,22 @@ def test_fitter_custom_ratio_bounds_excluding_one():
     assert fitter.signal_ratio == pytest.approx(3.0, rel=0.02)
     np.testing.assert_allclose([fitter.k_on, fitter.k_off, fitter.k_c, fitter.k_rev],
                                RATES, rtol=0.05)
+
+
+def test_submission_warns_only_for_active_fitted_ratio():
+    fitter = _noisy_fitter(1.8)
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fitter, 'sample')
+    assert analyzer.submit_kinetics_fitting(
+        fitting_model='one_to_one_if', shared_smax=True, fit_signal_ratio=True,
+        compute_k_obs=False, force=True,
+    ) == ([fitter], [])
+    verdict = analyzer.postfit_qc_results['sample']
+    assert verdict['flag'] == 'warn'
+    assert 'signal ratio' in verdict['reasons'][0]
+
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=False)
+    assert not any('signal ratio' in reason for reason in analyzer.classify_kinetics_fits()['sample']['reasons'])
 
 
 def test_global_fit_with_ratio_and_fitted_t0():
@@ -329,6 +347,19 @@ def test_single_cycle_fitter_recovers_signal_ratio(ratio, seed):
     assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
 
 
+@pytest.mark.parametrize("seed", [0, 14, 40])
+def test_single_cycle_fit_with_ratio_bounds_excluding_one(seed):
+    """The first converged start can pin the ratio and overestimate k_rev."""
+    fitter = _single_cycle_fitter(1.8, seed)
+    fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=True,
+                                          signal_ratio_bounds=(1.6, 2.0))
+
+    assert (fitter.low_bounds[4], fitter.high_bounds[4]) == (1.6, 2.0)
+    assert fitter.signal_ratio == pytest.approx(1.8, rel=0.02)
+    np.testing.assert_allclose(fitter.params[:4], RATES, rtol=0.05)
+    assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
+
+
 def test_single_cycle_fitter_exact_without_noise():
     fitter = _single_cycle_fitter(2.0, seed=0, noise=0.0)
     fitter.fit_one_site_if_assoc_and_disso(shared_smax=True, fit_signal_ratio=True)
@@ -355,3 +386,99 @@ def test_signal_columns_from_the_states():
     np.testing.assert_array_equal(columns[:, 1], es_complex)
     np.testing.assert_array_equal(columns[:, 2], states[:, 1])
     np.testing.assert_array_equal(columns[:, 0], es_complex + 2.0 * states[:, 1])
+
+
+
+@pytest.mark.parametrize("fit_ratio", [False, True], ids=["equal-signals", "fitted-signal-ratio"])
+def test_induced_fit_ci95_endpoints_refit_to_the_masked_rss_threshold(fit_ratio):
+    ratio = 1.8 if fit_ratio else 1.0
+    smax_values = None if fit_ratio else [4.0, 4.5, 5.0, 5.5, 6.0]
+    fitter = _noisy_fitter(ratio, smax_values=smax_values)
+    fitter.trim_time = 8
+    fitter.fit_one_site_if_assoc_and_disso(
+        shared_smax=fit_ratio, fit_signal_ratio=fit_ratio, signal_ratio_bounds=(-0.3, 3.0),
+    )
+    analyzer = KineticsAnalyzer()
+    analyzer.fittings["induced fit"] = fitter
+
+    analyzer.calculate_asymmetric_error()
+
+    ci = fitter.fit_params_kinetics_ci95
+    labels = ["k_on [1/(s*µM)]", "k_off [1/s]", "k_c [1/s]", "k_rev [1/s]"]
+    if fit_ratio:
+        labels.append("Signal ratio (AL/ALint)")
+    assert ci["Parameter"].tolist() == labels
+    fit_key = "one_site_if_variable_signal" if fit_ratio else "one_site_if_assoc_and_disso"
+    assert fitter.fit_results[fit_key]["fit_params_kinetics_ci95"].equals(ci)
+
+    masks = fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst)
+
+    def retained_points(assoc, disso):
+        return np.concatenate(
+            [trace[mask] for trace, mask in zip(assoc, masks["assoc_mask_lst"])]
+            + [trace[mask] for trace, mask in zip(disso, masks["disso_mask_lst"])]
+        )
+
+    observed = retained_points(fitter.assoc_lst, fitter.disso_lst)
+    fitted = retained_points(fitter.signal_assoc_fit, fitter.signal_disso_fit)
+    target = get_desired_rss(observed, fitted, observed.size, len(fitter.params))
+    bounds = (np.asarray(fitter.low_bounds), np.asarray(fitter.high_bounds))
+    data = (fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+            fitter.disso_lst, fitter.time_disso_lst)
+
+    for index in range(len(labels)):
+        lower, upper = ci.loc[index, ["95% CI lower", "95% CI upper"]]
+        assert bounds[0][index] <= lower < fitter.params[index] < upper <= bounds[1][index]
+        free = np.arange(len(fitter.params)) != index
+        for value in (lower, upper):
+            if index == 4:
+                options = {"fit_signal_ratio": False, "signal_ratio_value": value}
+            else:
+                name = ("kon1", "koff1", "kon2", "koff2")[index]
+                options = {"fit_signal_ratio": fit_ratio, f"fixed_{name}": True, f"{name}_value": value}
+            _, _, assoc, disso = fit_induced_fit_sites_assoc_and_disso(
+                *data, fitter.params[free], bounds[0][free], bounds[1][free],
+                smax_idx=fitter.smax_id, shared_smax=fit_ratio, **masks, **options,
+            )
+            assert get_rss(observed, retained_points(assoc, disso)) == pytest.approx(target, rel=1e-6)
+
+    if fit_ratio:
+        fitter.high_bounds[4] = (fitter.signal_ratio + ci.loc[4, "95% CI upper"]) / 2
+
+        fitter.calculate_ci95()
+
+        restricted = fitter.fit_params_kinetics_ci95
+        assert restricted.loc[4, ["95% CI lower", "95% CI upper"]].isna().all()
+
+
+
+def test_induced_fit_ci95_is_unavailable_with_a_pinned_amplitude():
+    fitter = _noisy_fitter(1.8)
+    fitter.trim_time = 8
+    fitter.fit_one_site_if_assoc_and_disso(
+        shared_smax=True, fit_signal_ratio=True, signal_ratio_bounds=(-0.3, 3.0),
+    )
+
+    upper = np.asarray(fitter.high_bounds).copy()
+    upper[-1] = 2.0
+    params, _, assoc, disso = fit_induced_fit_sites_assoc_and_disso(
+        fitter.assoc_lst, fitter.time_assoc_lst, fitter.lig_conc_lst,
+        fitter.disso_lst, fitter.time_disso_lst,
+        np.minimum(fitter.params, upper), fitter.low_bounds, upper,
+        smax_idx=fitter.smax_id, shared_smax=True, fit_signal_ratio=True,
+        **fitter._fit_masks(fitter.time_assoc_lst, fitter.time_disso_lst),
+    )
+    assert params[-1] == pytest.approx(upper[-1])
+    fitter.params = params.copy()
+    fitter.Smax = params[-1:]
+    fitter.signal_assoc_fit = assoc
+    fitter.signal_disso_fit = disso
+    fitter.high_bounds = upper.copy()
+
+    fitter.calculate_ci95()
+
+    ci = fitter.fit_params_kinetics_ci95
+    assert ci["Parameter"].tolist() == ["k_on [1/(s*µM)]", "k_off [1/s]", "k_c [1/s]", "k_rev [1/s]", "Signal ratio (AL/ALint)"]
+    assert ci[["95% CI lower", "95% CI upper"]].isna().all().all()
+    np.testing.assert_equal(fitter.params, params)
+    np.testing.assert_equal(fitter.high_bounds, upper)

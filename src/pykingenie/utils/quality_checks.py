@@ -1,8 +1,315 @@
 """Quality checks of the measured and fitted sensorgrams of a KineticsFitter."""
 
+from math import isclose
+
 import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
+
+from .processing import _kinetic_phase_arrays
+from ..qc import _DEFAULT_PREFIT_QC
+from .observations import observed_mask, observed_pairs, phase_origin
+
+
+def _variability_flag(value, warn, fail):
+    """Allow for roundoff at the two inclusive thresholds."""
+    if value >= fail or isclose(value, fail, rel_tol=1e-14):
+        return 'fail'
+    if value >= warn or isclose(value, warn, rel_tol=1e-14):
+        return 'warn'
+    return 'pass'
+
+
+def _posterror_result(parameters):
+    """Only primary failures can fail the overall check."""
+    primary = parameters.loc[parameters['Role'] == 'primary', 'Flag']
+    if not primary.isin(['pass', 'warn', 'fail']).any():
+        overall = 'not_evaluated'
+    elif primary.eq('fail').any():
+        overall = 'fail'
+    elif parameters['Flag'].isin(['warn', 'fail']).any():
+        overall = 'warn'
+    else:
+        overall = 'pass'
+    reasons = [f'{label}: {reason}' for label, reason in zip(parameters['Parameter'], parameters['Reason'])
+               if pd.notna(reason)]
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters}
+
+
+_LOO_TRACE_COLUMNS = ['Trace', 'Injection_concentration_micromolar', 'Cycle_ID', 'Smax_ID']
+
+
+def _loo_applicable(fit):
+    """Omitting a fitted curve must leave at least one other fitted curve."""
+    if fit.model == 'one_site_dissociation' and 'S0' in fit.fit_params_kinetics:
+        # Fully trimmed traces have no fitted amplitude and no omission.
+        return fit.fit_params_kinetics['S0'].count() > 1
+    return bool(fit._loo_omissions())
+
+
+def _single_curve_loo(columns, omissions=None):
+    """Preserve each check's table schema when there is nothing to omit."""
+    result = {'flag': 'not_evaluated', 'reasons': ['LOO requires at least two fitted curves.'],
+              'parameters': pd.DataFrame(columns=columns)}
+    if omissions is not None:
+        result['omissions'] = omissions
+    return result
+
+
+def loo_coverage(fit, config):
+    """Score finite, informative estimates over eligible LOO omissions."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'Eligible refits',
+               'Coverage (%)', 'Flag', 'Reason']
+    metadata = [*_LOO_TRACE_COLUMNS, 'Status', 'Reason']
+    empty = pd.DataFrame(columns=['Parameter', *metadata])
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, empty)
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns), 'omissions': empty}
+
+    rows, omissions = [], []
+    for label, role, value, total, missing in fit._loo_coverage_inputs():
+        valid = total - len(missing)
+        coverage = 100 * valid / total if total else np.nan
+        if not total:
+            flag, reason = 'warn', 'No eligible omissions.'
+        elif valid < 2:
+            flag, reason = 'fail', 'Fewer than two valid refits.'
+        elif coverage > config.loo_coverage_pass:
+            flag, reason = 'pass', None
+        else:
+            flag = 'fail' if coverage < config.loo_coverage_fail else 'warn'
+            reason = f'LOO coverage is {valid}/{total} ({coverage:.4g}%).'
+        rows.append([label, role, value, valid, total, coverage, flag, reason])
+        if not missing.empty:
+            omissions.append(missing.reindex(columns=metadata).assign(Parameter=label))
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.concat(omissions, ignore_index=True)[empty.columns] if omissions else empty
+    return result
+
+
+def loo_robustness(fit, config):
+    """Score LOO CV per parameter and limit secondary contributions to warnings."""
+    columns = ['Parameter', 'Role', 'Full fit', 'Valid refits', 'LOO mean', 'LOO SD',
+               'CV (%)', 'Flag', 'Reason']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns)
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.columns.empty:
+        return {'flag': 'not_evaluated', 'reasons': ['No LOO details available.'],
+                'parameters': pd.DataFrame(columns=columns)}
+
+    rows = []
+    for label, role, value, (count, mean, sd) in fit._loo_cv_inputs():
+        cv, flag, reason = np.nan, 'not_evaluated', None
+        if count < 2:
+            reason = 'Fewer than two informative refits.'
+        elif not np.isfinite(mean) or mean == 0 or not np.isfinite(sd):
+            reason = 'CV requires a finite nonzero mean and finite SD.'
+        else:
+            cv = 100 * (sd / abs(mean))
+            flag = _variability_flag(cv, config.loo_cv_warn, config.loo_cv_fail)
+            if flag != 'pass':
+                reason = f'{role.capitalize()} parameter LOO CV is {cv:.4g}% ({flag}).'
+        rows.append([label, role, value, count, mean, sd, cv, flag, reason])
+    return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+def _influence_flag(fold, role, config):
+    """Keep both thresholds in the warning range despite ratio roundoff."""
+    warn, fail = config.loo_influence_warn, config.loo_influence_fail
+    if fold < warn and not isclose(fold, warn, rel_tol=1e-15):
+        return 'pass'
+    if role == 'primary' and fold > fail and not isclose(fold, fail, rel_tol=1e-15):
+        return 'fail'
+    return 'warn'
+
+
+def loo_influence(fit, config):
+    """Identify the largest symmetric fold change for each fitted rate or affinity."""
+    base = ['Parameter', 'Role', 'Full fit']
+    comparison = ['LOO estimate', *_LOO_TRACE_COLUMNS]
+    columns = [*base, 'Usable refits', 'Max fold change', *comparison, 'Flag', 'Reason']
+    omission_columns = [*base, 'Fold change', *comparison, 'Flag']
+    if not _loo_applicable(fit):
+        return _single_curve_loo(columns, pd.DataFrame(columns=omission_columns))
+    details = getattr(fit, 'df_fit_loo_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No LOO omissions available.'],
+                'parameters': pd.DataFrame(columns=columns),
+                'omissions': pd.DataFrame(columns=omission_columns)}
+
+    rows, omissions = [], []
+    traces = details.reindex(columns=_LOO_TRACE_COLUMNS)
+    for label, role, value, valid in fit._loo_parameter_refits():
+        usable = valid & (details[label] > 0)
+        valid_full_fit = np.isfinite(value) and value > 0
+        if not valid_full_fit or not usable.any():
+            reason = ('No positive, finite, informative LOO estimates.' if valid_full_fit
+                      else 'Full fit must be positive and finite.')
+            rows.append([label, role, value, 0, np.nan, *([None] * len(comparison)), 'warn', reason])
+            continue
+
+        estimates = details.loc[usable, label].to_numpy(dtype=float)
+        with np.errstate(over='ignore'):
+            folds = np.maximum(estimates, value) / np.minimum(estimates, value)
+        metadata = traces.loc[usable].itertuples(index=False, name=None)
+        comparisons = [
+            [fold, estimate, *trace, _influence_flag(fold, role, config)]
+            for fold, estimate, trace in zip(folds, estimates, metadata)
+        ]
+        omissions.extend([label, role, value, *refit] for refit in comparisons)
+
+        # Report the first maximum in the summary and keep ties in the detail table.
+        fold, *refit, flag = comparisons[np.argmax(folds)]
+        reason = None if flag == 'pass' else f'Maximum LOO change is {fold:.4g}-fold ({flag}).'
+        rows.append([label, role, value, len(folds), fold, *refit, flag, reason])
+
+    result = _posterror_result(pd.DataFrame(rows, columns=columns))
+    result['omissions'] = pd.DataFrame(omissions, columns=omission_columns)
+    return result
+
+
+def _rss_interval(estimate, lower, upper, lower_status, upper_status, warn, fail):
+    """Check endpoint status, containment of the saved estimate and fold width."""
+    statuses = {'lower': lower_status, 'upper': upper_status}
+    for status, flag, reason in (
+        ('target_not_reached', 'fail', 'RSS target not reached'),
+        ('nuisance_bound', 'warn', 'Nuisance parameter reached a bound'),
+    ):
+        sides = [side for side, outcome in statuses.items() if outcome == status]
+        if sides:
+            return np.nan, flag, f"{reason} ({' and '.join(sides)})."
+
+    unresolved = [f'{side} {status}' for side, status in statuses.items() if status != 'resolved']
+    if unresolved:
+        return np.nan, 'warn', 'Unresolved RSS profile: ' + ', '.join(unresolved) + '.'
+    if not 0 < lower <= upper < np.inf:
+        return np.nan, 'warn', 'Width requires positive, finite, ordered limits.'
+
+    width = upper / lower
+    if not np.isfinite(estimate) or estimate <= 0:
+        return width, 'fail', 'The saved estimate must be positive and finite.'
+    # Independent optimizations can differ by roundoff at either endpoint.
+    if ((estimate < lower and not isclose(estimate, lower, rel_tol=1e-6))
+            or (estimate > upper and not isclose(estimate, upper, rel_tol=1e-6))):
+        return width, 'fail', 'The 95% RSS interval excludes the saved estimate.'
+
+    flag = _variability_flag(width, warn, fail)
+    reason = None if flag == 'pass' else f'95% interval spans {width:.4g}-fold ({flag}).'
+    return width, flag, reason
+
+
+def rss_precision(fit, config):
+    """Score the saved profile for each eligible kinetic or steady-state parameter."""
+    endpoints = ['95% CI lower', '95% CI upper', 'Lower status', 'Upper status']
+    columns = ['Parameter', 'Role', 'Full fit', *endpoints, 'Width (fold)', 'Flag', 'Reason']
+    details = getattr(fit, 'df_fit_ci95_details', None)
+    if details is None or details.empty:
+        return {'flag': 'warn', 'reasons': ['No RSS profile details available.'],
+                'parameters': pd.DataFrame(columns=columns)}
+
+    # Joint 1:1 fits share their model name with mass transport.
+    one_to_one = fit.model in ('steady_state_one_site', 'one_site_association', 'one_site_dissociation') or (
+        fit.model == 'one_site_association_and_dissociation' and not fit.fit_ktr)
+    limits = config.rss_width_limits(one_to_one=one_to_one)
+
+    # Match by label because group order and excluded parameters vary by model.
+    profiles = details.set_index('Parameter')
+    rows = []
+    for label, role, value in fit._posterror_parameters(rss=True):
+        if label in profiles.index:
+            lower, upper, left, right = profiles.loc[label, endpoints]
+        else:
+            lower, upper, left, right = np.nan, np.nan, 'not_evaluated', 'not_evaluated'
+        width, flag, reason = _rss_interval(value, lower, upper, left, right, *limits)
+        if label in profiles.index and flag != 'fail':
+            profile = profiles.loc[label]
+            regions = profile.get('95% CI regions')
+            error = profile.get('Region error')
+            if isinstance(error, str):
+                flag, reason = 'warn', f'Unresolved RSS regions. {error}'
+            elif isinstance(regions, tuple) and len(regions) > 1:
+                if not any(lo * (1 - 1e-6) <= value <= hi * (1 + 1e-6) for lo, hi in regions):
+                    flag, reason = 'fail', 'The 95% RSS regions exclude the saved estimate.'
+                else:
+                    flag = 'warn'
+                    reason = f'The 95% RSS profile has {len(regions)} disconnected regions.'
+        rows.append([label, role, value, lower, upper, left, right, width, flag, reason])
+    return _posterror_result(pd.DataFrame(rows, columns=columns))
+
+
+_POSTERROR_COLUMNS = {
+    'loo_robustness': 'LOO CV',
+    'loo_coverage': 'LOO coverage',
+    'loo_influence': 'LOO influence',
+    'rss_precision': 'RSS precision',
+}
+
+
+def _combined_flag(flags, role='primary'):
+    """Ignore unscored cells and cap secondary failures at a warning."""
+    flags = set(flags)
+    if 'fail' in flags:
+        return 'fail' if role == 'primary' else 'warn'
+    if 'warn' in flags:
+        return 'warn'
+    return 'pass' if 'pass' in flags else 'not_evaluated'
+
+
+def posterror_summary(fit, config):
+    """Combine only methods recorded for this fit, keeping raw check results intact."""
+    checks = {}
+    # An empty table records an attempted calculation. Older fits may have
+    # summaries but lack the per-omission or per-endpoint diagnostics.
+    has_loo = fit.fit_params_kinetics is not None and _loo_applicable(fit) and any(
+        getattr(fit, name, None) is not None for name in ('df_fit_loo_details', 'df_fit_loo'))
+    has_rss = (getattr(fit, 'df_fit_ci95_details', None) is not None
+               or getattr(fit, 'fit_params_kinetics_ci95', None) is not None
+               or (fit.fit_params_ss is not None and any(str(c).endswith('_min95') for c in fit.fit_params_ss)))
+    if has_loo:
+        checks['loo_robustness'] = loo_robustness(fit, config)
+        checks['loo_coverage'] = loo_coverage(fit, config)
+        checks['loo_influence'] = loo_influence(fit, config)
+    if has_rss:
+        checks['rss_precision'] = rss_precision(fit, config)
+
+    rows, reasons = {}, []
+    columns = list(_POSTERROR_COLUMNS.values())
+    for key, check in checks.items():
+        column = _POSTERROR_COLUMNS[key]
+        table = check['parameters']
+        if table.empty:
+            reasons.extend(f'{column}: {reason}' for reason in check['reasons'])
+            continue
+        fields = table[['Parameter', 'Role', 'Full fit', 'Flag', 'Reason']]
+        if key == 'rss_precision':
+            aliases = fit._rss_summary_labels(has_loo=has_loo)
+            if aliases:
+                # Keep the raw profile in affinity order. Only relabel the summary.
+                fields = fields.assign(Parameter=fields['Parameter'].replace(aliases))
+                if not rows:
+                    # No LOO rows established the order, even for some older saves.
+                    order = [label for label, _, _ in fit._posterror_parameters()]
+                    fields = fields.set_index('Parameter', drop=False).loc[order]
+        for label, role, value, flag, reason in fields.itertuples(index=False, name=None):
+            if label not in rows:
+                rows[label] = {'Parameter': label, 'Role': role, 'Full fit': value,
+                               **dict.fromkeys(columns, 'not_evaluated')}
+            rows[label][column] = flag
+            if pd.notna(reason):
+                reasons.append(f'{column}: {label}: {reason}')
+
+    for row in rows.values():
+        row['Flag'] = _combined_flag((row[column] for column in columns), row['Role'])
+    parameters = pd.DataFrame(rows.values(), columns=['Parameter', 'Role', 'Full fit', *columns, 'Flag'])
+    overall = _combined_flag(check['flag'] for check in checks.values())
+    if not checks:
+        reasons.append('No LOO or RSS results available.')
+    return {'flag': overall, 'reasons': reasons, 'parameters': parameters, 'checks': checks}
 
 
 def successive_noise(signal):
@@ -28,9 +335,45 @@ def successive_noise(signal):
     return float(median_abs_deviation(np.diff(signal), scale='normal') / np.sqrt(2))
 
 
-def _one_second_noise(time, signal):
-    """Estimate noise from pairs of observed samples roughly one second apart."""
-    target = time + 1.0
+# Added with AI assistance.
+def _in_time_window(fraction, window):
+    """Identify samples inside an inclusive elapsed-time window.
+
+    Parameters
+    ----------
+    fraction : numpy.ndarray
+        Elapsed phase-time fraction for each sample.
+    window : tuple of float
+        Start and end fractions of the window.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask with one entry per sample.
+    """
+    start, end = window
+    return (fraction >= start) & (fraction <= end)
+
+
+def _lagged_noise(time, signal, lag_seconds, tolerance_seconds):
+    """Estimate point noise from pairs of observations separated by a target lag.
+
+    Parameters
+    ----------
+    time, signal : numpy.ndarray
+        Increasing sample times in seconds and their corresponding responses.
+    lag_seconds : float
+        Target time separation between paired observations.
+    tolerance_seconds : float
+        Maximum absolute deviation from that separation.
+
+    Returns
+    -------
+    float or None
+        Estimated point noise in response units, or None with fewer than ten
+        matched pairs.
+    """
+    target = time + lag_seconds
     right = np.searchsorted(time, target)
     starts = np.flatnonzero(right < len(time))
     right = right[starts]
@@ -38,24 +381,42 @@ def _one_second_noise(time, signal):
     prefer_left = ((left > starts)
                    & (np.abs(time[left] - target[starts]) < np.abs(time[right] - target[starts])))
     ends = np.where(prefer_left, left, right)
-    matched = np.abs(time[ends] - target[starts]) <= 0.25
+    matched = np.abs(time[ends] - target[starts]) <= tolerance_seconds
     if np.count_nonzero(matched) < 10:
         return None
     differences = signal[ends[matched]] - signal[starts[matched]]
     return float(median_abs_deviation(differences, scale='normal') / np.sqrt(2))
 
 
-def has_weak_association(fit, min_signal_to_noise):
+def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFIT_QC):
     """Check whether every association at the highest positive dose lacks a measurable rise.
 
-    The rise is the median over 75–95% of the association time minus the median of
+    The rise is the median in the configured late window minus the median of
     the first five samples of that injection. Use the larger of successive-point
-    noise and noise from samples about one second apart in the 5–95% time window.
-    Match observed samples within 0.25 seconds of the target lag. With fewer
-    than ten pairs, use successive-point noise alone. One sufficiently strong
+    noise and lagged noise in the configured noise window. With fewer than ten
+    lagged pairs, use successive-point noise alone. One sufficiently strong
     replicate at the highest dose clears the check. An unusable trace at that
     dose leaves the dataset unevaluated by this check.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface traces and analyte concentrations to check.
+    min_signal_to_noise : float, optional
+        Minimum rise divided by noise for a replicate to clear the check.
+        Omit to use the configuration threshold.
+    config : PreFitQCConfig, optional
+        Settings for the signal-to-noise threshold, time windows, and lagged
+        noise estimate. Defaults to the standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when every evaluable highest-dose replicate has a weak rise.
+        False if one replicate clears the threshold or the dose is unevaluable.
     """
+    if min_signal_to_noise is None:
+        min_signal_to_noise = config.weak_association_min_signal_to_noise
     concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
     positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
     if not len(positive):
@@ -67,18 +428,20 @@ def has_weak_association(fit, min_signal_to_noise):
             continue
         time = np.asarray(time, dtype=float)
         response = np.asarray(response, dtype=float)
-        if time.ndim != 1 or response.shape != time.shape or len(time) < 10:
-            return False
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 10 or not (np.diff(time) > 0).all():
             return False
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        late = (fraction >= 0.75) & (fraction <= 0.95)
+        late = _in_time_window(fraction, config.weak_association_rise_window)
         if np.count_nonzero(late) < 3:
             return False
         rise = np.median(response[late]) - np.median(response[:5])
-        interior = (fraction >= 0.05) & (fraction <= 0.95)
-        lagged_noise = _one_second_noise(time[interior], response[interior])
+        interior = _in_time_window(fraction, config.weak_association_noise_window)
+        lagged_noise = _lagged_noise(
+            time[interior], response[interior], config.weak_association_noise_lag_seconds,
+            config.weak_association_noise_lag_tolerance_seconds,
+        )
         noise = successive_noise(response)
         if lagged_noise is not None:
             noise = max(noise, lagged_noise)
@@ -203,13 +566,10 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
           'not_evaluated' if an endpoint is missing or not finite, or if the jump is
           above the relative cutoff and the noise could not be estimated.
     """
-    n = len(fit.assoc_lst)
-    time_disso_lst = [[]] * n if fit.disso_lst is None else fit.time_disso_lst
-    disso_lst = [[]] * n if fit.disso_lst is None else fit.disso_lst
-
     rows = []
-    for i, steps in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst, time_disso_lst, disso_lst)):
-        time_assoc, assoc, time_disso, disso = [np.asarray(x, dtype=float) for x in steps]
+    for i in range(len(fit.assoc_lst)):
+        time_assoc, assoc = _kinetic_phase_arrays(fit.time_assoc_lst, fit.assoc_lst, i)
+        time_disso, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         end = assoc[-1] if len(assoc) else np.nan
         start = disso[0] if len(disso) else np.nan
         jump = abs(start - end)
@@ -264,13 +624,13 @@ def _response_span(time, signal, trim_time):
     Returns
     -------
     float
-        Response span, in signal units. NaN if fewer than 3 points were fitted or if
-        the signal contains NaN.
+        Response span, in signal units. NaN if fewer than 3 finite pairs were fitted.
     """
-    response = signal[time - time[0] >= trim_time]
+    response = signal[observed_mask(time, signal, trim_time)]
     if len(response) < 3:
         return np.nan
-    return float(np.percentile(np.abs(response - np.median(signal[:3])), 95))
+    baseline = np.median(signal[observed_mask(time, signal)][:3])
+    return float(np.percentile(np.abs(response - baseline), 95))
 
 
 def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise):
@@ -321,8 +681,10 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
           the error, the response span or the noise is not available.
         - Reason: why the step was not scored, missing for the scored steps.
     """
+    disso_times = getattr(fit, 'time_disso_lst_subset', fit.time_disso_lst)
+    disso_signals = getattr(fit, 'disso_lst_subset', fit.disso_lst)
     steps = [('Association', fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
-             ('Dissociation', fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit)]
+             ('Dissociation', disso_times, disso_signals, fit.signal_disso_fit)]
     spans = [_response_span(np.asarray(t, dtype=float), np.asarray(y, dtype=float), fit.trim_time)
              for t, y in zip(fit.time_assoc_lst, fit.assoc_lst)]
 
@@ -331,10 +693,11 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
         if fits is None:
             continue
         for i, (time, signal, fitted) in enumerate(zip(times, signals, fits)):
-            # A dissociation fit with a time limit only predicts the first points
+            # Score only the observation range covered by the predictions.
             time = np.asarray(time, dtype=float)[:len(fitted)]
-            residuals = np.asarray(signal, dtype=float)[:len(fitted)] - fitted
-            residuals = residuals[time - time[0] >= fit.trim_time]
+            observed = np.asarray(signal, dtype=float)[:len(fitted)]
+            keep = observed_mask(time, observed, fit.trim_time)
+            residuals = observed[keep] - np.asarray(fitted)[keep]
 
             span = spans[i]
             rmse = percent = np.nan
@@ -422,41 +785,36 @@ def points_before(reached):
 
 
 # Added with AI assistance.
-def dissociation_dose_order(fit):
-    """
-    Compare the early dissociation of the highest concentration with a lower one.
+def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
+    """Compare the early dissociation of the highest concentration with a lower one.
 
-    The lower one is the highest concentration that is at most half of the highest one.
-    Only multi-cycle data are compared. The time of each curve is counted from its first
-    dissociation point. Both concentrations are compared on a uniform time grid over the first
-    half of the time they share. With replicates of a concentration, the median of their
-    signals is used at each time.
-
-    In 1:1 binding the highest concentration has at least the signal per unit of Smax of
-    the lower one, so with the same Smax it is never lower. The 12% margin lets each
-    concentration come from a sensor with a different Smax: a sensor with up to 12% less
-    Smax does not warn, even when both concentrations are saturated.
+    Only multi-cycle data are compared. The lower dose is selected by the configured
+    minimum concentration ratio. Rebase each curve to its first dissociation point
+    and compare the two responses on a uniform grid over the configured fraction of
+    the shared duration. With replicates, take the median response at each time.
+    The response tolerance allows for different Smax values between sensors.
 
     Parameters
     ----------
     fit : KineticsFitter
         Surface fitting with the curves to check. It does not need to be fitted.
+    config : PreFitQCConfig, optional
+        Settings for dose spacing, the comparison window, and response
+        tolerance. Defaults to the standard pre-fit settings.
 
     Returns
     -------
     dict
         With the keys:
 
-        - 'flag': 'warn' if the signal of the highest concentration is lower than the signal of
-          the other one, by more than 12% of it, in the median over the compared time. 'pass' if
-          it is not. 'not_evaluated' if the data are single-cycle or have no dissociation, if no
-          positive concentration is at most half of the highest one, or if one of the two has no
-          usable curve (at least two points, all of them finite, with increasing times).
+        - 'flag': 'warn' if the median difference exceeds the allowed deficit,
+          'pass' otherwise, or 'not_evaluated' when single-cycle, lacking a qualifying
+          lower dose, or missing usable dissociation at either comparison dose.
         - 'highest_concentration_micromolar': highest analyte concentration, in µM.
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
         - 'window_end_seconds': end of the compared time, in seconds.
         - 'median_response_difference': median over the compared time of the signal of the
-          highest concentration minus the signal of the other one, without the 12% margin.
+          highest concentration minus the signal of the other one, before applying the tolerance.
 
         Values that were not calculated are None.
     """
@@ -476,7 +834,7 @@ def dissociation_dose_order(fit):
         return result
     higher = doses[-1]
     result['highest_concentration_micromolar'] = float(higher)
-    lower_doses = doses[doses <= higher / 2]
+    lower_doses = doses[:-1][doses[:-1] <= higher / config.dose_order_min_concentration_ratio]
     if len(lower_doses) == 0:
         return result
     lower = lower_doses[-1]
@@ -487,32 +845,30 @@ def dissociation_dose_order(fit):
         if dose not in traces:
             continue
         time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        if time.ndim != 1 or time.shape != response.shape or len(time) < 2:
-            continue
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 2 or not (np.diff(time) > 0).all():
             continue
         traces[dose].append((time - time[0], response))
     if not all(traces.values()):
         return result
 
     all_times = [time for group in traces.values() for time, _ in group]
-    window_end = min(time[-1] for time in all_times) / 2
+    window_end = min(time[-1] for time in all_times) * config.dose_order_window_fraction
     npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
     grid = np.linspace(0, window_end, max(2, npoints))
     lower_response, higher_response = [
         np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
         for dose in (lower, higher)
     ]
-    comparison_limit = lower_response - 0.12 * np.abs(lower_response)
+    comparison_limit = lower_response - config.dose_order_response_tolerance * np.abs(lower_response)
     inverted = np.median(higher_response - comparison_limit) < 0
     result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))
     return result
 
 
-def dissociation_decays(fit, min_points, min_signal_to_noise):
-    """
-    Measure how many points each curve takes to lose half of its signal, and flag it.
+def dissociation_decays(fit, min_points, min_signal_to_noise, config=_DEFAULT_PREFIT_QC):
+    """Measure how many points each curve takes to lose half of its signal, and flag it.
 
     The signal lost is the difference between the end of the association and the end
     of the dissociation. Using the association means that a signal that is gone before
@@ -526,6 +882,9 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
         Dissociation points a curve must keep above half of the signal lost.
     min_signal_to_noise : float
         Curves that lose less than this multiple of the noise are not evaluated.
+    config : PreFitQCConfig, optional
+        Settings for the minimum decay and the slow-phase exception. Defaults
+        to the standard pre-fit settings.
 
     Returns
     -------
@@ -541,17 +900,25 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
           the signal lost, for two points in a row. Points left out by trim_time count
           as part of the dissociation. NaN if it never falls or was not evaluated.
         - Flag: 'warn' if there are fewer than min_points points above half and the
-          curve loses at least half of the association end, unless a slow phase is left
-          (after 4 * min_points points, the curve still loses at least 10% of the
-          association end). 'pass' otherwise, and 'not_evaluated' if the signal lost is
-          too small compared with the noise, or if there are fewer than 10 dissociation
-          points.
+          loss reaches the configured fraction of the association end, unless enough
+          slow decay remains after 4 * min_points points. 'pass' otherwise, and
+          'not_evaluated' if the loss is too small compared with the noise or there
+          are fewer than 10 dissociation points.
     """
+    slow_loss = config.fast_dissociation_slow_phase_loss_fraction
+    slow_loss_divisor = 1 / slow_loss if slow_loss else np.inf
     rows = []
-    if fit.disso_lst is not None:
-        for i, (conc, assoc, disso) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst, fit.disso_lst)):
-            assoc, disso = np.asarray(assoc, dtype=float), np.asarray(disso, dtype=float)
+    if fit.disso_lst is not None and len(fit.disso_lst):
+        # Include missing curves so a lower dose cannot stand in for the highest dose.
+        for i, (conc, assoc) in enumerate(zip(fit.lig_conc_lst, fit.assoc_lst)):
+            assoc = np.asarray(assoc, dtype=float)
+            _, disso = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
             start, end = np.median(assoc[-5:]), np.nan
+            if len(disso):
+                _, disso = observed_pairs(fit.time_disso_lst[i], disso)
+            if not np.isfinite(assoc).all() or not np.isfinite(fit.time_assoc_lst[i]).all():
+                _, observed = observed_pairs(fit.time_assoc_lst[i], assoc)
+                start = np.median(observed[-5:]) if observed.size else np.nan
             points, flag, noise = np.nan, 'not_evaluated', successive_noise(disso)
             if len(disso) >= 10:
                 end = np.median(disso[-5:])
@@ -559,9 +926,9 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                 if lost > 0 and lost >= min_signal_to_noise * noise:
                     points = points_before(disso < end + lost / 2)
                     # A jump between steps can be most of a small loss, so a small loss never warns
-                    fast = points < min_points and lost >= start / 2
+                    fast = points < min_points and lost >= start * config.fast_dissociation_min_loss_fraction
                     later = disso[4 * min_points:][:5]
-                    slow_phase = len(later) > 0 and np.median(later) - end >= start / 10
+                    slow_phase = len(later) > 0 and np.median(later) - end >= start / slow_loss_divisor
                     flag = 'warn' if fast and not slow_phase else 'pass'
             rows.append((i + 1, conc, start, end, noise, points, flag))
 
@@ -569,62 +936,83 @@ def dissociation_decays(fit, min_points, min_signal_to_noise):
                                        'Noise', 'Points above half', 'Flag'])
 
 
-def has_rising_dissociation(fit, association_checks):
+def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
     """Detect a sustained rise during dissociation before any fitting.
 
     Use the highest concentration in multi-cycle data and the final injection
     in single-cycle data. If several curves share that dose or start time, any
     one can trigger the check. A curve needs an evaluable association and at
-    least three samples in each comparison window. A rise from the 5–20% time
-    window to the 75–95% window must be at least five times dissociation noise
-    and at least 10% of the end-of-association response.
+    least three samples in each comparison window. The rise between windows
+    must meet both the configured noise multiple and the configured fraction
+    of the end-of-association response.
+
+    Parameters
+    ----------
+    fit : KineticsFitter
+        Surface fitting with the measured association and dissociation traces.
+    association_checks : pandas.DataFrame
+        Association diagnostics in trace order. Uses the equilibrium flag,
+        association end response, and, for multi-cycle data, concentration.
+    config : PreFitQCConfig, optional
+        Settings for the comparison windows and minimum rise. Defaults to the
+        standard pre-fit settings.
+
+    Returns
+    -------
+    bool
+        True when any selected, evaluable curve has a sustained rise that
+        meets both thresholds.
     """
     if fit.time_disso_lst is None or fit.disso_lst is None:
         return False
 
     if fit.is_single_cycle:
-        starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
-        if not np.isfinite(starts).any():
-            return False
-        selected = starts == np.max(starts[np.isfinite(starts)])
+        cycle_id = getattr(fit, 'cycle_id', None)
+        if cycle_id is None:
+            starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
+            if not np.isfinite(starts).any():
+                return False
+            selected = starts == np.max(starts[np.isfinite(starts)])
+        else:
+            last_by_cycle = {cycle: i for i, cycle in enumerate(cycle_id) if cycle is not None}
+            selected = np.isin(np.arange(len(cycle_id)), list(last_by_cycle.values()))
     else:
         doses = association_checks['Concentration [µM]']
         selected = doses == doses.max()
 
     evaluable = selected & (association_checks['Equilibrium flag'] != 'not_evaluated')
     for i in np.flatnonzero(evaluable):
-        time = np.asarray(fit.time_disso_lst[i], dtype=float)
-        signal = np.asarray(fit.disso_lst[i], dtype=float)
+        time, signal = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
         if time.ndim != 1 or time.shape != signal.shape or len(time) < 6:
             continue
-        if not (np.isfinite(time).all() and np.isfinite(signal).all() and (np.diff(time) > 0).all()):
+        time, signal = observed_pairs(time, signal)
+        if len(time) < 6 or not (np.diff(time) > 0).all():
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        early = signal[(fraction >= 0.05) & (fraction <= 0.20)]
-        late = signal[(fraction >= 0.75) & (fraction <= 0.95)]
+        early = signal[_in_time_window(fraction, config.rising_dissociation_early_window)]
+        late = signal[_in_time_window(fraction, config.rising_dissociation_late_window)]
         if len(early) < 3 or len(late) < 3:
             continue
 
         rise = np.median(late) - np.median(early)
         end = association_checks['Association end'].iloc[i]
-        if rise >= 5 * successive_noise(signal) and rise >= 0.10 * end:
+        min_rise = config.rising_dissociation_response_fraction * end
+        if rise >= min_rise and rise >= config.rising_dissociation_noise_multiplier * successive_noise(signal):
             return True
 
     return False
 
 
-def dissociation_baseline_flags(fit):
+def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):
     """Flag late dissociation that falls clearly below its baseline.
 
     Use the highest dose in multi-cycle data and the final injection per cycle
-    in single-cycle data. The late dissociation is the median of the 75–95% time
-    window, and it needs at least three points. A drop counts when it is at least
-    ten times the dissociation noise and at least 10% of the association end of
-    the same curve, measured from that baseline (the median of its last five
-    association points). The 10% keeps a small drift in very clean data from
-    counting. A drop below a recorded baseline fails. A drop below a provisional
-    reference warns.
+    in single-cycle data. The late dissociation is the median of the configured
+    window, which needs at least three points. A drop must meet both the noise
+    multiple and the fraction of the association end measured from baseline.
+    A drop below a recorded baseline fails. A drop below a provisional reference
+    warns.
 
     Parameters
     ----------
@@ -633,6 +1021,9 @@ def dissociation_baseline_flags(fit):
         ``dissociation_baselines`` attribute with one entry per curve: None, or
         a (baseline, recorded) pair where recorded is True for a recorded
         baseline and False for a provisional reference.
+    config : PreFitQCConfig, optional
+        Settings for the late window and the two minimum-drop thresholds.
+        Defaults to the standard pre-fit settings.
 
     Returns
     -------
@@ -653,22 +1044,22 @@ def dissociation_baseline_flags(fit):
         if reference is None or (not fit.is_single_cycle and dose != highest):
             continue
         time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        if time.ndim != 1 or time.shape != response.shape or len(time) < 4:
-            continue
-        if not (np.isfinite(time).all() and np.isfinite(response).all() and (np.diff(time) > 0).all()):
+        time, response = observed_pairs(time, response)
+        if len(time) < 4 or not (np.diff(time) > 0).all():
             continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
-        late = response[(fraction >= 0.75) & (fraction <= 0.95)]
+        late = response[_in_time_window(fraction, config.below_baseline_window)]
         if len(late) < 3:
             continue
         baseline, recorded = reference
         if not np.isfinite(baseline):
             continue
         drop = baseline - np.median(late)
-        assoc = np.asarray(assoc, dtype=float)
+        _, assoc = observed_pairs(fit.time_assoc_lst[i], assoc)
         height = np.median(assoc[-5:]) - baseline if len(assoc) else np.nan
-        if drop > 0 and drop >= 10 * successive_noise(response) and drop >= 0.10 * height:
+        min_drop = config.below_baseline_response_fraction * height
+        if drop > 0 and drop >= min_drop and drop >= config.below_baseline_noise_multiplier * successive_noise(response):
             flags[i] = 'fail' if recorded else 'warn'
         elif recorded:
             flags[i] = 'pass'
@@ -701,6 +1092,9 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
 
         - Curve: number of the curve, from 1.
         - Concentration [µM]: analyte concentration of the curve.
+        - Valid association points: distinct positive elapsed times with finite
+          responses after trimming.
+        - Untrimmed association points: the same count before kinetic trimming.
         - Association end: median of the last 5 association points.
         - Association noise: noise of the association points.
         - Normalised slope: absolute normalised slope at the end of the association. NaN if
@@ -718,14 +1112,18 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
     """
     rows = []
     for i, (conc, time, assoc) in enumerate(zip(fit.lig_conc_lst, fit.time_assoc_lst, fit.assoc_lst)):
-        time, assoc = np.asarray(time, dtype=float), np.asarray(assoc, dtype=float)
+        time, assoc = observed_pairs(time, assoc)
+        elapsed = time - phase_origin(fit.time_assoc_lst[i]) if time.size else time
+        positive = np.unique(elapsed[elapsed > 0])
+        count = np.count_nonzero(positive >= fit.trim_time)
         end = noise = slope = error = points = np.nan
         flag = 'not_evaluated'
         if len(assoc) >= 10:
             end, noise = np.median(assoc[-5:]), successive_noise(assoc)
-            if end > 0 and end >= min_signal_to_noise * noise:
-                n = max(len(assoc) // 5, 3)
-                last, scale = time[-n:], (time[-1] - time[0]) / end
+            n = max(len(assoc) // 5, 3)
+            last = time[-n:]
+            if end > 0 and end >= min_signal_to_noise * noise and np.ptp(last) > 0:
+                scale = (time[-1] - time[0]) / end
                 slope = abs(np.polyfit(last, assoc[-n:], 1)[0]) * scale
                 error = noise / (np.std(last) * np.sqrt(n)) * scale
                 flag = 'warn' if slope - error > max_slope else 'pass'
@@ -733,11 +1131,12 @@ def association_equilibria(fit, min_signal_to_noise, max_slope):
                 start = assoc[0] if fit.is_single_cycle else 0.0
                 if end - start >= min_signal_to_noise * noise:
                     points = points_before(assoc > (start + end) / 2)
-        rows.append((i + 1, conc, end, noise, slope, error, points, flag))
+        rows.append((i + 1, conc, end, noise, slope, error, points, flag, count, positive.size))
 
     return pd.DataFrame(rows, columns=['Curve', 'Concentration [µM]', 'Association end', 'Association noise',
                                        'Normalised slope', 'Slope error', 'Points to half',
-                                       'Equilibrium flag'])
+                                       'Equilibrium flag', 'Valid association points',
+                                       'Untrimmed association points'])
 
 
 

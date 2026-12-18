@@ -12,6 +12,10 @@ from .utils.fit_results import (
 )
 
 
+class _StaleFitError(ValueError):
+    """A fit no longer matches its observations and must not be auto-saved."""
+
+
 def _same_fit_argument(left, right):
     """Compare scalar or array-valued fit arguments without ambiguous truth values."""
     try:
@@ -21,6 +25,7 @@ def _same_fit_argument(left, right):
 
 
 def _matching_fit_settings(settings, arguments):
+    """Check that every requested argument matches the corresponding saved setting."""
     return all(name in settings and _same_fit_argument(settings[name], value)
                for name, value in arguments.items())
 
@@ -32,10 +37,12 @@ def store_fit_result(model, **variants):
     options are recorded in the snapshot's ``fit_settings`` dictionary.
     """
     def decorate(method):
+        """Bind the fit method signature so snapshots include default argument values."""
         method_signature = signature(method)
 
         @wraps(method)
         def wrapped(self, *args, **kwargs):
+            """Archive a successful top-level fit and restore the previous state on failure."""
             if self._fit_in_progress:
                 return method(self, *args, **kwargs)
 
@@ -51,13 +58,14 @@ def store_fit_result(model, **variants):
             self._fit_in_progress = True
             try:
                 self._clear_active_fit_state()
-                value = method(self, *args, **kwargs)
+                # Let nested initializers distinguish their seed from the requested fit.
                 self.fit_model = key
+                value = method(self, *args, **kwargs)
                 self.fit_settings = copy.deepcopy(settings)
                 self.fit_data_fingerprint = data_fingerprint
                 if self.params is not None:
                     self.fit_parameter_count = int(np.size(self.params))
-                self._store_parameter_bounds()
+                self._finalize_fit()
                 if not hasattr(self, 'model'):
                     self.model = key
                 self.active_fit_result = key
@@ -78,6 +86,7 @@ def update_fit_result(method):
     """Keep the active snapshot current after optional diagnostics are added."""
     @wraps(method)
     def wrapped(self, *args, **kwargs):
+        """Validate the active fit before computing diagnostics and save the updated result."""
         if not self._fit_in_progress and self.active_fit_result is not None:
             self.validate_fit_result()
         value = method(self, *args, **kwargs)
@@ -104,25 +113,25 @@ class KineticsFitterGeneral:
     )
     _fit_output_attributes = (
         'model', 'fit_model', 'fit_settings', 'signal_ss_fit', 'signal_assoc_fit',
-        'fit_data_fingerprint', 'fit_parameter_count',
+        'fit_data_fingerprint', 'fit_parameter_count', '_one_site_traces',
         'signal_disso_fit', 'fit_params_kinetics', 'fit_params_ss',
         'fit_params_kinetics_correlation', 'fit_params_ss_correlation',
         'fit_params_kinetics_bounds', 'fit_params_ss_bounds',
-        'fit_params_kinetics_error', 'fit_params_kinetics_ci95',
+        'fit_params_kinetics_error', 'fit_params_kinetics_ci95', 'df_fit_ci95_details',
         'fitted_params_boundaries', 'params', 'p0', 'low_bounds', 'high_bounds',
-        'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev',
+        'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c', 'k_rev', 'k_a2', 'k_d2',
         'Smax', 'fraction_site1', 'signal_ratio', 'shared_smax', 'fixed_t0',
         'fit_ktr', 'fit_sigma', 'fit_signal_ratio', 'smax_param_start',
         'disso_lst_subset', 'time_disso_lst_subset',
         'heterogeneous_ligand_grid_search', 'best_Kd1_grid', 'best_Kd2_grid',
         'k_obs', 'k_obs_per_prot', 'k_obs_1', 'k_obs_2',
         'k_obs_1_err', 'k_obs_2_err', 'k_obs_1_per_prot', 'k_obs_2_per_prot',
-        'df_fit_loo', 'ktr_loo_means', 'ktr_loo_stds',
+        'df_fit_loo', 'df_fit_loo_details', 'ktr_loo', 'ktr_loo_means', 'ktr_loo_stds',
     ) + tuple(
         f'{name}_loo{suffix}'
         for name in (
             'Kd', 'Kd1', 'Kd2', 'k_off', 'k_off1', 'k_off2', 'k_on', 'k_c',
-            'k_rev', 'fraction_site1', 'sigma', 'signal_ratio',
+            'k_rev', 'fraction_site1', 'sigma', 'signal_ratio', 'k_a2', 'k_d2',
         )
         for suffix in ('', '_mean', '_std')
     )
@@ -188,26 +197,32 @@ class KineticsFitterGeneral:
         self._fit_in_progress = False
 
     def _capture_fit_state(self):
+        """Copy the available fit outputs and their input context into an independent snapshot."""
         attributes = self._fit_output_attributes + self._fit_context_attributes
         return copy.deepcopy({name: getattr(self, name) for name in attributes
                               if hasattr(self, name)})
 
     def _restore_fit_state(self, state):
+        """Replace current outputs and context with a private copy of the saved state."""
         for name in self._fit_output_attributes + self._fit_context_attributes:
             self.__dict__.pop(name, None)
         self.__dict__.update(copy.deepcopy(state))
 
     def _clear_active_fit_state(self):
+        """Reset fit outputs before fitting a new model while retaining its input context."""
         for name in self._fit_output_attributes:
             self.__dict__.pop(name, None)
         self.clear_fittings()
 
     def _save_active_fit_result(self):
-        # A data edit must allow a fresh fit without resaving stale predictions
-        # under a new data identity. The old snapshot stays bound to its inputs.
-        if (self.active_fit_result is not None and
-                getattr(self, 'fit_data_fingerprint', None) == fitting_data_fingerprint(self)):
+        """Refresh the active snapshot only if its inputs still match the fitted data."""
+        if self.active_fit_result is None:
+            return
+        try:
             self.save_fit_result()
+        except _StaleFitError:
+            # Keep the original snapshot intact and allow a fresh fit or restore.
+            return
 
     def save_fit_result(self, name=None, **fit_arguments):
         """Save an independent snapshot of the active fit and return its key.
@@ -231,8 +246,8 @@ class KineticsFitterGeneral:
         live in memory on this fitter; this does not write a file.
 
         Each distinct argument combination is retained in fit_result_history.
-        Use restore_fit_result(model, **fit_arguments) to select a configuration
-        or restore_fit_result(name) to load an explicitly named version.
+        Use ``restore_fit_result(model, **fit_arguments)`` to select a configuration
+        or ``restore_fit_result(name)`` to load an explicitly named version.
         """
         if self.active_fit_result is None:
             raise ValueError('No active fit result to save. Run a fit first.')
@@ -242,6 +257,15 @@ class KineticsFitterGeneral:
         self.validate_fit_result()
         self._validate_fit_arguments(self.fit_settings, fit_arguments)
         snapshot = self._capture_fit_state()
+        if self.fit_params_ss is not None and self.fit_params_kinetics is None:
+            # Standalone association rates do not belong to the equilibrium model.
+            snapshot.pop('k_obs', None)
+        # The next fit may already have assigned its own exclusions. Only a
+        # newly completed fit can change which curves produced these predictions.
+        if not self._fit_in_progress and self.fit_params_ss is not None:
+            active = self.fit_results.get(self.active_fit_result, {})
+            if 'steady_state_excluded' in active:
+                snapshot['steady_state_excluded'] = copy.deepcopy(active['steady_state_excluded'])
         history = self.fit_result_history.setdefault(self.fit_model, [])
         for i, saved in enumerate(history):
             if _matching_fit_settings(saved['fit_settings'], self.fit_settings):
@@ -254,6 +278,7 @@ class KineticsFitterGeneral:
 
     @staticmethod
     def _validate_fit_arguments(settings, arguments):
+        """Reject unknown arguments and values that differ from the saved fit settings."""
         for name, value in arguments.items():
             if name not in settings:
                 raise TypeError(f'Unknown fit argument: {name!r}')
@@ -286,11 +311,12 @@ class KineticsFitterGeneral:
         return state
 
     def _validate_fit_data(self, state, current_fingerprint=None):
+        """Raise ValueError if the saved fingerprint is absent or differs from the current data."""
         fingerprint = state.get('fit_data_fingerprint')
         if fingerprint is None:
-            raise ValueError('Saved fit has no data fingerprint. Run the fit again before using it.')
+            raise _StaleFitError('Saved fit has no data fingerprint. Run the fit again before using it.')
         if fingerprint != (current_fingerprint or fitting_data_fingerprint(self)):
-            raise ValueError(
+            raise _StaleFitError(
                 'Fitting data have changed since this result was fitted. '
                 'Restore the original traces, times, concentrations, grouping and trimming, or run a new fit.')
 
@@ -306,7 +332,7 @@ class KineticsFitterGeneral:
             if self.active_fit_result is None:
                 raise ValueError('No active fit result to validate. Run a fit first.')
             self._validate_fit_arguments(self.fit_settings, fit_arguments)
-            state = {'fit_data_fingerprint': getattr(self, 'fit_data_fingerprint', None)}
+            state = vars(self)
         else:
             state = self._select_fit_result(name, fit_arguments)
         self._validate_fit_data(state)
@@ -360,8 +386,10 @@ class KineticsFitterGeneral:
         -------
         pandas.DataFrame
             Model, Fit settings, Parameter count, Reduced χ² and BIC columns,
-            indexed by Result. Lower BIC is preferred. Empty archives return
-            an empty table with these columns.
+            indexed by Result. Lower BIC is preferred. Surface fits also include
+            Kd_app in µM at half site occupancy, with one value per fitted Rmax
+            for bivalent analytes and a missing value for dissociation alone.
+            Empty archives return an empty table with the same columns.
 
         Notes
         -----
@@ -405,6 +433,8 @@ class KineticsFitterGeneral:
             })
         columns = ['Result', 'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC']
         comparison = pd.DataFrame(rows, columns=columns).set_index('Result')
+        if 'Kd_app' in self._fit_output_attributes:
+            comparison['Kd_app'] = [copy.deepcopy(state.get('Kd_app')) for _, state in selected]
         return comparison if sort_by is None else comparison.sort_values('BIC', kind='stable')
 
     def clear_fittings(self):
@@ -435,12 +465,17 @@ class KineticsFitterGeneral:
         self.fit_params_ss_bounds = None
         self.fit_params_kinetics_error = None
         self.fit_params_kinetics_ci95 = None
+        self.__dict__.pop('df_fit_ci95_details', None)
         self.fitted_params_boundaries = None
         self.params = None
         self.low_bounds = None
         self.high_bounds = None
 
         return None
+
+    def _finalize_fit(self):
+        """Record derived results before the public fit is saved."""
+        self._store_parameter_bounds()
 
     def _store_parameter_bounds(self):
         """

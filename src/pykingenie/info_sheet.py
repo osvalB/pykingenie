@@ -79,10 +79,12 @@ _SHARED = ("Analyte", "Baseline_start_s", "Baseline_s", "Association_s",
 
 
 def _text(value):
+    """Strip surrounding whitespace and map missing spreadsheet cells to empty strings."""
     return "" if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value).strip()
 
 
 def _seconds(value, column, row):
+    """Parse a finite duration in seconds and identify the source cell on failure."""
     try:
         result = float(_text(value))
     except ValueError as error:
@@ -94,6 +96,7 @@ def _seconds(value, column, row):
 
 
 def _molar_list(value, column, row):
+    """Convert a molar concentration list to micromolar units, returning None for all doses."""
     text = _text(value)
     if text.casefold() in ("", "all"):
         return None
@@ -109,6 +112,7 @@ def _molar_list(value, column, row):
 
 
 def _flag(value):
+    """Read a yes/no cell, preserving a blank entry as an unspecified flag."""
     text = _text(value).casefold()
     return None if not text else text in ("y", "yes", "true", "1")
 

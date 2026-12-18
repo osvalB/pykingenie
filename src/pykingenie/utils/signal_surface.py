@@ -1276,7 +1276,8 @@ def solve_two_site_heterogeneous_ligand_association(
     s2_0 : float, optional
         Initial signal from interaction 2, default is 0.
     t0 : float, optional
-        Initial time offset, default is 0.
+        Onset offset in seconds, default 0. Both populations retain
+        their starting values until onset.
 
     Returns
     -------
@@ -1289,8 +1290,10 @@ def solve_two_site_heterogeneous_ligand_association(
     Rmax1 = Rmax * fraction_site1
     Rmax2 = Rmax * (1 - fraction_site1)
 
-    signal1 = one_site_association_analytical(time, s1_0, Rmax1, koff1, Kd1, a_conc, t0)
-    signal2 = one_site_association_analytical(time, s2_0, Rmax2, koff2, Kd2, a_conc, t0)
+    # Apply the shift once. Before onset both sites retain any SCK carryover.
+    elapsed = np.maximum(time - t0, 0.)
+    signal1 = one_site_association_analytical(elapsed, s1_0, Rmax1, koff1, Kd1, a_conc)
+    signal2 = one_site_association_analytical(elapsed, s2_0, Rmax2, koff2, Kd2, a_conc)
     total_signal = signal1 + signal2
 
     return np.column_stack((total_signal, signal1, signal2))
@@ -1617,16 +1620,16 @@ def solve_two_site_association(time, a_conc, kon, koff, Rmax_PL=0, Rmax_LPL=0, f
     fLPL_0 : float, optional
         Initial fraction of doubly-bound ligand, default is 0.
     t0 : float, optional
-        Time offset; the association starts at time t0 after the first
-        time point, default is 0.
+        Association onset in seconds relative to the first time point.
+        Before onset the initial fractions are retained. A negative offset
+        starts association before the first reading. Defaults to zero.
 
     Returns
     -------
     np.ndarray
         Array with columns [total_signal, signal_PL, signal_LPL].
     """
-    # Edited with AI assistance and reviewed by a human in PR #16: added t0 so a fitted t0 shifts the association.
-    time = time - np.min(time) - t0
+    time = np.maximum(time - np.min(time) - t0, 0.0)
 
     A = differential_matrix_association_two_site(kon, koff, a_conc)
     b = constant_vector_two_site(kon, a_conc)
@@ -1675,16 +1678,16 @@ def solve_two_site_cooperative_association(time, a_conc, kon, koff, sigma, Rmax_
     fLPL_0 : float, optional
         Initial fraction of doubly-bound ligand, default is 0.
     t0 : float, optional
-        Time offset; the association starts at time t0 after the first
-        time point, default is 0.
+        Association onset in seconds relative to the first time point.
+        Before onset the initial fractions are retained. A negative offset
+        starts association before the first reading. Defaults to zero.
 
     Returns
     -------
     np.ndarray
         Array with columns [total_signal, signal_PL, signal_LPL].
     """
-    # Edited with AI assistance and reviewed by a human in PR #16: added t0 so a fitted t0 shifts the association.
-    time = time - np.min(time) - t0
+    time = np.maximum(time - np.min(time) - t0, 0.0)
 
     A = differential_matrix_association_two_site_cooperative(kon, koff, sigma, a_conc)
     b = constant_vector_two_site(kon, a_conc)
@@ -1828,7 +1831,9 @@ def ode_bivalent_analyte(t, x, ka1, kd1, ka2, kd2, a_conc, Rmax):
     ka2 : float
         Association rate constant of the second arm, 1/(signal·s).
     kd2 : float
-        Dissociation rate constant of the second arm, 1/s.
+        Per-arm dissociation rate constant, 1/s. Either arm can detach from
+        AL2, giving a loss term of ``2 * kd2 * x2``. The fitted table reports
+        ``Kd2 = kd2 / ka2`` in signal units.
     a_conc : float
         Analyte concentration, µM (0 during dissociation).
     Rmax : float

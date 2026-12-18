@@ -1,9 +1,12 @@
 """General curve-fitting utilities for exponential signal models."""
 
 import itertools
+import warnings
+
 import numpy as np
 import pandas as pd
-from scipy.optimize import curve_fit
+from scipy.linalg import svd
+from scipy.optimize import OptimizeWarning, curve_fit, least_squares
 
 from .math import (
     single_exponential,
@@ -309,7 +312,65 @@ def expand_low_bound(value, factor=10):
 
     return new_value
 
-def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
+def _curve_fit_with_local_smax(f, xdata, ydata, p0, bounds, *, local_smax, **kwargs):
+    """Bounded, unweighted fit with explicit treatment of unresolved local capacities."""
+    # Edited with AI assistance. Use the same solver as bounded curve_fit so we
+    # can inspect the discarded directions of its final Jacobian without a refit.
+    if local_smax is None:
+        return curve_fit(f, xdata, ydata, p0=p0, bounds=bounds, **kwargs)
+
+    fit, cov, _ = _curve_fit_with_rank(f, xdata, ydata, p0, bounds, local_smax=local_smax, **kwargs)
+    return fit, cov
+
+
+def _curve_fit_with_rank(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
+    """Return a bounded unweighted fit and the Jacobian rank used for its covariance."""
+    y = np.asarray_chkfinite(ydata, dtype=float)
+    if not y.size:
+        raise ValueError("ydata must not be empty")
+    jac = kwargs.pop("jac", "2-point")
+    result = least_squares(
+        lambda p: f(xdata, *p) - y, p0, bounds=bounds,
+        jac=(lambda p: jac(xdata, *p)) if callable(jac) else jac, **kwargs,
+    )
+    if not result.success:
+        raise RuntimeError("Optimal parameters not found: " + result.message)
+
+    cov, rank = _least_squares_covariance_and_rank(result.jac, 2 * result.cost, local_smax=local_smax)
+    return result.x, cov, rank
+
+
+def _least_squares_covariance(jacobian, rss, *, local_smax=None):
+    """Estimate covariance for an unweighted fit at its final parameter values."""
+    cov, _ = _least_squares_covariance_and_rank(jacobian, rss, local_smax=local_smax)
+    return cov
+
+
+def _least_squares_covariance_and_rank(jacobian, rss, *, local_smax=None):
+    """Match curve_fit's pseudoinverse cutoff and residual variance scaling."""
+    m, n = jacobian.shape
+    eps = np.finfo(float).eps
+    _, s, vt = svd(jacobian, full_matrices=False)
+    rank = np.count_nonzero(s > eps * max(m, n) * s[0])
+    kept = vt[:rank]
+    cov = (kept.T / s[:rank]**2) @ kept
+    if m <= n or np.isnan(cov).any():
+        warnings.warn("Covariance of the parameters could not be estimated",
+                      OptimizeWarning, stacklevel=2)
+        return np.full((n, n), np.inf), rank
+    cov *= rss / (m - n)
+
+    # A truncated pseudoinverse can give an unidentifiable Smax nearly zero
+    # variance. Ignore roundoff in the projection onto the discarded subspace.
+    if local_smax is not None and rank < n:
+        lost = np.sum(vt[rank:, local_smax]**2, axis=0) > eps
+        unresolved = np.arange(n)[local_smax][lost]
+        cov[unresolved, :] = np.nan
+        cov[:, unresolved] = np.nan
+    return cov, rank
+
+
+def curve_fit_log_scale(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
     """
     curve_fit with the strictly positive parameters fitted on a log scale.
 
@@ -325,7 +386,7 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     Parameters
     ----------
     f : callable
-        Model function f(xdata, *params), as for scipy.optimize.curve_fit.
+        Model function ``f(xdata, *params)``, as for ``scipy.optimize.curve_fit``.
     xdata : array_like
         Independent variable, passed to f unchanged.
     ydata : array_like
@@ -334,8 +395,11 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
         Initial parameters, within the bounds.
     bounds : tuple
         Lower and upper bounds, each a scalar or one value per parameter.
+    local_smax : slice, optional
+        Local Smax or Rmax columns in a bounded, unweighted fit. An unresolved
+        capacity retains its fitted value but has a NaN covariance row and column.
     **kwargs
-        Passed to scipy.optimize.curve_fit.
+        Passed to scipy.optimize.curve_fit or, for local Smax, least_squares.
 
     Returns
     -------
@@ -350,11 +414,13 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     log = low > 0
 
     def to_linear(q):
+        """Convert the log-scaled coordinates back to the model's parameter units."""
         p = np.array(q, dtype=float)
         p[log] = np.exp(p[log])
         return p
 
     def f_log(x, *q):
+        """Evaluate the model after converting optimizer coordinates to physical parameters."""
         return f(x, *to_linear(q))
 
     # Edited with AI assistance: an analytic Jacobian is converted with the chain rule,
@@ -362,6 +428,7 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
     jac = kwargs.pop('jac', None)
     if callable(jac):
         def jac_log(x, *q):
+            """Apply the chain rule to the Jacobian columns for log-scaled parameters."""
             p = to_linear(q)
             jac_p = jac(x, *p)
             jac_p *= np.where(log, p, 1.0)
@@ -375,7 +442,9 @@ def curve_fit_log_scale(f, xdata, ydata, p0, bounds, **kwargs):
         q0, q_low, q_high = p0.copy(), low.copy(), high.copy()
         q0[log], q_low[log], q_high[log] = np.log(p0[log]), np.log(low[log]), np.log(high[log])
 
-    q, cov_q = curve_fit(f_log, xdata, ydata, p0=q0, bounds=(q_low, q_high), **kwargs)
+    q, cov_q = _curve_fit_with_local_smax(
+        f_log, xdata, ydata, q0, (q_low, q_high), local_smax=local_smax, **kwargs,
+    )
 
     params = to_linear(q)
     scale = np.where(log, params, 1.0)
@@ -466,7 +535,8 @@ def re_fit(fit, cov, fit_vals, fit_fx, low_bounds, high_bounds, times, high_limi
 
     return fit, cov, fit_vals, low_bounds, high_bounds
 
-def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, times, **kwargs):
+def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds,
+             times, high_limits=None, preserve_bounds=None, **kwargs):
     """
     Re-fit data for two signals by evaluating the difference between fitted parameters and bounds.
     
@@ -492,6 +562,11 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
         Upper bounds for the parameters.
     times : int
         Number of times to re-fit the data.
+    high_limits : array_like, optional
+        Physical upper limits on parameters whose bounds can be expanded.
+    preserve_bounds : slice, optional
+        Parameters whose original lower and upper bounds must remain fixed
+        during retries, such as fitted time offsets.
     **kwargs
         Additional arguments to pass to the fitting function.
         
@@ -519,6 +594,9 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
         difference_to_upper = np.abs(np.array([(a-b)/a if a != np.inf else np.inf for a, b in zip(high_bounds, fit)]))
         difference_to_lower = np.abs( (fit - low_bounds) / fit)
 
+        if preserve_bounds is not None:
+            difference_to_lower[preserve_bounds] = np.inf
+            difference_to_upper[preserve_bounds] = np.inf
         c1 = any(difference_to_upper < 0.02)
         c2 = any(difference_to_lower < 0.02)
 
@@ -527,6 +605,8 @@ def re_fit_2(fit, cov, fit_vals_a, fit_vals_b, fit_fx, low_bounds, high_bounds, 
             # Relax bounds by a factor of 10 - only those that are too close to the upper bound
             high_bounds = [expand_high_bound(value, factor=10) if diff < 0.02 else value for value, diff in zip(high_bounds, difference_to_upper)]
             high_bounds = np.array(high_bounds)
+            if high_limits is not None:
+                high_bounds = np.minimum(high_bounds, high_limits)
 
         if c2:
 

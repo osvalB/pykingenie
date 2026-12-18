@@ -59,6 +59,7 @@ def is_header(fields):
 
 
 def _carterra_rows(file, decimal, encoding):
+    """Read one trace per labeled Carterra row and return the traces and decimal mark."""
     lines = text_lines(file, encoding)
     start, delimiter, header = find_header(
         lines, lambda fields: len(fields) >= 3 and fields[0] == "Label"
@@ -109,6 +110,7 @@ class CarterraExperiment(SensorgramTextExperiment):
     """
 
     def __init__(self, name="carterra"):
+        """Initialize an empty experiment for a Carterra CSV export."""
         super().__init__(name, "carterra_csv")
 
     def read_csv(

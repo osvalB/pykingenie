@@ -86,6 +86,7 @@ def curve_columns(header):
 
 
 def _paired_columns(file, decimal, encoding):
+    """Read the measured X/Y column pairs and return the traces and decimal mark."""
     lines = text_lines(file, encoding)
     start, delimiter, header = find_header(
         lines,
@@ -113,6 +114,7 @@ class SprTextExperiment(SensorgramTextExperiment):
     """
 
     def __init__(self, name="spr_text"):
+        """Initialize an empty experiment for a paired-column SPR text export."""
         super().__init__(name, "spr_text")
 
     def read_file(
@@ -162,10 +164,10 @@ class SprTextExperiment(SensorgramTextExperiment):
         regeneration (single-cycle kinetics). association_start,
         association_end and concentrations then give one value per injection:
         a list used for every curve, or a curve-label mapping of lists. All
-        curves need the same number of injections and each curve its own
-        sample_id. The steps become BASELINE, then ASSOC and DISASSOC per
-        injection, each dissociation lasting until the next injection starts,
-        and ligand_conc_df has one row per curve and injection.
+        curves need the same number of injections. Use the same sample_id to
+        fit replicate cycles jointly. The steps become BASELINE, then ASSOC
+        and DISASSOC per injection. Each dissociation lasts until the next
+        injection starts. ligand_conc_df has one row per curve and injection.
         """
         if not isinstance(single_cycle, (bool, np.bool_)):
             raise ValueError("single_cycle must be a boolean.")

@@ -41,6 +41,8 @@ Delimited readers detect commas, semicolons, and tabs. The two SPR text readers 
 
 This example uses the bundled single-cycle simulation. For experimental data, review the selected curves and concentrations and apply any alignment or reference subtraction before generating fits. [Octet preprocessing example](notebooks/9_octet_example_one_site_induced_fit_linked_rmax.ipynb)
 
+For parallel single-cycle kinetics (MSCK) in a KinGenie CSV, use the same workflow with `shared_smax=True`. Each distinct `Smax` identifies one ligand density. The fit shares kinetic rates across densities and estimates one capacity per density. The `Smax` and `Smax_ID` columns in `combined_ligand_conc_df` show which injections belong together. Include the same cycle numbers for every density, with a positive analyte concentration during association and zero during the wash.
+
 ```python
 from pykingenie import KineticsAnalyzer, plot_association_dissociation
 
@@ -52,15 +54,52 @@ analysis.generate_fittings(analysis.combined_ligand_conc_df)
 fitted, failed = analysis.submit_kinetics_fitting(shared_smax=True)
 if failed:
     raise RuntimeError("A surface fit failed.")
-print(fitted[0].fit_params_kinetics)
+fit = fitted[0]
+print(fit.fit_params_kinetics)
+print(fit.Kd_app)  # µM at half occupancy of the surface sites
 plot_association_dissociation(analysis).show()
 ```
 
-Before fitting, `analysis.classify_fittings()` flags each dataset as `steady_state_possible` or `steady_state_blocked`, and as `kinetics_possible` or `kinetics_blocked`. Kinetics is blocked if the binding is too fast to fit. Fits that the data do not allow are skipped with a warning, and curves that did not reach equilibrium are left out of the steady-state fit. Steady state is also blocked if all the curves are close to saturation, because the Kd can then only be an upper limit. Pass `force=True` to the `submit_..._fitting()` method to run them anyway.
+Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit.
+For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins
+with at least one occupied site, use `fit.get_apparent_Kd(midpoint="proteins")`.
+For heterogeneous ligands the calculation assumes equal response per occupied site.
+Bivalent analytes give one value per fitted Rmax. Dissociation alone leaves `Kd_app` as `None`.
 
-After the kinetic fit, `analysis.classify_kinetics_fits()` flags each dataset as `pass`, `warn` or `fail`, with the reasons. It looks at the parameters at a fitting bound, the fit error, and how much of the signal dissociates.
+When comparing fits on the same observations, read `Kd_app` (µM) directly from the
+row for the settings you want. A model name passed to `get_apparent_Kd` selects the latest
+saved fit for that model. Numbered comparison labels such as `model [1]` are for display.
+Give a fit its own name before fitting again to retrieve it later.
+
+```python
+fit.save_fit_result("shared")  # save the fit above before changing settings
+fit.fit_one_site_assoc_and_disso(shared_smax=False)
+ranked = fit.compare_saved_fits(sort_by="BIC")
+print(ranked[["Model", "Fit settings", "BIC", "Kd_app"]])
+best_kd = ranked.iloc[0]["Kd_app"]
+shared_kd = fit.get_apparent_Kd("shared")
+```
+
+Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_kinetics_fits()` for the post-fit verdict and reasons. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
+
+For bivalent analytes, `Kd1` is in µM. The reported `Kd2 = k_d2 / k_a2` and its 95% confidence interval are in signal units (RU for SPR or nm for BLI). Either arm can detach from a doubly bound analyte, so the model uses `2 * k_d2` for that transition. The reported ratio uses the per-arm rate `k_d2`.
+
+### Configure surface QC
+
+Both QC stages run by default. Pre-fit QC checks eligibility before surface fitting. Each successful kinetic fit gets a separate verdict and reasons in `analysis.postfit_qc_results`, keyed by fitting name. A fit that converges stays in the successful-fit list even if its QC verdict is `fail`.
+
+Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
+
+Adjust the thresholds on an analyzer before submitting fits or classifying results.
+
+```python
+analysis.set_prefit_qc(weak_association_min_signal_to_noise=30, dose_order_response_tolerance=0.15)
+analysis.set_postfit_qc(rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
+```
+
+Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. Standalone diagnostics are available with their defaults when a QC stage is disabled. [QC configuration fields](src/pykingenie/qc.py)
 
 ## Fit a solution experiment
 

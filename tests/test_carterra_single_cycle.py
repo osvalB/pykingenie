@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 import pykingenie.fitter_surface as fitter_surface
-import pykingenie.utils.fitting_surface as fitting_surface
 from pykingenie import CarterraExperiment, KineticsAnalyzer
 from pykingenie.utils.processing import detect_time_list_continuos
 
@@ -108,13 +107,14 @@ def test_existing_fitter_recovers_single_cycle_parameters(tmp_path):
     assert fitter.k_off == pytest.approx(0.02, rel=0.05)
     assert fitter.Smax[0] == pytest.approx(10, rel=0.05)
     assert fitter.signal_assoc_fit[0][0] == pytest.approx(0)
-    for association, previous_dissociation in zip(
-        fitter.signal_assoc_fit[1:], fitter.signal_disso_fit
-    ):
-        assert association[0] == pytest.approx(previous_dissociation[-1], abs=1e-12)
+    for i, (tail, head) in enumerate(fitter.cycle_transitions[1:], start=1):
+        assert tail == pytest.approx(0.1)
+        assert head == 0.0
+        expected = fitter.signal_disso_fit[i - 1][-1] * np.exp(-fitter.k_off * tail)
+        assert fitter.signal_assoc_fit[i][0] == pytest.approx(expected, abs=1e-12)
 
 
-def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkeypatch):
+def test_leave_one_out_propagates_state_through_unscored_injections(tmp_path, monkeypatch):
     """Deleting observations must not reset an occupied surface to zero."""
     path = tmp_path / "cycles.csv"
     _, concentrations, _ = write_cycles(path)
@@ -129,52 +129,38 @@ def test_leave_one_out_estimates_state_after_missing_injections(tmp_path, monkey
     fitter.fit_one_site_assoc_and_disso(shared_smax=True, calc_loo=False)
 
     native_fit = fitter_surface.fit_one_site_assoc_and_disso
-    native_guess = fitting_surface.guess_initial_signal
     refits = []
-    guessed_starts = []
-
-    def record_guess(times, signals, **kwargs):
-        guessed_starts.extend(t[0] for t in times)
-        return native_guess(times, signals, **kwargs)
 
     def record_fit(**kwargs):
         result = native_fit(**kwargs)
         refits.append((kwargs, result))
         return result
 
-    monkeypatch.setattr(fitting_surface, "guess_initial_signal", record_guess)
     monkeypatch.setattr(fitter_surface, "fit_one_site_assoc_and_disso", record_fit)
     fitter.one_site_assoc_and_disso_loo()
 
     assert len(refits) == len(fitter.Kd_loo) == len(fitter.k_off_loo) == 3
-    np.testing.assert_allclose(
-        guessed_starts, [fitter.time_assoc_lst[1][0], fitter.time_assoc_lst[2][0]]
-    )
     for omitted, (inputs, result) in enumerate(refits):
-        retained = [i for i in range(3) if i != omitted]
-        np.testing.assert_allclose(
-            [t[0] for t in inputs["assoc_time_lst"]],
-            [fitter.time_assoc_lst[i][0] for i in retained],
-        )
+        count = 3 if omitted < 2 else 2
+        assert len(inputs["assoc_time_lst"]) == count
+        for phase in ("assoc", "disso"):
+            for i, time in enumerate(inputs[phase + "_time_lst"]):
+                np.testing.assert_array_equal(time, getattr(fitter, "time_" + phase + "_lst")[i])
+                masks = inputs[phase + "_mask_lst"]
+                if i == omitted:
+                    assert not masks[i].any()
+                else:
+                    assert masks is None or masks[i].all()
+        assert "fit_initial_state_at" not in inputs
         params, _, associations, dissociations = result
         np.testing.assert_allclose(params, [0.2, 0.02, 10], rtol=0.05)
-        continuity = detect_time_list_continuos(
-            inputs["assoc_time_lst"], inputs["disso_time_lst"]
-        )
-        for i, continuous in enumerate(continuity):
-            if not continuous:
-                # First omission: injection 2 needs a nonzero estimated start.
-                # Middle omission: injection 3 needs one, even with injection 1 retained.
-                assert associations[i][0] > 0.5
-                assert associations[i][0] == pytest.approx(
-                    inputs["assoc_signal_lst"][i][0], rel=0.01
-                )
-            elif i == 0:
-                assert associations[i][0] == pytest.approx(0)
-            else:
-                assert associations[i][0] == pytest.approx(
-                    dissociations[i - 1][-1], abs=1e-12
-                )
+        assert associations[0][0] == pytest.approx(0)
+        for i in range(1, count):
+            tail, head = inputs["cycle_transitions"][i]
+            assert head == 0.0
+            expected = dissociations[i - 1][-1] * np.exp(-params[1] * tail)
+            assert expected > 0.5
+            assert associations[i][0] == pytest.approx(expected, abs=1e-12)
 
 
 @pytest.mark.parametrize("period", [None, 0, -1, np.nan, "unknown", 10])

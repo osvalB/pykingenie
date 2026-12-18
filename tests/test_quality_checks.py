@@ -398,11 +398,17 @@ def test_dissociation_dose_order_uses_median_margin():
     assert result['window_end_seconds'] == 5.0
 
 
-# One positive concentration, or a highest one whose dissociation has one point or a missing value
+def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
+    fit = fitter([np.ones(10)] * 2, [np.full(3, 2.0), [1.0, np.nan, 1.0]])
+    fit.lig_conc_lst = [0.5, 1.0]
+    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'warn'
+
+
+# One positive concentration, or a highest one whose dissociation has one point or only one finite value
 @pytest.mark.parametrize('doses, highest', [
     ([0.0, 1.0], [1.0, 1.0, 1.0]),
     ([0.5, 1.0], [1.0]),
-    ([0.5, 1.0], [1.0, np.nan, 1.0]),
+    ([0.5, 1.0], [1.0, np.nan, np.nan]),
 ])
 def test_dissociation_dose_order_without_usable_data(doses, highest):
     fit = fitter([np.ones(10)] * 2, [np.full(3, 2.0), highest])

@@ -23,6 +23,7 @@ RKI_SOURCE_SHA256 = "a39a2fb8a21b683119b20887b6fe38a61d212dc875d0bcee31a423a1637
 
 
 def compare(exp, reference, key):
+    """Check the imported curves against the reference and report maximum absolute errors."""
     expected = {curve["name"]: curve for curve in reference["curves"]}
     actual = {key(name): i for i, name in enumerate(exp.sensor_names)}
     if len(expected) != len(reference["curves"]) or len(actual) != exp.no_sensors:
@@ -41,6 +42,7 @@ def compare(exp, reference, key):
 
 
 def load(path, *, decimal=".", carterra=False):
+    """Load an SPR or Carterra export with the association endpoint fixed at 300 seconds."""
     exp = CarterraExperiment() if carterra else SprTextExperiment()
     reader = exp.read_csv if carterra else exp.read_file
     with warnings.catch_warnings(record=True):
@@ -61,6 +63,7 @@ def complete_observations(source, destination):
     removed = 0
 
     def missing(value):
+        """Recognize empty fields and case-insensitive NaN markers in the reference data."""
         return value.strip().lower() in ("", "nan")
 
     for row in rows[1:]:
@@ -75,6 +78,7 @@ def complete_observations(source, destination):
 
 
 def main():
+    """Run the requested SPR parser comparisons and save their validation report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rstoolbox-python", required=True)
     parser.add_argument("--rscript", required=True)
@@ -90,6 +94,7 @@ def main():
         output = Path(temp) / "reference.json"
 
         def check(name, file, command, key, *, reference_input=None, **kwargs):
+            """Run a reference parser, check its provenance and record the comparison for one export."""
             # Silence only warnings from the legacy reference's dependencies.
             subprocess.run(
                 command,

@@ -9,7 +9,7 @@ test.py
 test.ipynb
 test2.ipynb
 *png
-!docs/_build/html/_images/*.png
+/docs/_build/
 .coverage
 .cache
 coverage.xml

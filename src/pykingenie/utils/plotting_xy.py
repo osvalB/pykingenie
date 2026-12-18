@@ -18,9 +18,13 @@ from functools import lru_cache
 
 import numpy as np
 
+from .fit_results import _validate_plotted_fits
 from .math import median_filter
 from .palettes import CONCENTRATION_PALETTES
 from .processing import (
+    _has_kinetic_phase,
+    _kinetic_group_names,
+    _kinetic_trace_groups,
     get_colors_from_numeric_values,
     get_palette,
     sample_type_to_letter,
@@ -933,13 +937,13 @@ def _smax_label(name):
     return f"Smax ID {smax_id}" if sep and sample else str(name)
 
 
-def _dataset_title(sample, fit, index):
+def _dataset_title(sample, names, index):
     """Panel title for one Smax group: the sample, plus its ID if it has several."""
-    if len(fit.names) == 1:
+    if len(names) == 1:
         return str(sample)
-    if "_id_" not in str(fit.names[index]):
-        return str(fit.names[index])
-    return f"{sample} ({_smax_label(fit.names[index])})"
+    if "_id_" not in str(names[index]):
+        return str(names[index])
+    return f"{sample} ({_smax_label(names[index])})"
 
 
 def _array(values):
@@ -1232,9 +1236,32 @@ def plot_steady_state(
     legend_config: LegendConfig | None = None,
     trace_config: TraceConfig | None = None,
 ):
-    """Plot steady-state observations on log concentration axes.
+    """Plot steady-state observations on log concentration axes by default.
 
-    Enable fitted curves with ``TraceConfig(show_fit=True)``.
+    When observation markers are visible, a gray × marks each observation
+    excluded from the steady-state fit, even when the fitted line is hidden.
+
+    Parameters
+    ----------
+    pyKinetics : KineticsAnalyzer
+        Analyzer with steady-state observations prepared for each fitting.
+    plot_config : PlotConfig, optional
+        Figure title, dimensions, font size, and export format.
+    axis_config : AxisConfig, optional
+        Axis labels, scales, ranges, and grid lines.
+    layout_config : LayoutConfig, optional
+        Panel arrangement, spacing, and axis sharing.
+    legend_config : LegendConfig, optional
+        Legend visibility and placement. The default placement is upper left.
+    trace_config : TraceConfig, optional
+        Observation marker and fitted line styling. Set ``show_fit=True``
+        to draw the fitted curves when available. Markers are visible by default.
+
+    Returns
+    -------
+    xy.facets.FacetGrid
+        A grid with one panel per sample, including exclusion markers and
+        any enabled fitted curves.
     """
     xy = _xy()
     plot = _plot_settings(
@@ -1259,37 +1286,58 @@ def plot_steady_state(
         trace.line_width if trace.fit_line_width is None else trace.fit_line_width
     )
     charts = []
+    # Even without a fitted line, the exclusion markers use saved predictions.
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     # Fittings are keyed by sample name; their own names add "_id_<Smax ID>".
     for sample, fit in pyKinetics.fittings.items():
         marks = []
-        colors = get_palette(len(fit.names))
+        excluded_concentrations = []
+        excluded_signals = []
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
+        colors = get_palette(len(names))
+        fitted_signals = fit.signal_ss_fit
         for i, concentrations in enumerate(fit.lig_conc_lst_per_id):
             x = np.asarray(concentrations)
+            fitted = np.asarray(fitted_signals[i]) if fitted_signals is not None else None
+            excluded = np.isnan(fitted) if fitted is not None else np.zeros(x.shape, dtype=bool)
             if trace.marker_size > 0:
-                marks.append(
-                    xy.scatter(
-                        x,
-                        fit.signal_ss[i],
+                observed = np.asarray(fit.signal_ss[i])
+                excluded_concentrations.extend(x[excluded])
+                excluded_signals.extend(observed[excluded])
+                if (~excluded).any():
+                    marks.append(xy.scatter(
+                        x[~excluded],
+                        observed[~excluded],
                         # One Smax ID needs no legend: the title names it.
                         name=(
-                            _smax_label(fit.names[i]) if len(fit.names) > 1 else None
+                            _smax_label(names[i]) if len(names) > 1 else None
                         ),
                         color=colors[i],
                         size=trace.marker_size,
                         opacity=trace.opacity,
                         density=False,
-                    )
-                )
-            if trace.show_fit and fit.signal_ss_fit is not None and fit_width > 0:
+                    ))
+            if trace.show_fit and fitted is not None and fit_width > 0:
                 order = np.argsort(x)
                 marks.append(
                     xy.line(
                         x[order],
-                        np.asarray(fit.signal_ss_fit[i])[order],
+                        fitted[order],
                         color=trace.fit_color,
                         width=fit_width,
                     )
                 )
+        if excluded_concentrations:
+            marks.append(xy.scatter(
+                excluded_concentrations,
+                excluded_signals,
+                name="Excluded (not at equilibrium)",
+                color="#666666",
+                size=trace.marker_size * 1.4,
+                opacity=trace.opacity,
+                density=False,
+                symbol="x",
+            ))
         charts.append(xy.chart(*marks, title=str(sample)))
     # Binding curves rise to the right, so the upper left corner is empty.
     return _grid(
@@ -1309,10 +1357,10 @@ def _kinetics_concentration_range(pyKinetics):
     fits = list(pyKinetics.fittings.values())
     if not fits:
         raise ValueError("No experiments or fittings available to plot")
-    groups = [np.asarray(group) for fit in fits for group in fit.lig_conc_lst_per_id]
-    if not groups or any(not group.size for group in groups):
+    groups = [group for fit in fits for group in _kinetic_trace_groups(fit)]
+    if not groups or any(not group for group in groups):
         raise ValueError("Each Smax group must contain at least one trace")
-    concentrations = np.concatenate(groups)
+    concentrations = np.asarray([dose for group in groups for _, dose in group])
     if np.any(~np.isfinite(concentrations)) or np.any(concentrations <= 0):
         raise ValueError("Ligand concentrations must be finite and positive")
     return concentrations.min(), concentrations.max()
@@ -1327,13 +1375,14 @@ def plot_association_dissociation(
     legend_config: LegendConfig | None = None,
     trace_config: TraceConfig | None = None,
 ):
-    """Plot kinetics observations and fitted curves, colored by concentration.
+    """Plot observed phases and their fitted curves, colored by concentration.
 
     One colorbar beside the top-right panel shows the ligand concentration
     (log-scaled; Viridis, or Blues via ``PlotConfig(palette="blues")``),
     shared by all panels. LayoutConfig controls
     splitting by Smax ID. TraceConfig controls fitted overlays, median
-    smoothing and the sampling budget per Smax group.
+    smoothing and the sampling budget per Smax group. A dissociation time
+    limit restricts the fitted line while keeping the full raw trace visible.
     """
     xy = _xy()
     plot = _plot_settings(
@@ -1361,15 +1410,19 @@ def plot_association_dissociation(
     fit_width = (
         trace.line_width if trace.fit_line_width is None else trace.fit_line_width
     )
+    if trace.show_fit and fit_width > 0:
+        _validate_plotted_fits(pyKinetics.fittings)
     low, high = _kinetics_concentration_range(pyKinetics)
     colorbar = _concentration_colorbar(low, high, plot.palette)
     colorbar["needs_color_mark"] = trace.smooth_curves or trace.marker_size <= 0
     charts = []
     for sample, fit in pyKinetics.fittings.items():
-        marks, counter = [], 0
-        for i, group in enumerate(fit.lig_conc_lst_per_id):
+        marks = []
+        groups = _kinetic_trace_groups(fit)
+        names = _kinetic_group_names(sample, fit, groups)
+        for i, group in enumerate(groups):
             limit = max(1, int(np.ceil(trace.max_points / len(group))))
-            for concentration in group:
+            for counter, concentration in group:
                 color = get_colors_from_numeric_values(
                     [concentration], low, high, palette=colorbar["colors"]
                 )[0]
@@ -1377,8 +1430,10 @@ def plot_association_dissociation(
                     ("Assoc", fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
                     ("Disso", fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit),
                 ):
+                    if not _has_kinetic_phase(times, raw, counter):
+                        continue
                     x, y = np.asarray(times[counter]), np.asarray(raw[counter])
-                    if trace.smooth_curves:
+                    if trace.smooth_curves and x.size > 1:
                         y = median_filter(y, x, trace.rolling_window)
                     x, y = subset_data(x, limit), subset_data(y, limit)
                     if trace.smooth_curves and trace.line_width > 0:
@@ -1411,18 +1466,20 @@ def plot_association_dissociation(
                         and len(fitted)
                         and fitted[counter] is not None
                         and fit_width > 0
+                        and np.isfinite(fitted[counter]).any()
                     ):
+                        fit_times = (getattr(fit, "time_disso_lst_subset", times)
+                                     if phase == "Disso" else times)
                         marks.append(
                             xy.line(
-                                x,
+                                subset_data(np.asarray(fit_times[counter]), limit),
                                 subset_data(np.asarray(fitted[counter]), limit),
                                 color=trace.fit_color,
                                 width=fit_width,
                             )
                         )
-                counter += 1
             if layout.split_by_smax_id:
-                charts.append(xy.chart(*marks, title=_dataset_title(sample, fit, i)))
+                charts.append(xy.chart(*marks, title=_dataset_title(sample, names, i)))
                 marks = []
         if not layout.split_by_smax_id:
             charts.append(xy.chart(*marks, title=str(sample)))
@@ -1471,12 +1528,14 @@ def plot_steady_state_residuals(
     layout = _resolve_config(layout_config, LayoutConfig, outer_labels=True)
     trace = _resolve_config(trace_config, TraceConfig, marker_size=5)
     charts, fitted = [], []
+    _validate_plotted_fits(pyKinetics.fittings, steady_state=True)
     for sample, fit in pyKinetics.fittings.items():
         if fit.signal_ss_fit is None:
             continue
         fitted.append(fit)
         marks = []
-        colors = get_palette(len(fit.names))
+        names = _kinetic_group_names(sample, fit, fit.lig_conc_lst_per_id)
+        colors = get_palette(len(names))
         for i, concentrations in enumerate(fit.lig_conc_lst_per_id):
             residuals = np.asarray(fit.signal_ss[i], dtype=float) - np.asarray(
                 fit.signal_ss_fit[i], dtype=float
@@ -1485,7 +1544,7 @@ def plot_steady_state_residuals(
                 xy.scatter(
                     np.asarray(concentrations),
                     residuals,
-                    name=_smax_label(fit.names[i]) if len(fit.names) > 1 else None,
+                    name=_smax_label(names[i]) if len(names) > 1 else None,
                     color=colors[i],
                     size=trace.marker_size,
                     opacity=trace.opacity,
@@ -1521,6 +1580,8 @@ def plot_association_dissociation_residuals(
     Panels, colors and the shared concentration colorbar match
     ``plot_association_dissociation``. Traces without a fitted curve are left
     out, and a horizontal line at zero marks a perfect fit.
+    A dissociation time limit restricts both observations and predictions
+    to that window before subtraction, smoothing and subsampling.
     ``TraceConfig(smooth_curves=True)`` median-smooths the residuals.
     """
     xy = _xy()
@@ -1542,6 +1603,7 @@ def plot_association_dissociation_residuals(
     trace = _resolve_config(
         trace_config, TraceConfig, marker_size=4, line_width=2, max_points=2000
     )
+    _validate_plotted_fits(pyKinetics.fittings)
     low, high = _kinetics_concentration_range(pyKinetics)
     colorbar = _concentration_colorbar(low, high, plot.palette)
     colorbar["needs_color_mark"] = trace.smooth_curves or trace.marker_size <= 0
@@ -1549,22 +1611,26 @@ def plot_association_dissociation_residuals(
     for sample, fit in pyKinetics.fittings.items():
         # A panel is shown when it has any fitted curve, even if nothing is
         # drawn (e.g. marker_size=0), so its zero line and title remain.
-        marks, counter, has_fit = [], 0, False
-        for i, group in enumerate(fit.lig_conc_lst_per_id):
+        marks, has_fit = [], False
+        groups = _kinetic_trace_groups(fit)
+        names = _kinetic_group_names(sample, fit, groups)
+        for i, group in enumerate(groups):
             limit = max(1, int(np.ceil(trace.max_points / len(group))))
-            for concentration in group:
+            for counter, concentration in group:
                 for times, raw, fitted in (
                     (fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
-                    (fit.time_disso_lst, fit.disso_lst, fit.signal_disso_fit),
+                    (getattr(fit, "time_disso_lst_subset", fit.time_disso_lst),
+                     getattr(fit, "disso_lst_subset", fit.disso_lst), fit.signal_disso_fit),
                 ):
-                    if fitted is None or not len(fitted) or fitted[counter] is None:
+                    if (fitted is None or not len(fitted) or fitted[counter] is None
+                            or not np.isfinite(fitted[counter]).any()):
                         continue
                     has_fit = True
                     x = np.asarray(times[counter], dtype=float)
                     y = np.asarray(raw[counter], dtype=float) - np.asarray(
                         fitted[counter], dtype=float
                     )
-                    if trace.smooth_curves:
+                    if trace.smooth_curves and x.size > 1:
                         y = median_filter(y, x, trace.rolling_window)
                     x, y = subset_data(x, limit), subset_data(y, limit)
                     if trace.smooth_curves and trace.line_width > 0:
@@ -1595,10 +1661,9 @@ def plot_association_dissociation_residuals(
                                 density=False,
                             )
                         )
-                counter += 1
             if layout.split_by_smax_id and has_fit:
                 charts.append(
-                    xy.chart(*marks, _zero_line(), title=_dataset_title(sample, fit, i))
+                    xy.chart(*marks, _zero_line(), title=_dataset_title(sample, names, i))
                 )
             if layout.split_by_smax_id:
                 marks, has_fit = [], False
