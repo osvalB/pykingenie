@@ -2775,11 +2775,104 @@ class KineticsFitter(KineticsFitterGeneral):
 
         refits.store()
 
+    @staticmethod
+    def _two_site_amplitude_bounds(amplitudes, observed):
+        """
+        Bound the 2:1 amplitudes so that the observed response scale always fits.
+
+        Each amplitude can fall 50-fold or grow 25-fold from its reference value.
+        That value can be far from the true capacity. A 1:1 fit can overestimate
+        Smax under positive cooperativity, and a fit without sigma can push
+        Rmax_LPL towards zero. The limits are therefore widened, never narrowed,
+        to span 1/100 to 25 times the capacity guessed from the measured responses.
+
+        Parameters
+        ----------
+        amplitudes : list of float
+            Reference values, alternating Rmax_PL and Rmax_LPL for each capacity.
+        observed : list of float
+            Capacity guessed from the measured responses, one per capacity.
+            Guesses that are not positive and finite leave the limits unchanged.
+
+        Returns
+        -------
+        tuple of list
+            Lower and upper limits, in the order of ``amplitudes``.
+        """
+        # This function is AI generated.
+        low, high = [], []
+        for i, amplitude in enumerate(amplitudes):
+            lower, upper = amplitude / 50, amplitude * 25
+            guess = observed[i // 2]
+            if np.isfinite(guess) and guess > 0:
+                lower, upper = min(lower, guess / 100), max(upper, guess * 25)
+            low.append(lower)
+            high.append(upper)
+        return low, high
+
+    def _best_two_site_start(self, starts, low_bounds, high_bounds, **options):
+        """
+        Fit the 2:1 model from several starts and keep the lowest residual.
+
+        All starts share the same bounds, so their residuals are comparable and
+        the saved limits do not depend on which start wins. A start outside the
+        bounds is moved to the nearest limit. Starts that fail are skipped.
+
+        Parameters
+        ----------
+        starts : list of list of float
+            Starting parameters, in the order that the 2:1 optimizer expects.
+        low_bounds, high_bounds : list of float
+            Limits of each parameter, used for every start.
+        **options
+            Data and model settings for the 2:1 optimizer.
+
+        Returns
+        -------
+        tuple
+            The winning start as a list, followed by the fitted parameters, their
+            covariance, and the fitted association and dissociation signals.
+
+        Raises
+        ------
+        RuntimeError or ValueError
+            The error from the last start, if every start fails.
+        """
+        # This function is AI generated.
+        best, last_error = None, None
+        for start in starts:
+            start = np.clip(start, low_bounds, high_bounds).tolist()
+            try:
+                result = fit_two_site_assoc_and_disso(
+                    **options, initial_parameters=start, low_bounds=low_bounds, high_bounds=high_bounds)
+            except (RuntimeError, ValueError) as error:
+                last_error = error
+                continue
+            rss = self._grid_rss(self.assoc_lst, result[2], self.time_assoc_lst,
+                                 self.disso_lst, result[3], self.time_disso_lst)
+            rss = rss if np.isfinite(rss) else np.inf
+            if best is None or rss < best[0]:
+                best = (rss, start, *result)
+        if best is None:
+            raise last_error
+        return best[1:]
+
     @store_fit_result('two_site_association_and_dissociation', fit_sigma='two_site_cooperative')
     def fit_two_site_assoc_and_disso(self, shared_smax=True, fixed_t0=True, fit_sigma=False, calc_loo=False):
 
         """
         Fit a two-to-one binding model, where the ligand (attached molecule) has two binding sites
+
+        A 1:1 fit provides the starting scale. The model without cooperativity is
+        fitted from two starts. One has a 10-fold higher Kd and equal amplitudes.
+        The other reproduces the 1:1 curves exactly, with Rmax_LPL = 2 * Rmax_PL.
+        With ``fit_sigma=True``, the better result then starts a cooperative fit
+        at sigma = 1, next to the 1:1 solution at sigma = 0.1 and sigma = 10.
+        Each stage keeps the fit with the lowest residual.
+
+        The limits of both Rmax values always include 1/100 to 25 times the
+        capacity guessed from the measured responses, even when the 1:1 fit
+        overestimates Smax or the first stage pushes one amplitude towards zero.
 
         Parameters
         ----------
@@ -2799,6 +2892,7 @@ class KineticsFitter(KineticsFitterGeneral):
             default is False. If True, the function will fit the model multiple times, each time leaving out one curve, to estimate the variability of the fitted parameters.
         """
         # This function contains AI-generated changes (PR #19).
+        # Edited with AI assistance: several starting points and Rmax limits that include the observed scale.
 
         self.clear_fittings()
 
@@ -2820,10 +2914,10 @@ class KineticsFitter(KineticsFitterGeneral):
 
         n_unq_smax = len(np.unique(self.smax_id))
 
-        # Stage 1: fit without sigma and without t0.
-        p0 = [Kd_init, k_off_init] + Smax_init
-        p0_low  = [Kd_init/1e3, k_off_init/1e3] + [x/50 for x in Smax_init]
-        p0_high = [Kd_init*1e3, k_off_init*1e3] + [x*25 for x in Smax_init]
+        # With Rmax_LPL = 2 * Rmax_PL and sigma = 1, the 2:1 model is the 1:1 fit itself
+        nested_smax = [factor * smax for smax in self.Smax for factor in (0.5, 1.0)]
+        nested_rates = [self.Kd, self.k_off]
+        observed_smax = self._kinetic_smax_guesses(shared_smax)
 
         kwargs = {
             'assoc_signal_lst' : self.assoc_lst,
@@ -2836,30 +2930,29 @@ class KineticsFitter(KineticsFitterGeneral):
             **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst),
         }
 
-        global_fit_params, cov, fitted_values_assoc, fitted_values_disso = fit_two_site_assoc_and_disso(
-            **kwargs,
-            initial_parameters=p0,
-            low_bounds=p0_low,
-            high_bounds=p0_high,
-            fixed_t0=True,
-            fit_sigma=False,
+        # Stage 1: fit without sigma and without t0.
+        smax_low, smax_high = self._two_site_amplitude_bounds(Smax_init, observed_smax)
+        p0_low  = [Kd_init/1e3, k_off_init/1e3] + smax_low
+        p0_high = [Kd_init*1e3, k_off_init*1e3] + smax_high
+
+        p0, global_fit_params, cov, fitted_values_assoc, fitted_values_disso = self._best_two_site_start(
+            [[Kd_init, k_off_init] + Smax_init, nested_rates + nested_smax],
+            p0_low, p0_high, **kwargs, fixed_t0=True, fit_sigma=False,
         )
 
         # Stage 2: optionally fit sigma (still without t0).
         if fit_sigma:
-            sigma_init = 1.0
-            # Insert sigma_init at the correct position in p0, which is after Kd and k_off, but before the Smax values
-            p0 = np.insert(global_fit_params[:len(p0)], 2, sigma_init).tolist()
-            p0_low  = [p0[0]/1e3, p0[1]/1e3, 1e-3] + [x/50 for x in p0[3:]]
-            p0_high = [p0[0]*1e3, p0[1]*1e3, 1e3] + [x*25 for x in p0[3:]]
+            # sigma goes after Kd and k_off, but before the Smax values
+            start = np.insert(global_fit_params[:len(p0)], 2, 1.0).tolist()
+            smax_low, smax_high = self._two_site_amplitude_bounds(start[3:], observed_smax)
+            p0_low  = [start[0]/1e3, start[1]/1e3, 1e-3] + smax_low
+            p0_high = [start[0]*1e3, start[1]*1e3, 1e3] + smax_high
 
-            global_fit_params, cov, fitted_values_assoc, fitted_values_disso = fit_two_site_assoc_and_disso(
-                **kwargs,
-                initial_parameters=p0,
-                low_bounds=p0_low,
-                high_bounds=p0_high,
-                fixed_t0=True,
-                fit_sigma=True,
+            # Without sigma, the fit can settle on amplitudes that mimic cooperativity.
+            # The starts on either side of sigma = 1 do not depend on them.
+            p0, global_fit_params, cov, fitted_values_assoc, fitted_values_disso = self._best_two_site_start(
+                [start] + [nested_rates + [sigma] + nested_smax for sigma in (0.1, 10.0)],
+                p0_low, p0_high, **kwargs, fixed_t0=True, fit_sigma=True,
             )
 
         # Stage 3: optionally fit t0 with the selected sigma mode.
@@ -2878,9 +2971,9 @@ class KineticsFitter(KineticsFitterGeneral):
             p0_low += [-_ONSET_LIMIT_SECONDS] * n_unq_smax
             p0_high += [_ONSET_LIMIT_SECONDS] * n_unq_smax
 
-            amp_start = insert_idx + n_unq_smax
-            p0_low += [x/50 for x in p0[amp_start:]]
-            p0_high += [x*25 for x in p0[amp_start:]]
+            smax_low, smax_high = self._two_site_amplitude_bounds(p0[insert_idx + n_unq_smax:], observed_smax)
+            p0_low += smax_low
+            p0_high += smax_high
 
             global_fit_params, cov, fitted_values_assoc, fitted_values_disso = fit_two_site_assoc_and_disso(
                 **kwargs,
