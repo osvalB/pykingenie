@@ -67,6 +67,7 @@ from .qc import _DEFAULT_POSTFIT_QC
 
 _ONSET_LIMIT_SECONDS = 0.25
 _DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
+_HETEROGENEOUS_KOFF_FLOOR = 1e-9
 _MAX_WASH_GAIN = 100.
 
 
@@ -3052,6 +3053,11 @@ class KineticsFitter(KineticsFitterGeneral):
         Kd1 represents the higher-affinity site. The final ordered fit tries
         both assignments of the initial off-rates and their fractions.
 
+        If either off-rate is within 1% of the common lower bound, repeat
+        the ordered fit once from the same start with both off-rate floors
+        lowered tenfold (minimum 1e-9 per second). Retain the retry and its
+        bounds only if RSS on the fitted observations falls by more than 1%.
+
         Parameters
         ----------
         shared_smax : bool, optional
@@ -3189,7 +3195,7 @@ class KineticsFitter(KineticsFitterGeneral):
         min_koff = np.min([best_koff1, best_koff2, 1e-3])
         max_koff = np.max([best_koff1, best_koff2, 10.0])
 
-        min_koff = np.max([min_koff, 1e-9])
+        min_koff = np.max([min_koff, _HETEROGENEOUS_KOFF_FLOOR])
         max_koff = np.min([max_koff, 10.0])
 
         low_bounds = [min_kd, min_koff, min_kd*10, min_koff, 0.01]
@@ -3217,13 +3223,34 @@ class KineticsFitter(KineticsFitterGeneral):
             **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
         }
 
-        fit, cov, fit_vals_assoc, fit_vals_disso = fit_two_site_heterogeneous_ligand_assoc_and_disso(
-            **kwargs,
-            initial_parameters=p0,
-            low_bounds=low_bounds,
-            high_bounds=high_bounds,
-            order_kd=True,
+        fit_ordered = partial(
+            fit_two_site_heterogeneous_ligand_assoc_and_disso,
+            **kwargs, initial_parameters=p0, high_bounds=high_bounds, order_kd=True,
         )
+        result = fit_ordered(low_bounds=low_bounds)
+
+        # The grid can put its own off-rate estimate at the lower bound.
+        # Affinity order does not say which site dissociates more slowly.
+        params = result[0]
+        if min_koff > _HETEROGENEOUS_KOFF_FLOOR and min(params[1], params[3]) <= 1.01 * min_koff:
+            def rss(solution):
+                return self._grid_rss(
+                    self.assoc_lst, solution[2], self.time_assoc_lst,
+                    self.disso_lst, solution[3], self.time_disso_lst,
+                )
+
+            retry_low = low_bounds.copy()
+            retry_low[1] = retry_low[3] = max(min_koff / 10, _HETEROGENEOUS_KOFF_FLOOR)
+            try:
+                retry = fit_ordered(low_bounds=retry_low)
+            except (RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError):
+                # A failed optional retry leaves the original fit and bounds intact.
+                pass
+            else:
+                if rss(retry) < 0.99 * rss(result):
+                    result, low_bounds = retry, retry_low
+
+        fit, cov, fit_vals_assoc, fit_vals_disso = result
 
         self.signal_assoc_fit = fit_vals_assoc
         self.signal_disso_fit = fit_vals_disso
