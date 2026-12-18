@@ -32,17 +32,58 @@ def controlled_fit(rows, *, model='one_site_dissociation', params=(1.5,)):
     return analyzer
 
 
-@pytest.mark.parametrize('width, expected', [
-    (2.499, 'pass'), (2.5, 'warn'), (12.499, 'warn'), (12.5, 'fail'), (30, 'fail'),
+@pytest.mark.parametrize('width, plain, other', [
+    (2.499, 'pass', 'pass'), (2.5, 'pass', 'warn'),
+    (4.999, 'pass', 'warn'), (5., 'warn', 'warn'),
+    (12.499, 'warn', 'warn'), (12.5, 'warn', 'fail'),
+    (19.999, 'warn', 'fail'), (20., 'fail', 'fail'),
 ])
-def test_inclusive_thresholds(width, expected):
-    analyzer = controlled_fit([profile(KOFF, 0.6, 0.6 * width)], params=[1.])
+def test_inclusive_thresholds_per_fit_in_a_mixed_batch(width, plain, other):
+    interval = profile(KOFF, 0.6, 0.6 * width)
+    analyzer = controlled_fit([interval], params=[1.])
+    two_site = controlled_fit([profile(KD), interval], model='two_site_association_and_dissociation',
+                              params=[1.5, 1.]).fittings['sample']
+    two_site.fit_sigma = False
+    analyzer.add_fitting(two_site, 'two_site')
+
+    rss = analyzer.check_rss_precision()
+    combined = analyzer.classify_posterror_qc()
+    for name, expected in [('sample', plain), ('two_site', other)]:
+        row = rss[name]['parameters'].set_index('Parameter').loc[KOFF]
+        assert rss[name]['flag'] == row['Flag'] == combined[name]['flag'] == expected
+        assert row['Width (fold)'] == pytest.approx(width)
+        assert bool(rss[name]['reasons']) == (expected != 'pass')
+
+
+@pytest.mark.parametrize('model, transport, expected', [
+    ('one_site_association', False, 'pass'),
+    ('one_site_association_and_dissociation', False, 'pass'),
+    ('one_site_association_and_dissociation', True, 'warn'),
+    ('one_site_if_assoc_and_disso', False, 'warn'),
+])
+def test_only_plain_one_site_kinetics_get_wider_limits(model, transport, expected):
+    labels = [KD, KOFF]
+    if transport:
+        labels.append('Ktr 1 [signal/(µM·s)]')
+    if model == 'one_site_if_assoc_and_disso':
+        labels = ['k_on [1/(s*µM)]', KOFF, 'k_c [1/s]', 'k_rev [1/s]']
+    analyzer = controlled_fit([profile(label, upper=4.) for label in labels],
+                              model=model, params=[1.5] * len(labels))
+    fit = analyzer.fittings['sample']
+    fit.fit_ktr, fit.fixed_t0 = transport, True
     result = analyzer.check_rss_precision()['sample']
-    row = result['parameters'].iloc[0]
-    assert result['flag'] == row['Flag'] == expected
-    assert row['Width (fold)'] == pytest.approx(width)
-    assert analyzer.classify_posterror_qc()['sample']['flag'] == expected
-    assert bool(result['reasons']) == (expected != 'pass')
+    assert result['parameters']['Flag'].eq(expected).all()
+    assert result['flag'] == expected
+
+
+def test_plain_one_site_steady_state_uses_wider_limits():
+    doses = np.geomspace(.02, 15., 12)
+    fit = fit_titration(doses, steady_state_one_site(doses, 5., .5))
+    fit.df_fit_ci95_details = pd.DataFrame([profile(KD, .25, 1.)])
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'titration')
+    assert analyzer.classify_posterror_qc()['titration']['flag'] == 'pass'
+    assert analyzer.check_rss_precision(rss_width_warn=2.5)['titration']['flag'] == 'warn'
 
 
 @pytest.mark.parametrize('estimate', [0.59, 1.5, 0., -1., np.nan, np.inf])
@@ -235,7 +276,9 @@ def test_missing_primary_profiles_warn():
 
 def test_independent_configuration_and_one_call_overrides():
     analyzer = controlled_fit([profile(KOFF, upper=10.)])
-    assert analyzer.posterror_qc == PostErrorQCConfig(rss_width_warn=2.5, rss_width_fail=12.5)
+    assert analyzer.posterror_qc == PostErrorQCConfig()
+    assert analyzer.posterror_qc.rss_width_limits(one_to_one=True) == (5., 20.)
+    assert analyzer.posterror_qc.rss_width_limits(one_to_one=False) == (2.5, 12.5)
     assert analyzer.check_rss_precision(rss_width_warn=11)['sample']['flag'] == 'pass'
     assert analyzer.check_rss_precision(rss_width_fail=10)['sample']['flag'] == 'fail'
     assert analyzer.check_rss_precision()['sample']['flag'] == 'warn'
@@ -246,9 +289,21 @@ def test_independent_configuration_and_one_call_overrides():
     assert analyzer.check_rss_precision() == {}
 
 
+def test_explicit_thresholds_override_model_defaults_independently():
+    analyzer = controlled_fit([profile(KOFF, upper=15.)])
+    analyzer.set_posterror_qc(loo_cv_warn=33, rss_width_warn=2.5)
+    assert analyzer.classify_posterror_qc()['sample']['flag'] == 'warn'
+    assert analyzer.check_rss_precision(rss_width_fail=12.5)['sample']['flag'] == 'fail'
+    assert analyzer.check_rss_precision()['sample']['flag'] == 'warn'
+    analyzer.set_posterror_qc(PostErrorQCConfig(rss_width_warn=2.5, rss_width_fail=12.5))
+    assert analyzer.classify_posterror_qc()['sample']['flag'] == 'fail'
+    analyzer.set_posterror_qc(rss_width_fail=None)
+    assert analyzer.classify_posterror_qc()['sample']['flag'] == 'warn'
+
+
 @pytest.mark.parametrize('overrides', [
     {'rss_width_warn': 0.9}, {'rss_width_warn': np.nan}, {'rss_width_fail': np.inf},
-    {'rss_width_fail': True}, {'rss_width_fail': 2.5}, {'rss_width_warn': 12.5},
+    {'rss_width_fail': True}, {'rss_width_fail': 5}, {'rss_width_warn': 12.5},
 ])
 def test_reject_invalid_widths(overrides):
     with pytest.raises(ValueError, match='rss_width_'):

@@ -1818,7 +1818,9 @@ class KineticsAnalyzer:
         ----------
         rss_width_warn, rss_width_fail : float, optional
             Per-call overrides for the inclusive warning and failure thresholds
-            on the upper/lower 95% confidence limit ratio. Defaults are 2.5 and 12.5.
+            on the upper/lower 95% confidence limit ratio across models.
+            Plain 1:1 fits default to 5 and 20. All other models, including
+            mass transport and induced fit, default to 2.5 and 12.5.
 
         Returns
         -------

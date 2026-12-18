@@ -6,9 +6,9 @@ Surface fitting quality control
 These rules apply to surface-based SPR and BLI fits in multi-cycle kinetics
 (MCK) and single-cycle kinetics (SCK). Pre-fit QC classifies the
 measured sensorgrams for steady-state and kinetic fitting independently. Post-fit
-QC classifies the active kinetic fit for a dataset. The same QC thresholds apply
-to all surface binding models, including 1:1, mass transport, induced fit,
-two-site models, heterogeneous ligand, and bivalent analyte.
+QC classifies the active kinetic fit for a dataset. Post-error QC assesses
+parameter uncertainty. Plain 1:1 fits allow wider RSS intervals than the
+other surface models. The pre-fit, post-fit and LOO thresholds are shared.
 
 Pre-fit and post-fit QC are enabled by default. The analyzer accepts
 ``PreFitQCConfig`` and ``PostFitQCConfig`` objects at initialization.
@@ -1042,13 +1042,22 @@ tolerance of 1e-6 at either endpoint. A parameter that fails this check
 retains its reported width, even when the interval is narrow.
 
 For estimates that meet these conditions, the width is the upper 95%
-limit divided by the lower 95% limit. For example, an estimate of 4 nM
-with limits of 2 and 5 nM gives a 2.5-fold width and a warning. The
-default thresholds are inclusive.
+limit divided by the lower 95% limit. The default warning and failure
+thresholds are inclusive.
 
-* ``pass`` below 2.5-fold
-* ``warn`` from 2.5-fold up to, but excluding, 12.5-fold
-* ``fail`` at 12.5-fold or above
+================  ==============  ======================  =================
+Model             Pass            Warn                    Fail
+================  ==============  ======================  =================
+Plain 1:1         Below 5-fold    5 to below 20-fold      20-fold or more
+All other models  Below 2.5-fold  2.5 to below 12.5-fold  12.5-fold or more
+================  ==============  ======================  =================
+
+Plain ``one_to_one`` includes joint, association-only, dissociation-only
+and steady-state fits. Mass transport (``one_to_one_mtl``) and induced fit
+(``one_to_one_if``) use the stricter limits along with all other models.
+For example, an estimate of 4 nM with limits of 2 and 8 nM has a 4-fold
+width. It passes for plain 1:1 and warns for mass transport. The interval
+itself is unchanged.
 
 **A single ``target_not_reached`` endpoint fails the parameter.** This
 applies even when the other limit is resolved, discarded or unevaluated.
@@ -1078,10 +1087,14 @@ limits, endpoint statuses, fold width, flag and reason.
 
 Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,
 with ``analysis.set_posterror_qc()``, or as one-call overrides to
-``check_rss_precision()``. Use fold ratios satisfying
-``1 <= rss_width_warn < rss_width_fail``. Changing these thresholds does
-not affect the missing-endpoint rules. When ``posterror_qc=False``, the
-check returns an empty dictionary.
+``check_rss_precision()``. Each explicit value applies to every model.
+An unset threshold keeps its model-specific default. Use ``None`` in the
+configuration to restore that default. Both pairs must satisfy
+``1 <= rss_width_warn < rss_width_fail``. For example, to use the stricter
+limits for all fits, call
+``analysis.set_posterror_qc(rss_width_warn=2.5, rss_width_fail=12.5)``.
+These settings leave the missing-endpoint rules unchanged. When
+``posterror_qc=False``, the check returns an empty dictionary.
 
 .. _surface-posterror-qc:
 

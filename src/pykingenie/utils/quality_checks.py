@@ -173,7 +173,7 @@ def loo_influence(fit, config):
     return result
 
 
-def _rss_interval(estimate, lower, upper, lower_status, upper_status, config):
+def _rss_interval(estimate, lower, upper, lower_status, upper_status, warn, fail):
     """Check endpoint status, containment of the saved estimate and fold width."""
     statuses = {'lower': lower_status, 'upper': upper_status}
     for status, flag, reason in (
@@ -198,7 +198,7 @@ def _rss_interval(estimate, lower, upper, lower_status, upper_status, config):
             or (estimate > upper and not isclose(estimate, upper, rel_tol=1e-6))):
         return width, 'fail', 'The 95% RSS interval excludes the saved estimate.'
 
-    flag = _variability_flag(width, config.rss_width_warn, config.rss_width_fail)
+    flag = _variability_flag(width, warn, fail)
     reason = None if flag == 'pass' else f'95% interval spans {width:.4g}-fold ({flag}).'
     return width, flag, reason
 
@@ -212,6 +212,11 @@ def rss_precision(fit, config):
         return {'flag': 'warn', 'reasons': ['No RSS profile details available.'],
                 'parameters': pd.DataFrame(columns=columns)}
 
+    # Joint 1:1 fits share their model name with mass transport.
+    one_to_one = fit.model in ('steady_state_one_site', 'one_site_association', 'one_site_dissociation') or (
+        fit.model == 'one_site_association_and_dissociation' and not fit.fit_ktr)
+    limits = config.rss_width_limits(one_to_one=one_to_one)
+
     # Match by label because group order and excluded parameters vary by model.
     profiles = details.set_index('Parameter')
     rows = []
@@ -220,7 +225,7 @@ def rss_precision(fit, config):
             lower, upper, left, right = profiles.loc[label, endpoints]
         else:
             lower, upper, left, right = np.nan, np.nan, 'not_evaluated', 'not_evaluated'
-        width, flag, reason = _rss_interval(value, lower, upper, left, right, config)
+        width, flag, reason = _rss_interval(value, lower, upper, left, right, *limits)
         if label in profiles.index and flag != 'fail':
             profile = profiles.loc[label]
             regions = profile.get('95% CI regions')

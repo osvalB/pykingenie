@@ -330,9 +330,11 @@ class PostErrorQCConfig:
         Minimum coefficient of variation in percent for a parameter failure.
         Default 60. Only a primary parameter can fail the overall check.
     rss_width_warn : float, optional
-        Minimum upper/lower 95% confidence limit ratio for a warning. Default 2.5.
+        Override the minimum upper/lower 95% confidence limit ratio for a
+        warning across models. None uses 5 for plain 1:1 and 2.5 otherwise.
     rss_width_fail : float, optional
-        Minimum ratio for a parameter failure. Default 12.5. Failure to reach
+        Override the minimum ratio for a parameter failure across models.
+        None uses 20 for plain 1:1 and 12.5 otherwise. Failure to reach
         the RSS threshold on either side also fails the parameter.
     loo_coverage_pass : float, optional
         Coverage must exceed this percentage to pass. Default 75.
@@ -348,8 +350,8 @@ class PostErrorQCConfig:
 
     loo_cv_warn: float = 30.0
     loo_cv_fail: float = 60.0
-    rss_width_warn: float = 2.5
-    rss_width_fail: float = 12.5
+    rss_width_warn: float | None = None
+    rss_width_fail: float | None = None
     loo_coverage_pass: float = 75.0
     loo_coverage_fail: float = 40.0
     loo_influence_warn: float = 3.0
@@ -365,8 +367,16 @@ class PostErrorQCConfig:
         _validate_number('loo_influence_warn', self.loo_influence_warn, minimum=1)
         _validate_number('loo_influence_fail', self.loo_influence_fail, minimum=self.loo_influence_warn,
                          include_minimum=False)
-        _validate_number('rss_width_warn', self.rss_width_warn, minimum=1)
-        _validate_number('rss_width_fail', self.rss_width_fail, minimum=self.rss_width_warn, include_minimum=False)
+        for one_to_one in (False, True):
+            warn, fail = self.rss_width_limits(one_to_one=one_to_one)
+            _validate_number('rss_width_warn', warn, minimum=1)
+            _validate_number('rss_width_fail', fail, minimum=warn, include_minimum=False)
+
+    def rss_width_limits(self, *, one_to_one: bool) -> tuple[float, float]:
+        """Return inclusive warning and failure widths for the selected model."""
+        warn, fail = (5.0, 20.0) if one_to_one else (2.5, 12.5)
+        return (warn if self.rss_width_warn is None else self.rss_width_warn,
+                fail if self.rss_width_fail is None else self.rss_width_fail)
 
 
 _DEFAULT_POSTERROR_QC = PostErrorQCConfig()
