@@ -32,7 +32,7 @@ from .signal_surface import (
 from .math import get_rss, rss_p
 
 from .fitting_general import (
-    _curve_fit_with_local_smax, curve_fit_log_scale, expand_high_bound, expand_low_bound,
+    _curve_fit_with_local_smax, _curve_fit_with_rank, curve_fit_log_scale, expand_high_bound, expand_low_bound,
 )
 
 from .math import single_exponential
@@ -3129,7 +3129,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     fit_signal_ratio=False, signal_ratio_value=1.0,
     assoc_mask_lst=None, disso_mask_lst=None,
     *, fit_initial_state_at=None, cycle_id=None, cycle_transitions=None,
-    phase_switches=None, association_delays=None, _profile_populations=False,
+    phase_switches=None, association_delays=None, _profile_populations=False, _return_rank=False,
 ):
     """
     Global fit to association and dissociation traces - one-to-one binding model with induced fit.
@@ -3211,6 +3211,9 @@ def fit_induced_fit_sites_assoc_and_disso(
         consecutive block. Use None for independent traces. When omitted,
         the fitter uses its historical timing rules.
 
+    _return_rank : bool, optional
+        Append the numerical Jacobian rank for internal start comparisons.
+
     Returns
     -------
     list
@@ -3221,6 +3224,8 @@ def fit_induced_fit_sites_assoc_and_disso(
         Fitted values for each association signal, same dimensions as assoc_signal_lst.
     list
         Fitted values for each dissociation signal, same dimensions as disso_signal_lst.
+    int, optional
+        Jacobian rank, only when requested by the full-data fitter.
     """
     # Edited with AI assistance and reviewed by a human in PR #16: carry-over only for single-cycle steps, and t0 is passed to the model.
     # Edited with AI assistance: optional global signal ratio between the induced (ES) and intermediate (E·S) complex.
@@ -3322,8 +3327,11 @@ def fit_induced_fit_sites_assoc_and_disso(
     fit_fx_points, signal_points = _fit_points(
         fit_fx, all_signal,
         _concat_masks([assoc_mask_lst, disso_mask_lst], [assoc_signal_lst, disso_signal_lst]))
-    solver = _population_profile_solver(curve_fit, len(state_layout) if _profile_populations else 0)
-    global_fit_params, cov = solver(
+    # Only the full-data start comparison needs the optimizer's numerical rank.
+    # Grid fits and constrained profile / LOO refits retain their original solver.
+    solver = (_curve_fit_with_rank if _return_rank else
+              _population_profile_solver(curve_fit, len(state_layout) if _profile_populations else 0))
+    solution = solver(
         fit_fx_points, xdata=1, ydata=signal_points,
         p0=initial_parameters,
         bounds=(low_bounds, high_bounds),
@@ -3331,6 +3339,7 @@ def fit_induced_fit_sites_assoc_and_disso(
     )
 
     # Predict
+    global_fit_params, cov = solution[:2]
     predicted = fit_fx(1, *global_fit_params)
 
     # Split fitted values using pre-computed offsets
@@ -3342,7 +3351,8 @@ def fit_induced_fit_sites_assoc_and_disso(
     for _k in range(_n_traces):
         fitted_values_disso.append(predicted[_d_offsets[_k]:_d_offsets[_k + 1]])
 
-    return global_fit_params, cov, fitted_values_assoc, fitted_values_disso
+    result = global_fit_params, cov, fitted_values_assoc, fitted_values_disso
+    return (*result, solution[2]) if _return_rank else result
 
 
 def fit_one_site_assoc_and_disso_ktr(assoc_signal_lst, assoc_time_lst, analyte_conc_lst,

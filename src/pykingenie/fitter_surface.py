@@ -70,6 +70,34 @@ _DISSOCIATION_RATE_BOUNDS = (1e-7, 10.0)
 _MAX_WASH_GAIN = 100.
 
 
+def _if_sampling_interval(assoc_times, disso_times, options):
+    """Median positive step between adjacent fitted samples within a phase."""
+    intervals = []
+    for times, masks in ((assoc_times, options['assoc_mask_lst']),
+                         (disso_times, options['disso_mask_lst'])):
+        for i, time in enumerate(times):
+            steps = np.diff(np.asarray(time, dtype=float))
+            valid = np.isfinite(steps) & (steps > 0)
+            if masks is not None:
+                valid &= masks[i][1:] & masks[i][:-1]
+            if valid.any():
+                intervals.append(steps[valid])
+    return float(np.median(np.concatenate(intervals))) if intervals else None
+
+
+def _if_retry_start(grid, tried, start, rank_deficient, dt):
+    """Choose at most one untried grid point with a well-sampled starting transition."""
+    if dt is None or (not rank_deficient and (start[2] + start[3]) * dt <= 1):
+        return None
+    # Aim for ten samples per relaxation time at initialization only. The
+    # optimizer can still converge to a faster transition.
+    for candidate in grid[tried:]:
+        _, kc, krev, _ = candidate
+        if (kc + krev) * dt <= 0.1:
+            return candidate
+    return None
+
+
 def _relative_standard_errors(fit, cov):
     """Return percentage standard errors, undefined for zero estimates."""
     magnitude = np.abs(np.asarray(fit, dtype=float))
@@ -3913,7 +3941,12 @@ class KineticsFitter(KineticsFitterGeneral):
         induced fit model from up to three starting points. By default it stops
         at the first successful fit. When the fitted signal ratio bounds exclude
         1, it keeps the successful fit with the lowest residual sum of squares.
-        
+
+        If the selected start has a relaxation time shorter than the median
+        sampling interval or its fitted Jacobian is rank deficient, the fitter
+        tries one more grid point, if available, with at least ten samples per
+        initial relaxation time. The fit with lower full-data RSS is retained.
+
         Parameters
         ----------
         shared_smax : bool, optional
@@ -4031,8 +4064,11 @@ class KineticsFitter(KineticsFitterGeneral):
         compare_starts = fit_signal_ratio and not signal_ratio_bounds[0] <= 1 <= signal_ratio_bounds[1]
         best_rss = np.inf
 
-        for _, best_kc, best_krev, best_params in grid_results[:n_starts]:
+        options = self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst)
 
+        def fit_start(candidate):
+            """Use this candidate's own guesses and bounds for the full fit."""
+            _, best_kc, best_krev, best_params = candidate
             # Insert the kc and krev parameters into the p0, low_bounds and high_bounds lists
             start      = list(p0)
             start_low  = list(low_bounds)
@@ -4070,36 +4106,47 @@ class KineticsFitter(KineticsFitterGeneral):
             start_low[1]  = best_params[1] / factor  # koff
             start_high[1] = best_params[1] * factor
 
+            result = fit_induced_fit_sites_assoc_and_disso(
+                self.assoc_lst, self.time_assoc_lst, self.lig_conc_lst,
+                self.disso_lst, self.time_disso_lst, start, start_low, start_high,
+                smax_idx=self.smax_id, shared_smax=shared_smax, fixed_t0=True,
+                max_nfev=400 * len(start), fit_signal_ratio=fit_signal_ratio,
+                _return_rank=True, **options)
+            rss = self._grid_rss(self.assoc_lst, result[2], self.time_assoc_lst,
+                                 self.disso_lst, result[3], self.time_disso_lst)
+            return rss, result, start, start_low, start_high
+
+        for tried, candidate in enumerate(grid_results[:n_starts], start=1):
             try:
-                result = fit_induced_fit_sites_assoc_and_disso(
-                    self.assoc_lst,self.time_assoc_lst,self.lig_conc_lst,
-                    self.disso_lst,self.time_disso_lst,
-                    start,start_low,start_high,
-                    smax_idx=self.smax_id,
-                    shared_smax=shared_smax,
-                    fixed_t0=True,
-                    max_nfev=400 * len(start),
-                    fit_signal_ratio=fit_signal_ratio,
-                    **self._joint_fit_options(self.time_assoc_lst, self.time_disso_lst))
+                trial = fit_start(candidate)
             except RuntimeError as error:
                 last_error = error
                 continue
 
+            if trial[0] < best_rss:
+                best_rss = trial[0]
+                best = trial
             if not compare_starts:
-                best = (result, start, start_low, start_high)
                 break
-
-            rss = self._grid_rss(self.assoc_lst, result[2], self.time_assoc_lst,
-                                 self.disso_lst, result[3], self.time_disso_lst)
-            if rss < best_rss:
-                best_rss = rss
-                best = (result, start, start_low, start_high)
 
         if best is None:
             raise last_error if last_error is not None else RuntimeError(
                 "The induced-fit model could not be fitted from any starting point.")
 
-        (fit, cov, fit_vals_assoc, fit_vals_disso), p0, low_bounds, high_bounds = best
+        _, (params, _, _, _, rank), start, _, _ = best
+        dt = _if_sampling_interval(self.time_assoc_lst, self.time_disso_lst, options)
+        retry = _if_retry_start(grid_results, tried, start, rank < len(params), dt)
+        if retry is not None:
+            try:
+                trial = fit_start(retry)
+            except (RuntimeError, ValueError):
+                # An optional retry must not invalidate a converged fit.
+                pass
+            else:
+                if trial[0] < best_rss:
+                    best = trial
+
+        _, (fit, cov, fit_vals_assoc, fit_vals_disso, _), p0, low_bounds, high_bounds = best
 
         self.signal_assoc_fit = fit_vals_assoc
         self.signal_disso_fit = fit_vals_disso

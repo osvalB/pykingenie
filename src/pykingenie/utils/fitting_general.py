@@ -319,6 +319,12 @@ def _curve_fit_with_local_smax(f, xdata, ydata, p0, bounds, *, local_smax, **kwa
     if local_smax is None:
         return curve_fit(f, xdata, ydata, p0=p0, bounds=bounds, **kwargs)
 
+    fit, cov, _ = _curve_fit_with_rank(f, xdata, ydata, p0, bounds, local_smax=local_smax, **kwargs)
+    return fit, cov
+
+
+def _curve_fit_with_rank(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
+    """Return a bounded unweighted fit and the Jacobian rank used for its covariance."""
     y = np.asarray_chkfinite(ydata, dtype=float)
     if not y.size:
         raise ValueError("ydata must not be empty")
@@ -330,12 +336,18 @@ def _curve_fit_with_local_smax(f, xdata, ydata, p0, bounds, *, local_smax, **kwa
     if not result.success:
         raise RuntimeError("Optimal parameters not found: " + result.message)
 
-    return result.x, _least_squares_covariance(result.jac, 2 * result.cost, local_smax=local_smax)
+    cov, rank = _least_squares_covariance_and_rank(result.jac, 2 * result.cost, local_smax=local_smax)
+    return result.x, cov, rank
 
 
 def _least_squares_covariance(jacobian, rss, *, local_smax=None):
     """Estimate covariance for an unweighted fit at its final parameter values."""
-    # Match curve_fit's pseudoinverse cutoff and residual variance scaling.
+    cov, _ = _least_squares_covariance_and_rank(jacobian, rss, local_smax=local_smax)
+    return cov
+
+
+def _least_squares_covariance_and_rank(jacobian, rss, *, local_smax=None):
+    """Match curve_fit's pseudoinverse cutoff and residual variance scaling."""
     m, n = jacobian.shape
     eps = np.finfo(float).eps
     _, s, vt = svd(jacobian, full_matrices=False)
@@ -345,7 +357,7 @@ def _least_squares_covariance(jacobian, rss, *, local_smax=None):
     if m <= n or np.isnan(cov).any():
         warnings.warn("Covariance of the parameters could not be estimated",
                       OptimizeWarning, stacklevel=2)
-        return np.full((n, n), np.inf)
+        return np.full((n, n), np.inf), rank
     cov *= rss / (m - n)
 
     # A truncated pseudoinverse can give an unidentifiable Smax nearly zero
@@ -355,7 +367,7 @@ def _least_squares_covariance(jacobian, rss, *, local_smax=None):
         unresolved = np.arange(n)[local_smax][lost]
         cov[unresolved, :] = np.nan
         cov[:, unresolved] = np.nan
-    return cov
+    return cov, rank
 
 
 def curve_fit_log_scale(f, xdata, ydata, p0, bounds, *, local_smax=None, **kwargs):
