@@ -24,7 +24,7 @@ from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
     dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
     inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_influence, loo_robustness,
-    plateau_saturation, posterror_summary, rss_precision,
+    plateau_saturation, posterror_summary, rss_precision, steady_state_fit_errors,
 )
 
 from .solution_exp import SolutionBasedExp
@@ -128,6 +128,34 @@ def _bound_failures(fitter, near, *, upper_limit=False):
     return near['Binding'] & ~is_limit
 
 
+def _bound_reasons(fitter, table, *, upper_limit=False):
+    """Group near-bound parameters by severity, naming each parameter once."""
+    fail, warn = [], []
+    near = table.dropna(subset='Near bound')
+    fails = _bound_failures(fitter, near, upper_limit=upper_limit)
+    for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
+        if len(parameters):
+            # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
+            names = parameters['Parameter'].str.split().str[0].unique()
+            reasons.append(f"at a fitting bound: {', '.join(names)}")
+    return fail, warn
+
+
+def _rmse_decision(config, scored, flagged, units):
+    """Apply the same fraction rule to scored kinetic curves or steady-state groups."""
+    if not scored:
+        return 'not_evaluated', 'the fit error could not be evaluated'
+    fraction = config.rmse_min_flagged_curve_fraction
+    amount = 'half' if fraction == 0.5 else f'{fraction * 100:g}%'
+    fail = config.rmse_fail_threshold_percent
+    if fail is not None and flagged.count('fail') / scored >= fraction:
+        return 'fail', f'fit error above {fail:g}% in at least {amount} of the {units}'
+    if len(flagged) / scored >= fraction:
+        warn = config.rmse_warn_threshold_percent
+        return 'warn', f'fit error of at least {warn:g}% in at least {amount} of the {units}'
+    return 'pass', None
+
+
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -201,11 +229,12 @@ class KineticsAnalyzer:
 
     @property
     def postfit_qc_results(self) -> dict:
-        """Post-fit QC verdicts by fitting name from the latest kinetic submission.
+        """Post-fit QC verdicts from the latest steady-state or kinetic submission.
 
         The dictionary is empty until a submission runs post-fit QC. Changing
         the post-fit settings clears previous verdicts. Use
-        ``classify_kinetics_fits()`` to evaluate existing active fits.
+        ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to evaluate
+        existing active fits without replacing these verdicts.
 
         Returns
         -------
@@ -1330,6 +1359,20 @@ class KineticsAnalyzer:
                               f"{classification[name]['reasons'][kind]}.", stacklevel=3)
         return not_allowed
 
+    def _record_postfit_qc(self, name, *, steady_state=False):
+        """Record QC for one converged surface fit, preserving it if QC is unavailable."""
+        if self.postfit_qc is False or not isinstance(self.fittings[name], KineticsFitter):
+            return
+        classify = self.classify_steady_state_fits if steady_state else self.classify_kinetics_fits
+        try:
+            verdict = classify(fitting_names=(name,)).get(name)
+        except Exception as error:
+            verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+        if verdict is None:
+            kind = 'steady-state' if steady_state else 'kinetic'
+            verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated without {kind} bounds']}
+        self._postfit_qc_results[name] = verdict
+
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False):
         """
         Submit steady-state fitting for all fitting objects whose data allow it.
@@ -1343,6 +1386,10 @@ class KineticsAnalyzer:
         result for that sample. Saved fits remain available through
         ``restore_fit_result()``. If a fit fails, a warning names the sample
         and the other samples are still fitted.
+
+        By default, each successful fit receives a bounds and nRMSE verdict
+        in ``postfit_qc_results``. A warning or failure leaves the fit active.
+        Passing ``force=True`` still runs post-fit QC.
 
         Parameters
         ----------
@@ -1366,6 +1413,7 @@ class KineticsAnalyzer:
         if fitting_model not in _STEADY_STATE_COUNTS:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
+        self._postfit_qc_results = {}
         classification = {} if force or self.prefit_qc is False else self.classify_fittings(
             steady_state_model=fitting_model, fit_sigma=fit_sigma)
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
@@ -1399,6 +1447,8 @@ class KineticsAnalyzer:
                     if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
                         kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
+                else:
+                    self._record_postfit_qc(name, steady_state=True)
             else:
                 kf._set_default_smax_factor()
         self._refresh_kinetic_table()
@@ -1624,14 +1674,7 @@ class KineticsAnalyzer:
                 continue
             else:
                 successful_fits.append(kf)
-                if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
-                    try:
-                        verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
-                    except Exception as error:
-                        verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
-                    if verdict is None:
-                        verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
-                    self._postfit_qc_results[name] = verdict
+                self._record_postfit_qc(name)
 
             if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
                 try:
@@ -1973,8 +2016,8 @@ class KineticsAnalyzer:
             One entry per fitting, keyed by fitting name. Fittings whose active
             fit is not of that kind are left out. Each entry has:
 
-            - 'flag': 'error' for a binding parameter near either bound, with
-              two model-specific rules. Only Kd1 and k_off1 trigger errors
+            - 'flag': 'fail' for a binding parameter near either bound, with
+              two model-specific rules. Only Kd1 and k_off1 trigger failures
               for bivalent analyte, and only k_on and k_off for induced fit.
               Other parameters in these models warn, including k_a2, k_d2,
               k_c and k_rev. The flag is 'warn' for warnings alone and
@@ -2017,7 +2060,7 @@ class KineticsAnalyzer:
 
             near = df[at_low | at_high]
             fails = _bound_failures(self.fittings[name], near)
-            flag = 'error' if fails.any() else 'warn' if not near.empty else 'pass'
+            flag = 'fail' if fails.any() else 'warn' if not near.empty else 'pass'
             results[name] = {'flag': flag, 'parameters': df}
 
         return results
@@ -2097,6 +2140,20 @@ class KineticsAnalyzer:
 
         return results
 
+    def _rmse_config(self, threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise=None):
+        """Apply one-call overrides using the same validation as the analyzer settings."""
+        config = self.postfit_qc or _DEFAULT_POSTFIT_QC
+        changes = {}
+        if threshold_percent is not None:
+            changes['rmse_warn_threshold_percent'] = threshold_percent
+        if fail_threshold_percent is not ...:
+            changes['rmse_fail_threshold_percent'] = fail_threshold_percent
+        if min_response is not None:
+            changes['rmse_min_response'] = min_response
+        if min_signal_to_noise is not None:
+            changes['rmse_min_signal_to_noise'] = min_signal_to_noise
+        return replace(config, **changes) if changes else config
+
     def check_kinetics_fit_rmse(self, threshold_percent=None, min_response=None,
                                 fail_threshold_percent=..., min_signal_to_noise=None, *, _fitting_names=None):
         """Check the residual error of the active kinetics fit, per trace and fitted step.
@@ -2152,25 +2209,7 @@ class KineticsAnalyzer:
             negative, if fail_threshold_percent is below threshold_percent, or if any of
             them is not finite.
         """
-        config = self.postfit_qc or _DEFAULT_POSTFIT_QC
-        if threshold_percent is None:
-            threshold_percent = config.rmse_warn_threshold_percent
-        if fail_threshold_percent is ...:
-            fail_threshold_percent = config.rmse_fail_threshold_percent
-        if min_response is None:
-            min_response = config.rmse_min_response
-        if min_signal_to_noise is None:
-            min_signal_to_noise = config.rmse_min_signal_to_noise
-        if not 0 < threshold_percent < np.inf:
-            raise ValueError("threshold_percent must be a positive percentage, got " + repr(threshold_percent))
-        if not 0 <= min_response < np.inf:
-            raise ValueError("min_response must be finite and nonnegative, got " + repr(min_response))
-        if fail_threshold_percent is not None and not threshold_percent <= fail_threshold_percent < np.inf:
-            raise ValueError("fail_threshold_percent must be None or a percentage of at least "
-                             "threshold_percent, got " + repr(fail_threshold_percent))
-        if not 0 <= min_signal_to_noise < np.inf:
-            raise ValueError("min_signal_to_noise must be finite and nonnegative, got " + repr(min_signal_to_noise))
-
+        config = self._rmse_config(threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise)
         results = {}
         names = self.fittings_names if _fitting_names is None else _fitting_names
         for name in names:
@@ -2179,8 +2218,8 @@ class KineticsAnalyzer:
             if self.fittings[name].fit_params_kinetics is not None:
                 self._validate_surface_result(name)
             traces = kinetics_fit_errors(
-                self.fittings[name], threshold_percent, min_response,
-                fail_threshold_percent, min_signal_to_noise)
+                self.fittings[name], config.rmse_warn_threshold_percent, config.rmse_min_response,
+                config.rmse_fail_threshold_percent, config.rmse_min_signal_to_noise)
             flags = set(traces['Flag'])
             if 'fail' in flags:
                 flag = 'fail'
@@ -2190,6 +2229,83 @@ class KineticsAnalyzer:
                 flag = 'pass' if flags - {'low_signal'} == {'pass'} else 'not_evaluated'
             results[name] = {'flag': flag, 'traces': traces, 'flagged_curves': flagged_curves(traces)}
 
+        return results
+
+    def check_steady_state_fit_rmse(self, threshold_percent=None, min_response=None,
+                                    fail_threshold_percent=..., *, fitting_names=None):
+        """Score steady-state residuals per Smax group without refitting.
+
+        Divide RMSE by the maximum observed response among retained points in
+        the group. Each replicate contributes one residual. A group needs three
+        distinct positive concentrations and the whole fit needs positive
+        residual degrees of freedom. See :ref:`surface-ss-postfit-qc`.
+
+        Parameters
+        ----------
+        threshold_percent : float, optional
+            Warn at or above this percentage (default 5).
+        min_response : float, optional
+            Skip groups whose maximum response is at or below this value (default 0).
+        fail_threshold_percent : float or None, optional
+            Fail strictly above this percentage (default 10). None allows warnings only.
+        fitting_names : iterable of str, optional
+            Limit the check to these names. Omit to check all active steady-state fits.
+
+        Returns
+        -------
+        dict of str to dict
+            Each entry contains the dataset nRMSE ``flag``, ``reasons`` and a
+            ``groups`` table. Unscored groups do not vote. With no scored
+            groups the flag is ``not_evaluated``. Overrides apply to this call
+            only. Disabled post-fit QC uses the defaults for this diagnostic.
+        """
+        config = self._rmse_config(threshold_percent, min_response, fail_threshold_percent)
+        results = {}
+        names = self.fittings_names if fitting_names is None else fitting_names
+        for name in names:
+            fit = self.fittings[name]
+            if not isinstance(fit, KineticsFitter) or fit.fit_params_ss is None:
+                continue
+            self._validate_surface_result(name)
+            groups = steady_state_fit_errors(fit, config)
+            flags = groups['Flag']
+            scored = flags.isin(['pass', 'warn', 'fail']).sum()
+            high = flags[flags.isin(['warn', 'fail'])].tolist()
+            flag, reason = _rmse_decision(config, scored, high, 'Smax groups')
+            results[name] = {'flag': flag, 'reasons': [reason] if reason else [], 'groups': groups}
+        return results
+
+    def classify_steady_state_fits(self, *, fitting_names=None):
+        """Evaluate parameter bounds and nRMSE for active steady-state surface fits.
+
+        A Kd or fitted sigma near a bound fails the fit. Other parameters
+        near a bound contribute warnings. The group nRMSE verdict can also
+        warn or fail the fit. No scorable groups give a warning.
+        See :ref:`surface-ss-postfit-qc`.
+
+        Parameters
+        ----------
+        fitting_names : iterable of str, optional
+            Names to classify. Omit to evaluate all active steady-state fits.
+
+        Returns
+        -------
+        dict of str to dict
+            Each fit with a steady-state bounds table has a ``flag`` ('pass',
+            'warn' or 'fail') and ``reasons``, failures first. Returns an empty
+            dictionary when post-fit QC is disabled.
+        """
+        if self.postfit_qc is False:
+            return {}
+        bounds = self.check_parameter_bounds(kind='steady_state', _fitting_names=fitting_names)
+        errors = self.check_steady_state_fit_rmse(fitting_names=bounds)
+        results = {}
+        for name, check in bounds.items():
+            fail, warn = _bound_reasons(self.fittings[name], check['parameters'])
+            if name in errors:
+                error = errors[name]
+                (fail if error['flag'] == 'fail' else warn).extend(error['reasons'])
+            results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
         return results
 
     def classify_kinetics_fits(self, *, fitting_names=None):
@@ -2225,27 +2341,17 @@ class KineticsAnalyzer:
         config = self.postfit_qc
         if config is False:
             return {}
-        fail_threshold = config.rmse_fail_threshold_percent
-        flagged_fraction = config.rmse_min_flagged_curve_fraction
-        flagged_amount = 'half' if flagged_fraction == 0.5 else f'{flagged_fraction * 100:g}%'
         bounds = self.check_parameter_bounds(_fitting_names=fitting_names)
         fractions = self.check_dissociation_fraction(_fitting_names=bounds)
 
         results = {}
         for name, errors in self.check_kinetics_fit_rmse(_fitting_names=bounds).items():
-            fail, warn = [], []
             fit = self.fittings[name]
             fraction = fractions[name]
             upper_limit = fit.signal_disso_fit is not None and fraction['flag'] == 'warn'
 
             fitted = bounds[name]['parameters']
-            near = fitted.dropna(subset='Near bound')
-            fails = _bound_failures(self.fittings[name], near, upper_limit=upper_limit)
-            for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
-                if len(parameters):
-                    # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
-                    names = parameters['Parameter'].str.split().str[0].unique()
-                    reasons.append(f"at a fitting bound: {', '.join(names)}")
+            fail, warn = _bound_reasons(fit, fitted, upper_limit=upper_limit)
 
             # Only curves with at least one scored phase contribute to the fraction.
             traces = errors['traces']
@@ -2258,13 +2364,9 @@ class KineticsAnalyzer:
                     if (retained['Phase'].eq('Dissociation').all()
                             and doses.nunique() == 1 and doses.gt(0).all()):
                         warn.append('Kd and Smax may be poorly determined from washes at only one dose')
-                warn.append('the fit error could not be evaluated')
-            elif fail_threshold is not None and high.count('fail') / scored >= flagged_fraction:
-                fail.append(f'fit error above {fail_threshold:g}% '
-                            f'in at least {flagged_amount} of the curves')
-            elif len(high) / scored >= flagged_fraction:
-                warn.append(f'fit error of at least {config.rmse_warn_threshold_percent:g}% '
-                            f'in at least {flagged_amount} of the curves')
+            flag, reason = _rmse_decision(config, scored, high, 'curves')
+            if reason:
+                (fail if flag == 'fail' else warn).append(reason)
 
             if upper_limit:
                 warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')

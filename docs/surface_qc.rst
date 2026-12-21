@@ -3,23 +3,175 @@
 Surface fitting quality control
 ===============================
 
-These rules apply to surface-based SPR and BLI fits in multi-cycle kinetics
-(MCK) and single-cycle kinetics (SCK). Pre-fit QC classifies the
-measured sensorgrams for steady-state and kinetic fitting independently. Post-fit
-QC classifies the active kinetic fit for a dataset. Post-error QC assesses
-parameter uncertainty. Plain 1:1 fits allow wider RSS intervals than the
-other surface models. The pre-fit, post-fit and LOO thresholds are shared.
+.. figure:: figures/surface_qc.svg
+   :align: center
+   :width: 100%
+   :alt: Pre-fit QC selects eligible fits. Automatic post-fit QC checks
+         bounds and nRMSE for both fit types. Pass and warn lead to
+         uncertainty review. Post-error QC reports pass, warn, fail or
+         not evaluated.
 
-Pre-fit and post-fit QC are enabled by default. The analyzer accepts
-``PreFitQCConfig`` and ``PostFitQCConfig`` objects at initialization.
-Use ``set_prefit_qc()`` and ``set_postfit_qc()`` to change the settings.
-Pass ``False`` for either stage at initialization or to its setter to
-disable that stage. The corresponding classification method then
-returns an empty dictionary. The rules below use the default settings.
+   **Suggested workflow.** After a pass or warning, review the parameter
+   uncertainty. Investigate a failure before continuing. The analyzer
+   keeps converged fits available regardless of the verdict.
 
-When a fit has uncertainty estimates, call ``classify_posterror_qc()``
-to review them together. See :ref:`surface-posterror-qc` for the combined
-verdict and how to inspect the underlying checks.
+For surface-based SPR and BLI data, pre-fit QC checks each fit type
+independently. In multi-cycle kinetics (MCK), either, both or neither may
+be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
+
+The analyzer runs post-fit QC automatically for both fit types by default.
+Read ``analysis.postfit_qc_results`` after each submission. Each converged
+fit has a ``pass``, ``warn`` or ``fail`` verdict and a list of reasons.
+
+The default nRMSE thresholds are **5% for a warning** and **above 10%
+for a failure**. Kinetic fits use the association response span as the
+reference. Steady-state fits use the maximum observed response in each
+Smax group.
+
+All three QC stages are enabled by default. Choose the settings by the
+question you want to answer.
+
+* **Can I fit the measured curves?** :ref:`surface-prefit-qc` evaluates
+  steady-state and kinetic fitting separately. Use ``prefit_qc`` with
+  ``PreFitQCConfig`` or call ``set_prefit_qc()``.
+* **How well does the model fit the data?** :ref:`surface-postfit-qc`
+  checks parameter bounds and normalised root mean square error (nRMSE)
+  for both fit types. Kinetic fits also have checks for dissociation and
+  the induced-fit signal ratio.
+  Use ``postfit_qc`` with ``PostFitQCConfig`` or call ``set_postfit_qc()``.
+  See the :ref:`steady-state example <surface-ss-postfit-qc>` and the
+  :ref:`kinetic example <surface-rmse-config>`.
+* **How reliable are the fitted parameters?** :ref:`surface-posterror-qc`
+  checks leave-one-out (LOO) estimates and confidence intervals from
+  residual sum of squares (RSS) profiles. :ref:`surface-posterror-config`
+  with ``PostErrorQCConfig`` or call ``set_posterror_qc()``.
+
+Pass ``False`` for a stage when creating a ``KineticsAnalyzer``, or pass
+``False`` alone to its setter, to disable that stage. Its classifier then
+returns ``{}``. Pass ``True`` to the setter to restore the defaults.
+The detailed rules below describe the default settings.
+
+.. _surface-posterror-config:
+
+Configure post-error QC
+-----------------------
+
+On an **existing analyzer**, use ``set_posterror_qc()`` to change just the
+thresholds you need. This example sets the warning and failure thresholds
+for the LOO coefficient of variation (CV) to 25% and 50%, then reviews
+the saved estimates for each fit.
+
+.. code-block:: python
+
+   analysis.set_posterror_qc(loo_cv_warn=25, loo_cv_fail=50)
+   results = analysis.classify_posterror_qc()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+
+A CV of 28% now warns instead of passing. The other checks keep their
+current settings. Reclassifying reads the saved estimates without
+refitting or changing ``postfit_qc_results``. See :ref:`surface-posterror-qc`
+for how individual checks contribute to the verdict.
+
+If the result is ``not_evaluated``, check whether you have calculated
+uncertainty for the active fit. For a kinetic fit with multiple fitted
+curves, run either or both calculations as needed, then classify again.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()  # LOO refits
+   analysis.calculate_asymmetric_error()      # RSS profiles
+   results = analysis.classify_posterror_qc()
+
+With one fitted curve, use RSS alone. Steady-state fits calculate RSS
+intervals during fitting. The combined classifier skips methods that
+have never run.
+
+For a **new analyzer**, pass a reusable configuration at construction.
+This example also applies the stricter RSS limits to plain 1:1 fits.
+
+.. code-block:: python
+
+   from pykingenie import KineticsAnalyzer, PostErrorQCConfig
+
+   settings = PostErrorQCConfig(
+       loo_cv_warn=25, loo_cv_fail=50,
+       rss_width_warn=2.5, rss_width_fail=12.5,
+   )
+   new_analysis = KineticsAnalyzer(posterror_qc=settings)
+
+Post-error thresholds and units
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Enter percentages as ``25`` for 25% and fold changes as ``3`` for a
+threefold change. The table gives the parameter-level cutoffs for usable
+estimates. Only a primary parameter can fail the combined verdict.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 14 50
+
+   * - Setting
+     - Default
+     - Rule
+   * - ``loo_cv_warn``
+     - 30
+     - Warn at or above this CV (%).
+   * - ``loo_cv_fail``
+     - 60
+     - Fail at or above this CV (%).
+   * - ``loo_coverage_fail``
+     - 40
+     - Fail below this coverage (%).
+   * - ``loo_coverage_pass``
+     - 75
+     - Pass above this coverage (%).
+   * - ``loo_influence_warn``
+     - 3
+     - Warn at or above this fold change.
+   * - ``loo_influence_fail``
+     - 6
+     - Fail primary parameters above this fold change.
+   * - ``rss_width_warn``
+     - ``None``
+     - Warn at or above 5-fold (plain 1:1) or 2.5-fold (other).
+   * - ``rss_width_fail``
+     - ``None``
+     - Fail at or above 20-fold (plain 1:1) or 12.5-fold (other).
+
+* :ref:`LOO robustness <surface-loo-robustness>` measures how much the
+  estimates vary across refits. Both CV cutoffs are inclusive.
+* :ref:`LOO coverage <surface-loo-coverage>` measures the percentage of
+  eligible omissions with usable estimates. Both cutoffs count as warnings.
+  With eligible omissions, fewer than two valid estimates fail coverage.
+* :ref:`LOO influence <surface-loo-influence>` measures the largest fold
+  change from the full fit. Exactly 6-fold warns by default.
+* :ref:`RSS precision <surface-rss-precision>` uses the upper 95% limit
+  divided by the lower limit. Each explicit cutoff applies to every model
+  and must be valid for both model groups.
+
+Try a threshold or restore defaults
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To try a threshold **for one call**, pass it to the individual check.
+Here the trial warns at 20% CV. The combined verdict still uses the
+analyzer's 25% setting from the first example.
+
+.. code-block:: python
+
+   trial = analysis.check_loo_robustness(loo_cv_warn=20)
+   results = analysis.classify_posterror_qc()
+
+Inspect the current settings with ``analysis.posterror_qc``.
+
+* To restore only the model-specific RSS limits, call
+  ``analysis.set_posterror_qc(rss_width_warn=None, rss_width_fail=None)``.
+  Passing ``None`` to ``check_rss_precision()`` uses the current settings.
+* To disable uncertainty checks, call ``analysis.set_posterror_qc(False)``.
+  All four standalone checks and the combined classifier return ``{}``.
+* To re-enable all uncertainty checks with their default thresholds,
+  call ``analysis.set_posterror_qc(True)``.
 
 What counts as a curve
 ----------------------
@@ -778,6 +930,8 @@ The summary applies the following rules.
 parameter has a summary. If none does, it lists the uncertainty calculation
 as failed. The full fit and its post-fit QC verdict are preserved in both cases.
 
+.. _surface-loo-coverage:
+
 Checking LOO coverage
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -820,11 +974,11 @@ Coverage uses the same roles and exclusions as LOO robustness below.
 A primary failure fails the fit. Secondary failures contribute at most a
 warning. Neither check changes the post-fit verdict.
 
-Set ``loo_coverage_pass`` and ``loo_coverage_fail`` in ``PostErrorQCConfig``,
-through ``analysis.set_posterror_qc()``, or for one call to
-``check_loo_coverage()``. Both are percentages and must satisfy
-``0 <= loo_coverage_fail < loo_coverage_pass < 100``. Disabling post-error
-QC returns an empty dictionary.
+For a single call, pass percentages to ``check_loo_coverage()`` satisfying
+``0 <= loo_coverage_fail < loo_coverage_pass < 100``. To change the
+combined verdict, see :ref:`surface-posterror-config`.
+
+.. _surface-loo-robustness:
 
 Checking LOO robustness
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -893,13 +1047,11 @@ The overall verdict is ``not_evaluated`` if LOO details are unavailable
 or no primary parameter can be scored. Otherwise unscored parameters do
 not contribute to the verdict.
 
-Use ``PostErrorQCConfig(loo_cv_warn=30, loo_cv_fail=60)`` as the
-``posterror_qc`` argument to ``KineticsAnalyzer``, or change the settings
-on an existing analyzer with ``analysis.set_posterror_qc(loo_cv_warn=35)``.
-Both thresholds are percentages and must satisfy
-``0 < loo_cv_warn < loo_cv_fail``. Pass either setting directly to
-``check_loo_robustness()`` for a single call. When ``posterror_qc=False``,
-the check returns an empty dictionary.
+For a single call, pass percentages to ``check_loo_robustness()`` satisfying
+``0 < loo_cv_warn < loo_cv_fail``. To change the combined verdict, see
+:ref:`surface-posterror-config`.
+
+.. _surface-loo-influence:
 
 Checking LOO influence
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -940,11 +1092,9 @@ count, maximum fold change, omitted trace, concentration, cycle, Smax
 group and verdict. In a tie, the first recorded maximum appears in the
 summary. The ``omissions`` table lists every usable comparison and its flag.
 
-Set ``loo_influence_warn`` and ``loo_influence_fail`` in ``PostErrorQCConfig``,
-through ``analysis.set_posterror_qc()``, or for one call to
-``check_loo_influence()``. Use fold ratios satisfying
-``1 <= loo_influence_warn < loo_influence_fail``. Disabling post-error QC
-returns an empty dictionary.
+For a single call, pass fold ratios to ``check_loo_influence()`` satisfying
+``1 <= loo_influence_warn < loo_influence_fail``. To change the combined
+verdict, see :ref:`surface-posterror-config`.
 
 RSS profile diagnostics
 -----------------------
@@ -1021,6 +1171,8 @@ tuple means no attempt started. Status and reason describe the reported
 endpoints after retries. The diagnostics are saved with the fit and do
 not change its QC verdict.
 
+.. _surface-rss-precision:
+
 Checking RSS precision
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1085,16 +1237,10 @@ A primary failure fails the overall check. Secondary failures contribute
 at most a warning. The parameter table includes the fitted value, role,
 limits, endpoint statuses, fold width, flag and reason.
 
-Set ``rss_width_warn`` and ``rss_width_fail`` in ``PostErrorQCConfig``,
-with ``analysis.set_posterror_qc()``, or as one-call overrides to
-``check_rss_precision()``. Each explicit value applies to every model.
-An unset threshold keeps its model-specific default. Use ``None`` in the
-configuration to restore that default. Both pairs must satisfy
-``1 <= rss_width_warn < rss_width_fail``. For example, to use the stricter
-limits for all fits, call
-``analysis.set_posterror_qc(rss_width_warn=2.5, rss_width_fail=12.5)``.
-These settings leave the missing-endpoint rules unchanged. When
-``posterror_qc=False``, the check returns an empty dictionary.
+For a single call, pass fold ratios to ``check_rss_precision()`` satisfying
+``1 <= rss_width_warn < rss_width_fail`` for both model groups. These
+cutoffs leave the missing-endpoint rules unchanged. To change the combined
+verdict, see :ref:`surface-posterror-config`.
 
 .. _surface-posterror-qc:
 
@@ -1157,19 +1303,123 @@ No RSS calculation    ``not_evaluated``
 ``fail``              ``fail``
 ====================  =========================
 
-The classifier uses the current ``PostErrorQCConfig``. Re-run it after
-changing thresholds or restoring a saved fit. Passing ``posterror_qc=False``
-disables these checks and returns an empty dictionary.
+After :ref:`changing uncertainty thresholds <surface-posterror-config>`
+or restoring a saved fit, call ``classify_posterror_qc()`` again.
 
 .. _surface-postfit-qc:
 
-Post-fit QC for kinetics
-------------------------
+Post-fit QC
+-----------
 
-By default, ``submit_kinetics_fitting()`` runs post-fit QC after a
-successful surface fit and stores its verdict in ``postfit_qc_results``.
-A fit that converges stays on the successful list even if the verdict is
-``fail``.
+By default, ``submit_steady_state_fitting()`` and ``submit_kinetics_fitting()``
+run post-fit QC for each converged fit, even with ``force=True``. Each
+submission replaces ``postfit_qc_results`` with its own verdicts. Skipped
+samples and unsuccessful fits have no entry. A QC failure leaves the
+converged fit available. If the analyzer cannot evaluate QC for a
+converged fit, it records ``warn`` with the reason.
+
+To keep both sets of verdicts, save the first before submitting the
+second. For example, after generating your surface fitters, run
+
+.. code-block:: python
+
+   analysis.submit_kinetics_fitting()
+   kinetic_qc = analysis.postfit_qc_results.copy()
+
+   analysis.submit_steady_state_fitting()
+   steady_state_qc = analysis.postfit_qc_results.copy()
+   for name, result in steady_state_qc.items():
+       print(name, result["flag"], result["reasons"])
+
+Call ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to
+reassess active fits after restoring a result or changing thresholds.
+Each method returns verdicts for the requested fit type with failures
+listed before warnings. Neither method refits the data or replaces the
+submission snapshot. Use ``fitting_names=["sample"]`` to select a subset.
+Changing the post-fit settings clears the snapshot. With
+``postfit_qc=False``, both classifiers return ``{}``.
+
+.. _surface-ss-postfit-qc:
+
+Steady-state post-fit QC
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The steady-state verdict combines **parameter bounds** and **nRMSE**.
+The more severe result wins. To inspect both checks on active fits,
+use the following example. It sets the default nRMSE thresholds explicitly
+and changes the bounds tolerance to 2%. These settings also apply to
+kinetic fits.
+
+.. code-block:: python
+
+   analysis.set_postfit_qc(
+       rmse_warn_threshold_percent=5,
+       rmse_fail_threshold_percent=10,
+       bounds_relative_tolerance=0.02,
+   )
+   verdicts = analysis.classify_steady_state_fits()
+   errors = analysis.check_steady_state_fit_rmse()
+   bounds = analysis.check_parameter_bounds(kind="steady_state")
+   for name, result in verdicts.items():
+       print(name, result["flag"], result["reasons"])
+       print(errors[name]["groups"])
+       print(bounds[name]["parameters"])
+
+**Parameter bounds.** By default, a value within 1% of the absolute bound
+counts as near that bound, including exactly 1%. A zero bound requires
+an exact zero. A Kd or fitted ``sigma`` near either bound fails the fit.
+Response amplitudes and the site fraction near a bound give warnings.
+
+**nRMSE per Smax group.** Use only observations retained in the fit.
+Each curve supplies one steady-state response, the median of its last
+ten finite association readings or all available readings if fewer.
+Excluded curves and curves without usable readings contribute neither
+residuals nor a response maximum. Each retained replicate counts separately.
+
+1. Subtract each fitted response from its observed response. Calculate
+   ``RMSE = sqrt(mean(residual**2))`` across the group.
+2. Find the **maximum observed response** in that group. This is the
+   largest retained measurement, even if it occurs below the highest
+   concentration. The fitted Smax and the response range play no part
+   in the denominator.
+3. Calculate ``nRMSE (%) = 100 * RMSE / maximum_observed_response``.
+   By default, a group passes below 5%, warns from **5% through 10%
+   inclusive**, and fails strictly above 10%. For example, an RMSE of
+   0.03 nm with a maximum of 0.40 nm gives 7.5% and a warning.
+
+**Scoring eligibility.** A group needs at least three distinct positive
+concentrations. The whole fit needs more retained observations than
+fitted parameters. If either requirement fails, the group is
+``not_evaluated``. A maximum at or below ``rmse_min_response`` (default 0)
+gives ``low_signal``. The kinetic ``rmse_min_signal_to_noise`` cutoff does
+not apply to steady-state measurements.
+
+**Dataset decision.** Each scored group gets one vote. By default,
+nRMSE fails the fit if at least half of the scored groups fail.
+Otherwise it warns if at least half warn or fail. For example, one
+failure and two passes contribute no nRMSE warning. Change the fraction with
+``rmse_min_flagged_curve_fraction``. With no scored groups the standalone
+check returns ``not_evaluated`` and the combined classifier adds a warning.
+A bound failure still takes precedence.
+
+To try different cutoffs for one call, use
+``analysis.check_steady_state_fit_rmse(threshold_percent=4, fail_threshold_percent=8)``.
+Passing ``fail_threshold_percent=None`` allows warnings only for that
+diagnostic. The analyzer settings and stored verdicts stay unchanged.
+
+A small residual can coexist with an uncertain Kd, particularly when
+one concentration strongly influences the fitted curve. Steady-state
+fits already include RSS confidence intervals. Call
+``classify_posterror_qc()`` while the steady-state fit is active to
+assess their precision separately.
+
+.. _post-fit-qc-for-kinetics:
+
+Kinetic post-fit QC
+~~~~~~~~~~~~~~~~~~~
+
+Kinetic submissions keep converged fits on the successful list even if
+the verdict is ``fail``.
 
 When a new kinetic submission skips a sample at pre-fit QC or fails to
 fit it, the analyzer deactivates that sample's previous kinetic result.
@@ -1213,8 +1463,39 @@ The calculation is identical for MCK and SCK, including how each injection
 or replicate is counted. A pass means these checks found no reason to warn
 or fail. Model choice and parameter identifiability require separate review.
 
+.. _surface-rmse-config:
+
+Configure fit error thresholds
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``set_postfit_qc()`` to change the shared nRMSE thresholds. In this
+example, each kinetic phase or steady-state Smax group warns from 4%
+through 8% and fails above 8%.
+
+.. code-block:: python
+
+   analysis.set_postfit_qc(
+       rmse_warn_threshold_percent=4,
+       rmse_fail_threshold_percent=8,
+       rmse_min_flagged_curve_fraction=0.5,
+   )
+   verdicts = analysis.classify_kinetics_fits()
+
+The first two values are percentages. The last is the fraction of scored
+curves or groups needed for a dataset warning or failure. With three
+scored curves, two must fail for nRMSE to fail the fit. Set
+``rmse_fail_threshold_percent=None`` to allow only warnings from nRMSE.
+Other checks, such as parameter bounds, can still fail the fit.
+
+Changing these settings clears ``postfit_qc_results``. Use the returned
+``verdicts`` to review active fits without refitting. The next surface
+submission stores its own verdicts. To change how parameter uncertainty
+is scored, see :ref:`surface-posterror-config`.
+
 Normalised RMSE per phase
 ~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following rules use the default thresholds.
 
 1. **Association response span.** Use the median of the first three measured
    association samples before trimming as the reference. The span is the 95th
@@ -1253,7 +1534,9 @@ Dataset RMSE decision
 Count a curve once if at least one phase is scored. Its worst scored phase
 sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
 If both phases are unscored, the curve is excluded from the denominator.
-Let ``N`` be the number of scored curves and ``T = ceil(N / 2)``.
+Let ``N`` be the number of scored curves and
+``T = ceil(N * rmse_min_flagged_curve_fraction)``. By default,
+``T = ceil(N / 2)``.
 
 .. list-table::
    :header-rows: 1
@@ -1319,9 +1602,8 @@ Dissociation fraction, parameter bounds and signal ratio
   reduces a primary interaction failure. For example, when the highest
   dose loses 5% and both ``k_off1`` and ``k_d2`` reach their lower bounds,
   the bivalent fit fails on ``k_off1`` and warns on ``k_d2`` and low decay.
-  The standalone ``check_parameter_bounds()`` reports ``error`` for a bound
-  failure. Its ``Binding`` column still identifies all four secondary rates
-  as binding parameters.
+  The ``Binding`` column in ``check_parameter_bounds()`` still identifies
+  all four secondary rates as binding parameters.
 * **Induced-fit signal ratio.** With ``fit_signal_ratio=True``, the fitted
   ratio is the signal amplitude of the induced complex (AL) divided by
   that of the intermediate complex (ALint). A difference greater than
@@ -1340,11 +1622,11 @@ skips separately from these post-fit verdicts.
 Other QC diagnostics
 --------------------
 
-* ``check_parameter_bounds(kind='steady_state')`` applies the same
-  bound-distance and parameter-name rules to the stored steady-state fit.
-  It returns ``error`` for any binding parameter near a bound, ``warn``
-  for other near-bound parameters only, and ``pass`` otherwise. There is
-  no combined post-fit steady-state classifier.
+* ``check_parameter_bounds()`` returns a parameter table and a ``pass``,
+  ``warn`` or ``fail`` flag for kinetic fits by default. Use
+  ``kind="steady_state"`` for steady-state fits. Code that previously
+  tested for ``"error"`` should now test for ``"fail"`` for both fit types.
+  This diagnostic remains available when post-fit QC is disabled.
 * ``check_inter_step_correction()`` is a standalone diagnostic for a jump
   between the last association sample and first dissociation sample. Its
   default warning requires the absolute jump to exceed both 5% of the
@@ -1352,6 +1634,5 @@ Other QC diagnostics
   noise. Missing endpoints or missing noise for a jump above the relative
   cutoff give ``not_evaluated``. A jump within the relative cutoff passes.
   This diagnostic does not feed either classifier.
-* Both classifiers use the defaults documented here when called. Passing
-  custom thresholds to a standalone check changes that call's diagnostic
-  only.
+* Each classifier uses its current analyzer settings. Passing thresholds
+  to a standalone check changes only that call's diagnostic.

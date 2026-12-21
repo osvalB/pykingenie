@@ -611,12 +611,8 @@ class _UnidentifiableSteadyState(ValueError):
     """The retained doses cannot separate binding parameters from amplitudes."""
 
 
-def _check_steady_state_doses(ligand_lst, amplitudes, shared):
-    """Check for enough independent dose comparisons after fitting group amplitudes.
-
-    Each group is sampled once per distinct positive dose, regardless of the
-    number of replicate measurements. This is a necessary design check only.
-    """
+def _steady_state_dose_groups(ligand_lst):
+    """Return distinct positive doses per Smax group, ignoring roundoff."""
     # Pool dose labels across groups for the design check only. Keep the
     # original concentrations and all observations in the fitted model.
     raw = [np.asarray(c, dtype=float) for c in ligand_lst]
@@ -627,14 +623,21 @@ def _check_steady_state_doses(ligand_lst, amplitudes, shared):
         if representative is None or _has_distinct_doses((representative, value)):
             representative = value
         labels[value] = representative
-    groups = []
-    for values in valid:
-        doses = {labels[value] for value in values}
+    return [{labels[value] for value in values} for values in valid]
+
+
+def _check_steady_state_doses(ligand_lst, amplitudes, shared):
+    """Check for enough independent dose comparisons after fitting group amplitudes.
+
+    Each group is sampled once per distinct positive dose, regardless of the
+    number of replicate measurements. This is a necessary design check only.
+    """
+    groups = _steady_state_dose_groups(ligand_lst)
+    for doses in groups:
         if len(doses) < amplitudes:
             raise _UnidentifiableSteadyState(
                 "too few distinct positive concentrations in an Smax group "
                 f"(minimum {amplitudes})")
-        groups.append(doses)
 
     if amplitudes == 1:
         # Every group scales the same response curve. Overlapping dose sets
