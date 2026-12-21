@@ -3,9 +3,28 @@
 Surface fitting quality control
 ===============================
 
-For surface-based SPR and BLI data, choose the QC stage by the question
-you want to answer. All three stages are enabled by default for both
-multi-cycle kinetics (MCK) and single-cycle kinetics (SCK).
+For surface-based SPR and BLI data, pre-fit QC checks each fit type
+independently. In multi-cycle kinetics (MCK), either, both or neither may
+be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
+
+.. figure:: figures/surface_qc.svg
+   :align: center
+   :width: 100%
+   :alt: Pre-fit QC selects eligible fits. After kinetic QC or a steady-state
+         bounds check, pass and warn lead to uncertainty review. Post-error
+         QC reports pass, warn, fail or not evaluated.
+
+   **Suggested workflow.** After a pass or warning, review the parameter
+   uncertainty. Investigate a failure or bounds error before continuing.
+   The analyzer keeps converged fits available regardless of the verdict.
+
+Kinetic fits receive a post-fit verdict automatically. For steady-state
+fits, call ``check_parameter_bounds(kind="steady_state")`` for the optional
+bounds check. The fit already includes confidence intervals, so you can
+go directly to ``classify_posterror_qc()``.
+
+All three QC stages are enabled by default. Choose the settings by the
+question you want to answer.
 
 * **Can I fit the measured curves?** :ref:`surface-prefit-qc` evaluates
   steady-state and kinetic fitting separately. Use ``prefit_qc`` with
