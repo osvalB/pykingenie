@@ -1,6 +1,6 @@
 [project]
 name = "pykingenie"
-version = "1.0.22"
+version = "1.1.0"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
