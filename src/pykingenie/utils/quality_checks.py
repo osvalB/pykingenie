@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import median_abs_deviation
 
+from .fitting_surface import _steady_state_dose_groups
 from .processing import _kinetic_phase_arrays
 from ..qc import _DEFAULT_PREFIT_QC
 from .observations import observed_mask, observed_pairs, phase_origin
@@ -633,6 +634,58 @@ def _response_span(time, signal, trim_time):
     return float(np.percentile(np.abs(response - baseline), 95))
 
 
+def _rmse_flag(percent, warn, fail):
+    """The warning range includes both thresholds."""
+    if fail is not None and percent > fail:
+        return 'fail'
+    return 'warn' if percent >= warn else 'pass'
+
+
+def steady_state_fit_errors(fit, config):
+    """Measure residuals relative to each Smax group's largest fitted observation."""
+    columns = ['Smax_ID', 'Fitted points', 'Distinct positive concentrations',
+               'Maximum observed response', 'RMSE', 'Normalised RMSE (%)', 'Flag', 'Reason']
+    if fit.signal_ss_fit is None:
+        return pd.DataFrame(columns=columns)
+
+    groups = []
+    for group, doses, observed, predicted in zip(
+            np.unique(fit.smax_id), fit.lig_conc_lst_per_id, fit.signal_ss, fit.signal_ss_fit, strict=True):
+        doses = np.asarray(doses, dtype=float)
+        observed = np.asarray(observed, dtype=float)
+        predicted = np.asarray(predicted, dtype=float)
+        if observed.shape != predicted.shape or observed.shape != doses.shape:
+            raise ValueError('Steady-state predictions do not match the fitted observations.')
+        # The fitter restores excluded curves to their original positions with NaN predictions.
+        keep = ~np.isnan(predicted)
+        groups.append((group, doses[keep], observed[keep], predicted[keep]))
+
+    distinct = _steady_state_dose_groups([doses for _, doses, _, _ in groups])
+    n = sum(len(y) for _, _, y, _ in groups)
+    k = getattr(fit, 'fit_parameter_count', None)
+    if k is None and fit.params is not None:
+        k = len(fit.params)
+
+    rows = []
+    for (group, doses, observed, predicted), levels in zip(groups, distinct, strict=True):
+        maximum = float(np.max(observed)) if observed.size else np.nan
+        rmse = float(np.sqrt(np.mean((observed - predicted) ** 2))) if observed.size else np.nan
+        percent, flag, reason = np.nan, 'not_evaluated', None
+        if not np.isfinite(rmse) or not np.isfinite(doses).all():
+            reason = 'The fitted group is empty or contains non-finite values.'
+        elif len(levels) < 3:
+            reason = 'Fewer than three distinct positive concentrations in this Smax group.'
+        elif k is None or n <= k:
+            reason = 'The fit needs more observations than fitted parameters.'
+        elif maximum <= config.rmse_min_response:
+            flag, reason = 'low_signal', 'The maximum observed response is at or below the minimum.'
+        else:
+            percent = rmse / maximum * 100
+            flag = _rmse_flag(percent, config.rmse_warn_threshold_percent, config.rmse_fail_threshold_percent)
+        rows.append((group, len(observed), len(levels), maximum, rmse, percent, flag, reason))
+    return pd.DataFrame(rows, columns=columns)
+
+
 def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_percent, min_signal_to_noise):
     """
     Measure and flag the residual error of each trace in each fitted step.
@@ -719,10 +772,7 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
                 flag, reason = 'low_signal', 'The signal-to-noise ratio is below the minimum.'
             else:
                 percent = rmse / span * 100
-                if fail_threshold_percent is not None and percent > fail_threshold_percent:
-                    flag = 'fail'
-                else:
-                    flag = 'warn' if percent >= threshold_percent else 'pass'
+                flag = _rmse_flag(percent, threshold_percent, fail_threshold_percent)
 
             rows.append((i + 1, phase, float(fit.lig_conc_lst[i]), len(residuals), rmse, span, noise,
                          signal_to_noise, percent, flag, reason))

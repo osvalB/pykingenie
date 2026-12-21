@@ -259,20 +259,23 @@ class PostFitQCConfig:
         of the absolute bound. Applies to both kinetics and steady-state
         parameter-bound diagnostics. Default is ``0.01`` (1%).
     rmse_warn_threshold_percent : float
-        Phase nRMSE at or above which the phase warns. Default is ``5.0`` percent.
+        Warn at or above this nRMSE for a kinetic phase or steady-state
+        Smax group. Default is ``5.0`` percent.
     rmse_fail_threshold_percent : float or None
-        Phase nRMSE strictly above which the phase fails. ``None`` enables
+        Fail a phase or group strictly above this nRMSE. ``None`` enables
         warnings only for this check. Default is ``10.0`` percent.
     rmse_min_response : float
-        A phase is unscored if its association response span is at or below this
-        value, in response units. Default is ``0.0``.
+        Skip a kinetic phase if its association span is at or below this
+        value. For a steady-state group the cutoff applies to its maximum
+        observed response. Default is ``0.0`` in response units.
     rmse_min_signal_to_noise : float
-        A phase is unscored if the association span divided by phase residual
+        A kinetic phase is unscored if the association span divided by phase residual
         noise is below this cutoff. Set to 0 to skip the noise requirement.
-        Default is ``20.0``.
+        Default is ``20.0``. Does not apply to steady-state fits.
     rmse_min_flagged_curve_fraction : float
-        Minimum fraction of scored curves that must fail for the fit to fail on
-        nRMSE, or warn or fail for it to warn on nRMSE. Default is ``0.5`` (50%).
+        Minimum fraction of scored kinetic curves or steady-state Smax groups
+        that must fail for the fit to fail on nRMSE, or warn or fail for it to
+        warn on nRMSE. Default is ``0.5`` (50%).
     dissociation_fraction_threshold : float
         The highest dose must lose more than this fraction of its dissociation
         start signal to clear the upper-limit warning. Default is ``0.05`` (5%).

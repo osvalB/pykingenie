@@ -10,17 +10,23 @@ be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
 .. figure:: figures/surface_qc.svg
    :align: center
    :width: 100%
-   :alt: Pre-fit QC selects eligible fits. Kinetic and steady-state fits
-         receive automatic post-fit QC. Pass and warn lead to uncertainty
-         review. Post-error QC reports pass, warn, fail or not evaluated.
+   :alt: Pre-fit QC selects eligible fits. Automatic post-fit QC checks
+         bounds and nRMSE for both fit types. Pass and warn lead to
+         uncertainty review. Post-error QC reports pass, warn, fail or
+         not evaluated.
 
    **Suggested workflow.** After a pass or warning, review the parameter
-   uncertainty. Investigate a failure before continuing.
-   The analyzer keeps converged fits available regardless of the verdict.
+   uncertainty. Investigate a failure before continuing. The analyzer
+   keeps converged fits available regardless of the verdict.
 
 The analyzer runs post-fit QC automatically for both fit types by default.
 Read ``analysis.postfit_qc_results`` after each submission. Each converged
 fit has a ``pass``, ``warn`` or ``fail`` verdict and a list of reasons.
+
+The default nRMSE thresholds are **5% for a warning** and **above 10%
+for a failure**. Kinetic fits use the association response span as the
+reference. Steady-state fits use the maximum observed response in each
+Smax group.
 
 All three QC stages are enabled by default. Choose the settings by the
 question you want to answer.
@@ -28,12 +34,13 @@ question you want to answer.
 * **Can I fit the measured curves?** :ref:`surface-prefit-qc` evaluates
   steady-state and kinetic fitting separately. Use ``prefit_qc`` with
   ``PreFitQCConfig`` or call ``set_prefit_qc()``.
-* **Did the fit reach a parameter bound?** :ref:`surface-postfit-qc`
-  checks bounds for both fit types. Kinetic fits also have checks for
-  residual error (nRMSE), dissociation and the induced-fit signal ratio.
+* **How well does the model fit the data?** :ref:`surface-postfit-qc`
+  checks parameter bounds and normalised root mean square error (nRMSE)
+  for both fit types. Kinetic fits also have checks for dissociation and
+  the induced-fit signal ratio.
   Use ``postfit_qc`` with ``PostFitQCConfig`` or call ``set_postfit_qc()``.
-  See the :ref:`bounds example <surface-ss-postfit-qc>` and the
-  :ref:`nRMSE example <surface-rmse-config>`.
+  See the :ref:`steady-state example <surface-ss-postfit-qc>` and the
+  :ref:`kinetic example <surface-rmse-config>`.
 * **How reliable are the fitted parameters?** :ref:`surface-posterror-qc`
   checks leave-one-out (LOO) estimates and confidence intervals from
   residual sum of squares (RSS) profiles. :ref:`surface-posterror-config`
@@ -1337,30 +1344,72 @@ Changing the post-fit settings clears the snapshot. With
 Steady-state post-fit QC
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The steady-state classifier checks fitted parameters against their lower
-and upper bounds. By default, a value within 1% of the absolute bound
-counts as near that bound, including exactly 1%. A zero bound requires
-an exact zero.
-
-* **Fail** if any Kd or fitted ``sigma`` is near a bound.
-* **Warn** if only response amplitudes or the fitted site fraction are
-  near a bound.
-* **Pass** if no fitted parameter is near a bound.
-
-To use a 2% tolerance for both fit types and inspect the individual
-parameters of an active steady-state fit, run
+The steady-state verdict combines **parameter bounds** and **nRMSE**.
+The more severe result wins. To inspect both checks on active fits,
+use the following example. It sets the default nRMSE thresholds explicitly
+and changes the bounds tolerance to 2%. These settings also apply to
+kinetic fits.
 
 .. code-block:: python
 
-   analysis.set_postfit_qc(bounds_relative_tolerance=0.02)
+   analysis.set_postfit_qc(
+       rmse_warn_threshold_percent=5,
+       rmse_fail_threshold_percent=10,
+       bounds_relative_tolerance=0.02,
+   )
    verdicts = analysis.classify_steady_state_fits()
-   details = analysis.check_parameter_bounds(kind="steady_state")
+   errors = analysis.check_steady_state_fit_rmse()
+   bounds = analysis.check_parameter_bounds(kind="steady_state")
    for name, result in verdicts.items():
        print(name, result["flag"], result["reasons"])
-       print(details[name]["parameters"])
+       print(errors[name]["groups"])
+       print(bounds[name]["parameters"])
 
-A pass only establishes that the parameters cleared the bounds check.
-Steady-state fits already include RSS confidence intervals. Call
+**Parameter bounds.** By default, a value within 1% of the absolute bound
+counts as near that bound, including exactly 1%. A zero bound requires
+an exact zero. A Kd or fitted ``sigma`` near either bound fails the fit.
+Response amplitudes and the site fraction near a bound give warnings.
+
+**nRMSE per Smax group.** Use only observations retained in the fit.
+Each curve supplies one steady-state response, the median of its last
+ten finite association readings or all available readings if fewer.
+Excluded curves and curves without usable readings contribute neither
+residuals nor a response maximum. Each retained replicate counts separately.
+
+1. Subtract each fitted response from its observed response. Calculate
+   ``RMSE = sqrt(mean(residual**2))`` across the group.
+2. Find the **maximum observed response** in that group. This is the
+   largest retained measurement, even if it occurs below the highest
+   concentration. The fitted Smax and the response range play no part
+   in the denominator.
+3. Calculate ``nRMSE (%) = 100 * RMSE / maximum_observed_response``.
+   By default, a group passes below 5%, warns from **5% through 10%
+   inclusive**, and fails strictly above 10%. For example, an RMSE of
+   0.03 nm with a maximum of 0.40 nm gives 7.5% and a warning.
+
+**Scoring eligibility.** A group needs at least three distinct positive
+concentrations. The whole fit needs more retained observations than
+fitted parameters. If either requirement fails, the group is
+``not_evaluated``. A maximum at or below ``rmse_min_response`` (default 0)
+gives ``low_signal``. The kinetic ``rmse_min_signal_to_noise`` cutoff does
+not apply to steady-state measurements.
+
+**Dataset decision.** Each scored group gets one vote. By default,
+nRMSE fails the fit if at least half of the scored groups fail.
+Otherwise it warns if at least half warn or fail. For example, one
+failure and two passes contribute no nRMSE warning. Change the fraction with
+``rmse_min_flagged_curve_fraction``. With no scored groups the standalone
+check returns ``not_evaluated`` and the combined classifier adds a warning.
+A bound failure still takes precedence.
+
+To try different cutoffs for one call, use
+``analysis.check_steady_state_fit_rmse(threshold_percent=4, fail_threshold_percent=8)``.
+Passing ``fail_threshold_percent=None`` allows warnings only for that
+diagnostic. The analyzer settings and stored verdicts stay unchanged.
+
+A small residual can coexist with an uncertain Kd, particularly when
+one concentration strongly influences the fitted curve. Steady-state
+fits already include RSS confidence intervals. Call
 ``classify_posterror_qc()`` while the steady-state fit is active to
 assess their precision separately.
 
@@ -1419,8 +1468,8 @@ or fail. Model choice and parameter identifiability require separate review.
 Configure fit error thresholds
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use ``set_postfit_qc()`` to change how normalised root mean square error
-(nRMSE) affects kinetic fits. In this example, each phase warns from 4%
+Use ``set_postfit_qc()`` to change the shared nRMSE thresholds. In this
+example, each kinetic phase or steady-state Smax group warns from 4%
 through 8% and fails above 8%.
 
 .. code-block:: python
@@ -1433,8 +1482,8 @@ through 8% and fails above 8%.
    verdicts = analysis.classify_kinetics_fits()
 
 The first two values are percentages. The last is the fraction of scored
-curves needed for a dataset warning or failure. With three scored curves,
-two must fail for nRMSE to fail the fit. Set
+curves or groups needed for a dataset warning or failure. With three
+scored curves, two must fail for nRMSE to fail the fit. Set
 ``rmse_fail_threshold_percent=None`` to allow only warnings from nRMSE.
 Other checks, such as parameter bounds, can still fail the fit.
 

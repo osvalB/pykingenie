@@ -90,7 +90,9 @@ For bivalent analytes, `Kd1` is in µM. The reported `Kd2 = k_d2 / k_a2` and its
 
 Pre-fit and post-fit QC run automatically by default. After each steady-state or kinetic submission, `analysis.postfit_qc_results` contains a `pass`, `warn` or `fail` verdict and reasons for each converged fit, keyed by fitting name. Save the verdicts before submitting another batch. A QC failure leaves the fitted parameters available.
 
-Both fit types check parameter bounds. Kinetic fits also check residual error, dissociation and the induced-fit signal ratio where applicable. The standalone `check_parameter_bounds()` now reports bound failures as `fail` for both fit types. Update callers that test for `error`.
+Both fit types check parameter bounds and normalised root mean square error (nRMSE). Kinetic fits also check dissociation and the induced-fit signal ratio where applicable. The standalone `check_parameter_bounds()` now reports bound failures as `fail` for both fit types. Update callers that test for `error`.
+
+For steady-state fits, `analysis.check_steady_state_fit_rmse()` reports each Smax group's RMSE as a percentage of its maximum observed response among fitted points. By default, a group warns from 5% through 10% and fails above 10%. The same thresholds apply to kinetic phases, which use the association response span.
 
 Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
 

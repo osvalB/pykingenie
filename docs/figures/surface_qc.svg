@@ -3,7 +3,8 @@
   <title id="title">Surface fitting and quality control</title>
   <desc id="desc">Pre-fit QC determines independently whether kinetics or steady-state fitting is possible.
     Both fit types receive automatic post-fit QC with pass, warn or fail verdicts.
-    Steady-state QC checks parameter bounds. For pass or warn, calculate kinetic uncertainty
+    Steady-state QC checks bounds and nRMSE relative to each group's maximum observed response.
+    For pass or warn, calculate kinetic uncertainty
     or use the existing steady-state intervals. Post-error QC reports pass, warn, fail or not evaluated.</desc>
   <defs>
     <style>
@@ -86,7 +87,7 @@
   <text x="188" y="415" class="qc-detail">Bounds, nRMSE, decay, signal ratio</text>
   <rect x="420" y="360" width="304" height="72" rx="10" class="qc"/>
   <text x="572" y="390" class="light">Automatic post-fit QC</text>
-  <text x="572" y="415" class="qc-detail">Parameter bounds</text>
+  <text x="572" y="415" class="qc-detail">Bounds and nRMSE by Smax group</text>
   <use xlink:href="#verdict-arrows" x="188" y="432"/>
   <use xlink:href="#verdict-arrows" x="572" y="432"/>
   <use xlink:href="#pass" x="70" y="496"/>
