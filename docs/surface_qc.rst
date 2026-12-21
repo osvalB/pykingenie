@@ -3,10 +3,6 @@
 Surface fitting quality control
 ===============================
 
-For surface-based SPR and BLI data, pre-fit QC checks each fit type
-independently. In multi-cycle kinetics (MCK), either, both or neither may
-be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
-
 .. figure:: figures/surface_qc.svg
    :align: center
    :width: 100%
@@ -18,6 +14,10 @@ be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
    **Suggested workflow.** After a pass or warning, review the parameter
    uncertainty. Investigate a failure before continuing. The analyzer
    keeps converged fits available regardless of the verdict.
+
+For surface-based SPR and BLI data, pre-fit QC checks each fit type
+independently. In multi-cycle kinetics (MCK), either, both or neither may
+be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
 
 The analyzer runs post-fit QC automatically for both fit types by default.
 Read ``analysis.postfit_qc_results`` after each submission. Each converged
