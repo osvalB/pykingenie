@@ -18,3 +18,41 @@
 .rst-content dl.py.class > dd > dl:first-of-type {
     margin-top: 2em;
 }
+
+/* Leave room for the page title and breadcrumb above the workflow. */
+.rst-content img.surface-qc-workflow {
+    max-width: min(100%, 60vh);
+    height: auto;
+}
+
+/* Keep the full criterion, setting and limits visible on narrow screens. */
+.rst-content table:is(.surface-qc-settings, .surface-qc-rules) :is(th, td, code, .pre) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.rst-content table.surface-qc-settings td code {
+    color: #23546b;
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 0.85em;
+}
+
+.rst-content table.surface-qc-settings td p:first-child:not(:last-child) {
+    margin-bottom: 0.2em;
+}
+
+@media (max-width: 600px) {
+    .rst-content table:is(.surface-qc-settings, .surface-qc-rules) :is(th, td) {
+        padding: 8px 5px;
+    }
+
+    .rst-content table.surface-qc-settings col {
+        width: auto !important;
+    }
+
+    .rst-content table.surface-qc-settings :is(th, td):not(:first-child) {
+        overflow-wrap: normal;
+    }
+}
