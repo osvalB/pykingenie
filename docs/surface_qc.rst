@@ -5,61 +5,324 @@ Surface fitting quality control
 
 .. figure:: figures/surface_qc.svg
    :align: center
-   :width: 100%
+   :class: surface-qc-workflow
+   :width: 460px
    :alt: Pre-fit QC selects eligible fits. Automatic post-fit QC checks
          bounds and nRMSE for both fit types. Pass and warn lead to
          uncertainty review. Post-error QC reports pass, warn, fail or
          not evaluated.
 
-   **Suggested workflow.** After a pass or warning, review the parameter
-   uncertainty. Investigate a failure before continuing. The analyzer
-   keeps converged fits available regardless of the verdict.
+   Select the diagram to enlarge it.
 
-For surface-based SPR and BLI data, pre-fit QC checks each fit type
-independently. In multi-cycle kinetics (MCK), either, both or neither may
-be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
+**Configure QC** · :ref:`Pre-fit <surface-prefit-config>` ·
+:ref:`Post-fit <surface-postfit-config>` · :ref:`Post-error <surface-posterror-config>`
 
-The analyzer runs post-fit QC automatically for both fit types by default.
-Read ``analysis.postfit_qc_results`` after each submission. Each converged
-fit has a ``pass``, ``warn`` or ``fail`` verdict and a list of reasons.
+For surface SPR and BLI data, review the results in three stages.
 
-The default nRMSE thresholds are **5% for a warning** and **above 10%
-for a failure**. Kinetic fits use the association response span as the
-reference. Steady-state fits use the maximum observed response in each
-Smax group.
+1. **Can I fit the data?** :ref:`Pre-fit QC <surface-prefit-qc>` checks
+   kinetics and steady state independently. Multi-cycle kinetics (MCK)
+   can support either, both or neither. Single-cycle kinetics (SCK)
+   supports kinetic fitting only.
+2. **Does the model fit?** :ref:`Post-fit QC <surface-postfit-qc>` runs
+   automatically on converged fits. Review the reasons for each
+   ``pass``, ``warn`` or ``fail``. Investigate failures before
+   continuing. You can still inspect the fitted curves.
+3. **How reliable are the parameters?** After a pass or warning, review
+   the uncertainty. :ref:`Post-error QC <surface-posterror-qc>` reads
+   saved estimates when you call ``classify_posterror_qc()``.
 
-All three QC stages are enabled by default. Choose the settings by the
-question you want to answer.
+**All stages are enabled by default.** On an existing analyzer, each
+setter updates just the values you supply. Pass ``False`` alone to disable
+that stage or ``True`` to restore its defaults. A disabled classifier
+returns ``{}``. Inspect the current settings with ``analysis.prefit_qc``,
+``analysis.postfit_qc`` and ``analysis.posterror_qc``.
 
-* **Can I fit the measured curves?** :ref:`surface-prefit-qc` evaluates
-  steady-state and kinetic fitting separately. Use ``prefit_qc`` with
-  ``PreFitQCConfig`` or call ``set_prefit_qc()``.
-* **How well does the model fit the data?** :ref:`surface-postfit-qc`
-  checks parameter bounds and normalised root mean square error (nRMSE)
-  for both fit types. Kinetic fits also have checks for dissociation and
-  the induced-fit signal ratio.
-  Use ``postfit_qc`` with ``PostFitQCConfig`` or call ``set_postfit_qc()``.
-  See the :ref:`steady-state example <surface-ss-postfit-qc>` and the
-  :ref:`kinetic example <surface-rmse-config>`.
-* **How reliable are the fitted parameters?** :ref:`surface-posterror-qc`
-  checks leave-one-out (LOO) estimates and confidence intervals from
-  residual sum of squares (RSS) profiles. :ref:`surface-posterror-config`
-  with ``PostErrorQCConfig`` or call ``set_posterror_qc()``.
+For a new analyzer, pass a reusable configuration object for each stage you want
+to customise. To disable a stage, pass ``False`` (for example,
+``prefit_qc=False``).
 
-Pass ``False`` for a stage when creating a ``KineticsAnalyzer``, or pass
-``False`` alone to its setter, to disable that stage. Its classifier then
-returns ``{}``. Pass ``True`` to the setter to restore the defaults.
-The detailed rules below describe the default settings.
+.. code-block:: python
+
+   from pykingenie import (
+       KineticsAnalyzer, PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig,
+   )
+
+   analysis = KineticsAnalyzer(
+       prefit_qc=PreFitQCConfig(association_min_points=12),
+       postfit_qc=PostFitQCConfig(rmse_warn_threshold_percent=4),
+       posterror_qc=PostErrorQCConfig(loo_cv_warn=25, loo_cv_fail=50),
+   )
+
+**Reading the tables.** The tables and detailed rules show the defaults.
+Use finite numbers. Enter 5% as ``5`` for a percentage or ``0.05`` for a
+fraction. **x** stands for the value you supply.
+
+.. _surface-prefit-config:
+
+Configure pre-fit QC
+--------------------
+
+After loading your surface fitters, call ``set_prefit_qc()`` before
+submitting fits. For example, require 12 valid association points per
+curve and inspect the decision for each dataset.
+
+.. code-block:: python
+
+   analysis.set_prefit_qc(association_min_points=12)
+   for name, result in analysis.classify_fittings().items():
+       print(name, result["flags"], result["reasons"])
+
+**Time windows** are inclusive fractions of the elapsed phase time.
+Supply a pair ``(start, end)`` with 0 ≤ start < end ≤ 1. For example,
+``(0.75, 0.95)`` selects 75–95% of the phase. The early window for
+rising dissociation must end by the start of the late window.
+
+.. list-table::
+   :class: surface-qc-settings
+   :header-rows: 1
+   :widths: 60 18 22
+
+   * - Criterion and setting
+     - Default
+     - Allowed range
+   * - **Both fit types.** Minimum points per association, counted before
+       trimming for steady state and after trimming for kinetics.
+
+       ``association_min_points``
+     - ``10``
+     - Integer ≥ 1
+   * - Minimum signal-to-noise ratio for equilibrium and timing the rise
+
+       ``association_min_signal_to_noise``
+     - ``30``
+     - > 0
+   * - Maximum normalised slope after allowing for noise
+
+       ``equilibrium_max_slope``
+     - ``0.5``
+     - ≥ 0
+   * - **Steady state.** Minimum distinct passing doses after excluding
+       curves that did not level off.
+
+       ``steady_state_min_concentrations``
+     - ``3``
+     - Integer ≥ 1
+   * - Saturation ratio (lowest-dose plateau divided by highest-dose plateau)
+
+       ``steady_state_saturation_ratio``
+     - ``0.95``
+     - 0 < x ≤ 1
+   * - **Fast association.** Minimum points to half the rise.
+
+       ``fast_association_min_points``
+     - ``5``
+     - Integer ≥ 1
+   * - Minimum fraction of the association end lost during a passing
+       highest-dose wash to allow fast association
+
+       ``fast_association_exception_loss_fraction``
+     - ``0.50``
+     - 0 ≤ x ≤ 1
+   * - **Fast dissociation.** Minimum points to half the loss.
+
+       ``fast_dissociation_min_points``
+     - ``5``
+     - Integer ≥ 1
+   * - Minimum loss divided by noise to evaluate fast dissociation
+
+       ``fast_dissociation_min_signal_to_noise``
+     - ``30``
+     - > 0
+   * - Minimum fraction of the association end lost to flag a fast decay
+
+       ``fast_dissociation_min_loss_fraction``
+     - ``0.50``
+     - 0 ≤ x ≤ 1
+   * - Minimum late loss for a slow phase, as a fraction of the association end
+
+       ``fast_dissociation_slow_phase_loss_fraction``
+     - ``0.10``
+     - 0 ≤ x ≤ 1
+   * - **Dose order (MCK only).** Minimum ratio of highest to comparison dose.
+
+       ``dose_order_min_concentration_ratio``
+     - ``2``
+     - > 1
+   * - Fraction of the shortest wash to compare (MCK)
+
+       ``dose_order_window_fraction``
+     - ``0.50``
+     - 0 < x ≤ 1
+   * - Allowed deficit relative to the lower-dose signal (MCK)
+
+       ``dose_order_response_tolerance``
+     - ``0.12``
+     - 0 ≤ x ≤ 1
+   * - **Rising dissociation.** Early window for measuring the rise.
+
+       ``rising_dissociation_early_window``
+     - ``(0.05, 0.20)``
+     - Time window
+   * - Late window for a rise during dissociation
+
+       ``rising_dissociation_late_window``
+     - ``(0.75, 0.95)``
+     - Time window
+   * - Minimum rise in multiples of dissociation noise
+
+       ``rising_dissociation_noise_multiplier``
+     - ``5``
+     - ≥ 0
+   * - Minimum rise relative to the association end
+
+       ``rising_dissociation_response_fraction``
+     - ``0.10``
+     - 0 < x ≤ 1
+   * - **Below baseline.** Window for measuring the drop.
+
+       ``below_baseline_window``
+     - ``(0.75, 0.95)``
+     - Time window
+   * - Minimum drop in multiples of dissociation noise
+
+       ``below_baseline_noise_multiplier``
+     - ``10``
+     - ≥ 0
+   * - Minimum drop relative to the association end above baseline
+
+       ``below_baseline_response_fraction``
+     - ``0.10``
+     - 0 ≤ x ≤ 1
+   * - **Weak association.** Minimum rise divided by noise at the
+       highest positive dose.
+
+       ``weak_association_min_signal_to_noise``
+     - ``25``
+     - > 0
+   * - Late window for measuring the association rise
+
+       ``weak_association_rise_window``
+     - ``(0.75, 0.95)``
+     - Time window
+   * - Window for selecting pairs to estimate noise
+
+       ``weak_association_noise_window``
+     - ``(0.05, 0.95)``
+     - Time window
+   * - Target lag between paired measurements (seconds)
+
+       ``weak_association_noise_lag_seconds``
+     - ``1``
+     - > 0
+   * - Allowed difference from the target lag (seconds)
+
+       ``weak_association_noise_lag_tolerance_seconds``
+     - ``0.25``
+     - ≥ 0
+
+See :ref:`how curves are counted <surface-curve-count>` and the
+:ref:`pre-fit rules <surface-prefit-qc>` for the order of checks,
+exceptions and model-specific sampling requirements.
+
+.. _surface-postfit-config:
+.. _surface-rmse-config:
+.. _configure-fit-error-thresholds:
+
+Configure post-fit QC
+---------------------
+
+Read ``analysis.postfit_qc_results`` after each submission. Each new
+submission replaces the previous verdicts. Both fit
+types check parameter bounds and normalised root mean square error
+(nRMSE). The reference response depends on the fit.
+
+* **Steady state** uses the maximum observed response in each Smax group.
+* **Kinetics** uses the association response span for each curve.
+
+By default, a phase or group **passes below 5%**, **warns from 5%
+through 10%** and **fails above 10%**. With three scored curves or groups,
+two must fail for nRMSE to fail the fit. One failure and one warning
+give a warning.
+
+.. list-table::
+   :class: surface-qc-settings
+   :header-rows: 1
+   :widths: 60 18 22
+
+   * - Criterion and setting
+     - Default
+     - Allowed range
+   * - Distance to a bound, as a fraction of its absolute value
+
+       ``bounds_relative_tolerance``
+     - ``0.01``
+     - > 0
+   * - Warn at or above this nRMSE (%)
+
+       ``rmse_warn_threshold_percent``
+     - ``5``
+     - > 0
+   * - Fail strictly above this nRMSE (%)
+
+       ``rmse_fail_threshold_percent``
+     - ``10``
+     - ≥ warning or ``None``
+   * - Skip a phase or group if its reference response is at or below this value (response units)
+
+       ``rmse_min_response``
+     - ``0``
+     - ≥ 0
+   * - Fraction of scored curves or groups needed for a dataset warning or failure
+
+       ``rmse_min_flagged_curve_fraction``
+     - ``0.50``
+     - 0 < x ≤ 1
+   * - **Kinetics only.** Minimum association span divided by phase noise. Set to 0 to skip this check.
+
+       ``rmse_min_signal_to_noise``
+     - ``20``
+     - ≥ 0
+   * - **Kinetics only.** Highest-dose loss must exceed this fraction to clear the upper-limit warning.
+
+       ``dissociation_fraction_threshold``
+     - ``0.05``
+     - 0 < x < 1
+   * - **Induced fit only.** Warn above this difference in signal amplitudes (%).
+
+       ``signal_ratio_warn_threshold_percent``
+     - ``20``
+     - ≥ 0
+
+Set ``rmse_fail_threshold_percent=None`` to limit nRMSE to warnings.
+Other checks can still fail the fit. To warn from 4% through 8% and fail
+above 8%, use the following settings.
+
+.. code-block:: python
+
+   analysis.set_postfit_qc(
+       rmse_warn_threshold_percent=4,
+       rmse_fail_threshold_percent=8,
+       rmse_min_flagged_curve_fraction=0.5,
+   )
+   verdicts = analysis.classify_kinetics_fits()
+
+Changing settings clears ``postfit_qc_results``. To review active fits
+without refitting, use the returned ``verdicts`` for kinetics or call
+``analysis.classify_steady_state_fits()`` for steady state. The next
+submission stores its own results. See the detailed examples for
+:ref:`steady state <surface-ss-postfit-qc>` and
+:ref:`kinetics <post-fit-qc-for-kinetics>`.
 
 .. _surface-posterror-config:
+.. _post-error-thresholds-and-units:
 
 Configure post-error QC
 -----------------------
 
-On an **existing analyzer**, use ``set_posterror_qc()`` to change just the
-thresholds you need. This example sets the warning and failure thresholds
-for the LOO coefficient of variation (CV) to 25% and 50%, then reviews
-the saved estimates for each fit.
+Use ``set_posterror_qc()`` to change how the analyzer scores saved
+uncertainty estimates. For example, warn when the coefficient of
+variation (CV) across leave-one-out (LOO) refits reaches 25% and fail
+the parameter at 50%. A CV of 28% now warns.
 
 .. code-block:: python
 
@@ -69,101 +332,105 @@ the saved estimates for each fit.
        print(name, result["flag"], result["reasons"])
        print(result["parameters"])
 
-A CV of 28% now warns instead of passing. The other checks keep their
-current settings. Reclassifying reads the saved estimates without
-refitting or changing ``postfit_qc_results``. See :ref:`surface-posterror-qc`
-for how individual checks contribute to the verdict.
-
-If the result is ``not_evaluated``, check whether you have calculated
-uncertainty for the active fit. For a kinetic fit with multiple fitted
-curves, run either or both calculations as needed, then classify again.
-
-.. code-block:: python
-
-   analysis.calculate_leave_one_out_errors()  # LOO refits
-   analysis.calculate_asymmetric_error()      # RSS profiles
-   results = analysis.classify_posterror_qc()
-
-With one fitted curve, use RSS alone. Steady-state fits calculate RSS
-intervals during fitting. The combined classifier skips methods that
-have never run.
-
-For a **new analyzer**, pass a reusable configuration at construction.
-This example also applies the stricter RSS limits to plain 1:1 fits.
-
-.. code-block:: python
-
-   from pykingenie import KineticsAnalyzer, PostErrorQCConfig
-
-   settings = PostErrorQCConfig(
-       loo_cv_warn=25, loo_cv_fail=50,
-       rss_width_warn=2.5, rss_width_fail=12.5,
-   )
-   new_analysis = KineticsAnalyzer(posterror_qc=settings)
-
-Post-error thresholds and units
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Enter percentages as ``25`` for 25% and fold changes as ``3`` for a
-threefold change. The table gives the parameter-level cutoffs for usable
-estimates. Only a primary parameter can fail the combined verdict.
+The table gives parameter-level cutoffs. Only a primary parameter can
+fail the :ref:`combined verdict <surface-posterror-qc>`. For residual
+sum of squares (RSS) profiles, width is the upper 95% confidence limit
+divided by the lower limit.
 
 .. list-table::
+   :class: surface-qc-settings
    :header-rows: 1
-   :widths: 36 14 50
+   :widths: 60 18 22
 
-   * - Setting
+   * - Criterion and setting
      - Default
-     - Rule
-   * - ``loo_cv_warn``
-     - 30
-     - Warn at or above this CV (%).
-   * - ``loo_cv_fail``
-     - 60
-     - Fail at or above this CV (%).
-   * - ``loo_coverage_fail``
-     - 40
-     - Fail below this coverage (%).
-   * - ``loo_coverage_pass``
-     - 75
-     - Pass above this coverage (%).
-   * - ``loo_influence_warn``
-     - 3
-     - Warn at or above this fold change.
-   * - ``loo_influence_fail``
-     - 6
-     - Fail primary parameters above this fold change.
-   * - ``rss_width_warn``
-     - ``None``
-     - Warn at or above 5-fold (plain 1:1) or 2.5-fold (other).
-   * - ``rss_width_fail``
-     - ``None``
-     - Fail at or above 20-fold (plain 1:1) or 12.5-fold (other).
+     - Allowed range
+   * - LOO variability. Warn at or above this CV (%).
 
-* :ref:`LOO robustness <surface-loo-robustness>` measures how much the
-  estimates vary across refits. Both CV cutoffs are inclusive.
-* :ref:`LOO coverage <surface-loo-coverage>` measures the percentage of
-  eligible omissions with usable estimates. Both cutoffs count as warnings.
+       ``loo_cv_warn``
+     - ``30``
+     - > 0
+   * - LOO variability. Fail at or above this CV (%).
+
+       ``loo_cv_fail``
+     - ``60``
+     - > warning
+   * - LOO coverage. Fail below this percentage of eligible omissions
+       with usable estimates.
+
+       ``loo_coverage_fail``
+     - ``40``
+     - 0 ≤ x < pass
+   * - LOO coverage. Pass above this percentage.
+
+       ``loo_coverage_pass``
+     - ``75``
+     - fail < x < 100
+   * - LOO influence. Warn at or above this fold change.
+
+       ``loo_influence_warn``
+     - ``3``
+     - ≥ 1
+   * - LOO influence. Fail primary parameters strictly above this fold change.
+
+       ``loo_influence_fail``
+     - ``6``
+     - > warning
+   * - RSS width. Warn at or above 5-fold for plain 1:1 or 2.5-fold for other models.
+
+       ``rss_width_warn``
+     - ``None``
+     - ≥ 1 or ``None``
+   * - RSS width. Fail at or above 20-fold for plain 1:1 or 12.5-fold for other models.
+
+       ``rss_width_fail``
+     - ``None``
+     - > warning or ``None``
+
+* :ref:`LOO variability <surface-loo-robustness>` measures how much the
+  estimates vary across refits. Both CV thresholds are inclusive.
+* :ref:`LOO coverage <surface-loo-coverage>` counts eligible omissions
+  with usable estimates. Exactly 40% and 75% both warn by default.
   With eligible omissions, fewer than two valid estimates fail coverage.
 * :ref:`LOO influence <surface-loo-influence>` measures the largest fold
   change from the full fit. Exactly 6-fold warns by default.
-* :ref:`RSS precision <surface-rss-precision>` uses the upper 95% limit
-  divided by the lower limit. Each explicit cutoff applies to every model
-  and must be valid for both model groups.
+* :ref:`RSS precision <surface-rss-precision>` uses model-specific
+  thresholds when set to ``None``. An explicit cutoff applies to every
+  model. The warning cutoff must stay below the failure cutoff for both
+  model groups.
+
+What to do if the result is ``not_evaluated``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Check which estimates are available for the active fit. Reclassifying
+reads saved estimates without refitting or changing ``postfit_qc_results``.
+It skips methods that have never run.
+
+* **Steady state** computes RSS intervals during fitting.
+* **One kinetic curve** supports RSS alone.
+* **Multiple kinetic curves** support either or both calculations.
+  Run the methods you need, then classify again.
+
+.. code-block:: python
+
+   analysis.calculate_leave_one_out_errors()  # Multiple curves only
+   analysis.calculate_asymmetric_error()      # RSS profiles
+   results = analysis.classify_posterror_qc()
 
 Try a threshold or restore defaults
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To try a threshold **for one call**, pass it to the individual check.
 Here the trial warns at 20% CV. The combined verdict still uses the
-analyzer's 25% setting from the first example.
+analyzer's 25% setting from the example above.
 
 .. code-block:: python
 
    trial = analysis.check_loo_robustness(loo_cv_warn=20)
    results = analysis.classify_posterror_qc()
 
-Inspect the current settings with ``analysis.posterror_qc``.
+To apply the stricter RSS thresholds to plain 1:1 fits as well, call
+``analysis.set_posterror_qc(rss_width_warn=2.5, rss_width_fail=12.5)``.
 
 * To restore only the model-specific RSS limits, call
   ``analysis.set_posterror_qc(rss_width_warn=None, rss_width_fail=None)``.
@@ -172,6 +439,8 @@ Inspect the current settings with ``analysis.posterror_qc``.
   All four standalone checks and the combined classifier return ``{}``.
 * To re-enable all uncertainty checks with their default thresholds,
   call ``analysis.set_posterror_qc(True)``.
+
+.. _surface-curve-count:
 
 What counts as a curve
 ----------------------
@@ -206,6 +475,7 @@ set of curves. A generated fitter sets the flag using cycle IDs, curve
 selection, and association start times.
 
 .. list-table::
+   :class: surface-qc-rules
    :header-rows: 1
    :widths: 48 52
 
@@ -229,6 +499,9 @@ The start times in this table are the times passed to the fitter after import.
 Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
 how post-fit QC counts curves.
 
+Excluded injections and starting occupancy
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 When a leading SCK injection containing analyte is excluded, the starting
 binding state of the first retained association is unknown. For 1:1 joint
 and association-only fits, each affected cycle adds one fitted occupancy
@@ -248,6 +521,9 @@ excluded injection lacks association timestamps, the recorded acquisition
 order determines its position within that cycle. If the first association
 is empty, the cycle clock uses its recorded start or, when unavailable,
 the first measured time in the cycle. No observations are added.
+
+Phase switches and measurement delays
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 In joint MCK and SCK fits, a recorded association-to-dissociation switch
 is used when it lies between the last association sample and the first
@@ -283,6 +559,9 @@ association delay of 0.5 s. Invalid explicit pairs raise ``ValueError``
 when either time is nonfinite or negative or when the switch precedes
 the final association reading.
 
+Carryover between SCK injections
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 For consecutive injections in a recorded SCK cycle, the model carries binding
 state through a sampling gap using the recorded switch time. It evaluates the
 dissociation up to the switch and the next association from that switch. Only
@@ -311,18 +590,25 @@ use the same rule.
 Pre-fit QC
 ----------
 
-Call ``KineticsAnalyzer.classify_fittings()`` after generating or adding surface
-fitters. It returns one result per dataset. The first entry in ``flags`` is
-``steady_state_possible`` or ``steady_state_blocked``. The second is
-``kinetics_possible`` or ``kinetics_blocked``. ``reasons`` contains the first
-blocking reason per fit type. Use the curve table, ``saturation``, and
-``dose_order_inversion`` for the underlying diagnostics.
+After generating or adding surface fitters, call ``classify_fittings()``.
+Each dataset has two decisions, always in this order.
+
+* ``flags[0]`` gives ``steady_state_possible`` or ``steady_state_blocked``.
+* ``flags[1]`` gives ``kinetics_possible`` or ``kinetics_blocked``.
+
+Look in ``reasons`` for the first reason each fit type was blocked.
+Inspect ``curves``, ``saturation`` and ``dose_order_inversion`` for
+the underlying measurements. See :ref:`surface-prefit-config` to change
+the thresholds.
 
 Kinetic fitting counts association points after trimming. Steady-state
-fitting and other pre-fit checks use the measured arrays before trimming. Reference subtraction and
-alignment change those arrays and can change the flags. For example, aligning
+fitting and other pre-fit checks use the measured arrays before trimming.
+Reference subtraction and alignment can change the flags. For example, aligning
 dissociation to the association endpoint can remove a loss that occurred before
 the first dissociation sample.
+
+Starting values after trimming
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Kinetic fitting sets the initial Smax for each group to 1.5 times the
 largest association median in that group. Each median uses the last ten
@@ -355,6 +641,9 @@ fit uses the median positive concentration for its initial Kd and the
 default Smax upper-bound factor. Explicit overrides still apply.
 Steady-state fitting keeps its original measurements, and kinetic models
 keep the original start time of each phase.
+
+How to read the pre-fit rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The thresholds below are the defaults used by ``classify_fittings()``. Unless
 otherwise stated, a check uses the highest stored concentration, including every
@@ -431,7 +720,7 @@ QC uses ``Valid association points`` after trimming. With 12 points before
 trimming and 9 afterward, the curve passes this check for steady state
 and blocks kinetic fitting for the dataset. A curve with only 9 points
 before trimming blocks both fit types. Change the minimum with
-``analyzer.set_prefit_qc(association_min_points=10)``.
+``analysis.set_prefit_qc(association_min_points=10)``.
 
 Next, if every curve at the highest concentration has ``Equilibrium flag =
 not_evaluated``, both fit types are blocked for insufficient association
@@ -690,6 +979,9 @@ reporting a steady-state fit. ``force=True`` bypasses the steady-state gates
 and curve exclusions for MCK. The steady-state submission method skips SCK
 fitters even with ``force=True``.
 
+Sampling requirements for 1:1 association fits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 For a **1:1 association-only fit** with free Smax, independent curves must
 cover at least two distinct positive concentrations. For the full fit and
 each leave-one-out refit, count only retained samples with a finite timestamp
@@ -712,6 +1004,9 @@ time add no new dose or time information.
   count as one dose in that group. For example, with a single shared
   Smax, samples at 60 s for doses of 0.3, 0.1 + 0.2 and 1.0 µM supply
   only two distinct pairs. The same rule applies to each refit.
+
+Sampling requirements for joint 1:1 fits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A single curve can support a **joint 1:1 fit** if the fit retains enough
 association data and a dissociation sample strictly after the modeled
@@ -756,6 +1051,9 @@ an otherwise ambiguous design. With no residual degrees of freedom,
 the earlier start must strictly improve RSS.
 Precision of the fitted estimates is assessed separately.
 
+When linked injections supply enough information
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 At one dose the association plateau and observed rate can be measured, but
 multiple combinations of KD, off-rate and Smax give the same curve. SCK
 can also constrain the off-rate when the model carries the response across
@@ -789,6 +1087,369 @@ standalone rates. Direct calls
 to ``fit_one_site_association()`` or ``fit_one_site_assoc_and_disso()``
 raise ``ValueError``. Use
 ``fit_single_exponentials()`` to estimate the observed rates separately.
+
+.. _surface-postfit-qc:
+
+Post-fit QC
+-----------
+
+By default, ``submit_steady_state_fitting()`` and ``submit_kinetics_fitting()``
+run post-fit QC for each converged fit, even with ``force=True``. Each
+submission replaces ``postfit_qc_results`` with its own verdicts. Skipped
+samples and unsuccessful fits have no entry. A QC failure leaves the
+converged fit available. If the analyzer cannot evaluate QC for a
+converged fit, it records ``warn`` with the reason.
+
+To keep both sets of verdicts, save the first before submitting the
+second. For example, after generating your surface fitters, run
+
+.. code-block:: python
+
+   analysis.submit_kinetics_fitting()
+   kinetic_qc = analysis.postfit_qc_results.copy()
+
+   analysis.submit_steady_state_fitting()
+   steady_state_qc = analysis.postfit_qc_results.copy()
+   for name, result in steady_state_qc.items():
+       print(name, result["flag"], result["reasons"])
+
+Call ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to
+reassess active fits after restoring a result or changing thresholds.
+Each method returns verdicts for the requested fit type with failures
+listed before warnings. Neither method refits the data or replaces the
+submission snapshot. Use ``fitting_names=["sample"]`` to select a subset.
+Changing the post-fit settings clears the snapshot. With
+``postfit_qc=False``, both classifiers return ``{}``.
+
+.. _surface-ss-postfit-qc:
+
+Steady-state post-fit QC
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The steady-state verdict combines **parameter bounds** and **nRMSE**.
+The more severe result wins. To inspect both checks on active fits,
+use the following example. It sets the default nRMSE thresholds explicitly
+and changes the bounds tolerance to 2%. These settings also apply to
+kinetic fits.
+
+.. code-block:: python
+
+   analysis.set_postfit_qc(
+       rmse_warn_threshold_percent=5,
+       rmse_fail_threshold_percent=10,
+       bounds_relative_tolerance=0.02,
+   )
+   verdicts = analysis.classify_steady_state_fits()
+   errors = analysis.check_steady_state_fit_rmse()
+   bounds = analysis.check_parameter_bounds(kind="steady_state")
+   for name, result in verdicts.items():
+       print(name, result["flag"], result["reasons"])
+       print(errors[name]["groups"])
+       print(bounds[name]["parameters"])
+
+**Parameter bounds.** By default, a value within 1% of the absolute bound
+counts as near that bound, including exactly 1%. A zero bound requires
+an exact zero. A Kd or fitted ``sigma`` near either bound fails the fit.
+Response amplitudes and the site fraction near a bound give warnings.
+
+**nRMSE per Smax group.** Use only observations retained in the fit.
+Each curve supplies one steady-state response, the median of its last
+ten finite association readings or all available readings if fewer.
+Excluded curves and curves without usable readings contribute neither
+residuals nor a response maximum. Each retained replicate counts separately.
+
+1. Subtract each fitted response from its observed response. Calculate
+   ``RMSE = sqrt(mean(residual**2))`` across the group.
+2. Find the **maximum observed response** in that group. This is the
+   largest retained measurement, even if it occurs below the highest
+   concentration. The fitted Smax and the response range play no part
+   in the denominator.
+3. Calculate ``nRMSE (%) = 100 * RMSE / maximum_observed_response``.
+   By default, a group passes below 5%, warns from **5% through 10%
+   inclusive**, and fails strictly above 10%. For example, an RMSE of
+   0.03 nm with a maximum of 0.40 nm gives 7.5% and a warning.
+
+**Scoring eligibility.** A group needs at least three distinct positive
+concentrations. The whole fit needs more retained observations than
+fitted parameters. If either requirement fails, the group is
+``not_evaluated``. A maximum at or below ``rmse_min_response`` (default 0)
+gives ``low_signal``. The kinetic ``rmse_min_signal_to_noise`` cutoff does
+not apply to steady-state measurements.
+
+**Dataset decision.** Each scored group gets one vote. By default,
+nRMSE fails the fit if at least half of the scored groups fail.
+Otherwise it warns if at least half warn or fail. For example, one
+failure and two passes contribute no nRMSE warning. Change the fraction with
+``rmse_min_flagged_curve_fraction``. With no scored groups the standalone
+check returns ``not_evaluated`` and the combined classifier adds a warning.
+A bound failure still takes precedence.
+
+To try different cutoffs for one call, use
+``analysis.check_steady_state_fit_rmse(threshold_percent=4, fail_threshold_percent=8)``.
+Passing ``fail_threshold_percent=None`` allows warnings only for that
+diagnostic. The analyzer settings and stored verdicts stay unchanged.
+
+A small residual can coexist with an uncertain Kd, particularly when
+one concentration strongly influences the fitted curve. Steady-state
+fits already include RSS confidence intervals. Call
+``classify_posterror_qc()`` while the steady-state fit is active to
+assess their precision separately.
+
+.. _post-fit-qc-for-kinetics:
+
+Kinetic post-fit QC
+~~~~~~~~~~~~~~~~~~~
+
+Kinetic submissions keep converged fits on the successful list even if
+the verdict is ``fail``.
+
+When a new kinetic submission skips a sample at pre-fit QC or fails to
+fit it, the analyzer deactivates that sample's previous kinetic result.
+It disappears from the combined parameter table, fitted curve exports and
+active-fit diagnostics. Raw observations and saved fits remain available.
+Use ``fitter.restore_fit_result(model)`` to reactivate an earlier result.
+Restoring a fit does not change the latest submission's ``postfit_qc_results``.
+Call ``analysis.get_fitting_results()`` to rebuild the table after a restore.
+It returns an empty table when there are no active kinetic fits.
+
+Checking edited inputs and restored fits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Before exporting fitted curves, combining parameters or running post-fit QC,
+the analyzer checks the inputs against those used for the active fit. For
+example, editing a concentration from 0.05 to 0.005 µM raises a
+``ValueError`` when exporting predictions. The error identifies the affected
+sample. Restore the original inputs or refit the edited data. This check
+also covers signals, time points, trimming, Smax groups, cycle assignments,
+recorded phase transitions and the traces with an estimated initial state.
+Trace index zero identifies the first curve. Equivalent NumPy arrays of
+trace indices or cycle labels are accepted. Display names can change freely.
+
+For a dissociation-only fit, the stored signals and times must match the
+original observations within the fitted time limit. If those stored arrays
+are edited, restore the intact saved fit or refit before reporting results.
+Switching models leaves the original snapshot available for recovery.
+
+The same check applies to fitted lines and residuals in surface plots.
+Steady-state plots also use the saved fit to identify excluded observations,
+even when the fitted line is hidden. To inspect edited kinetic signals
+without drawing predictions, use the XY kinetics plot with
+``TraceConfig(show_fit=False)``.
+
+Raw exports and pre-fit QC use the current data. Previously computed
+``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
+An input edit alone does not recompute them.
+
+Reading a kinetic verdict
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
+fit with a stored kinetic parameter-bounds table. Fitters without such a
+kinetic fit are omitted. The result contains ``flag`` (``pass``, ``warn``,
+or ``fail``) and ``reasons``. Failure reasons come before warning reasons.
+The calculation is identical for MCK and SCK, including how each injection
+or replicate is counted. A pass means these checks found no reason to warn
+or fail. Model choice and parameter identifiability require separate review.
+
+Normalised RMSE per phase
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These rules use the :ref:`default post-fit thresholds <surface-postfit-config>`.
+
+1. **Association response span.** Use the median of the first three measured
+   association samples before trimming as the reference. The span is the 95th
+   percentile of the absolute distances to that reference over association
+   samples with ``t - t_first >= trim_time``. At least three such samples are
+   needed. The same span is used for association and dissociation of the
+   curve, including when the fit predicts dissociation only.
+2. **Residuals.** For each fitted phase, subtract the predicted response
+   from the measured response. Restrict the observations to the length of
+   the prediction and keep only samples with ``t - t_first >= trim_time``.
+   A time-limited dissociation fit therefore only contributes its predicted
+   interval. Phases with no prediction have no QC row. Compute
+   ``RMSE = sqrt(mean(residual**2))``. Estimate phase noise from the successive
+   differences of those residuals with the point-to-point formula above.
+3. **Scoring eligibility.** An empty residual window, nonfinite RMSE or
+   unavailable span gives ``not_evaluated``. A span at or below zero gives
+   ``low_signal``. With the default noise check, a missing noise estimate
+   (including fewer than four residuals) gives ``not_evaluated``. With
+   positive noise, ``span / noise < 20`` gives ``low_signal``. Exactly 20
+   is eligible. Zero noise with a positive usable span is also eligible.
+4. **Phase flag.** An eligible phase uses ``nRMSE (%) = 100 * RMSE / span``.
+   The default flags are ``pass`` below 5%, ``warn`` from **5% through
+   10% inclusive**, and ``fail`` strictly above 10%.
+
+The standalone ``check_kinetics_fit_rmse()`` result is ``fail`` if any phase
+fails and ``warn`` if any phase warns in the absence of a failure. It is
+``pass`` when at least one phase passes and all other phases pass or have
+``low_signal``. Otherwise it is ``not_evaluated``. Read its ``traces`` table
+for phase scores. Its ``flagged_curves`` list contains one record per curve with
+at least one warning or failed phase. That standalone summary and the
+final dataset verdict use different aggregation rules.
+
+Dataset RMSE decision
+~~~~~~~~~~~~~~~~~~~~~
+
+Count a curve once if at least one phase is scored. Its worst scored phase
+sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
+If both phases are unscored, the curve is excluded from the denominator.
+Let ``N`` be the number of scored curves and
+``T = ceil(N * rmse_min_flagged_curve_fraction)``. By default,
+``T = ceil(N / 2)``.
+
+.. list-table::
+   :class: surface-qc-rules
+   :header-rows: 1
+   :widths: 65 35
+
+   * - Condition, in order
+     - Dataset RMSE contribution
+   * - ``N = 0``
+     - ``warn``. The fit error could not be evaluated.
+   * - At least ``T`` curves fail
+     - ``fail``.
+   * - At least ``T`` curves warn or fail in total
+     - ``warn``.
+   * - None of the above
+     - No RMSE reason.
+
+For **one scored curve**, either scored phase above 10% makes the dataset
+fail on RMSE. If its worst scored phase is from 5% through 10%, it warns.
+If only one phase is scored, that phase decides. For **two scored curves**,
+one failing curve is enough to fail. For **three scored curves**, two failures
+are needed to fail. One failure and one warning produce a warning. One
+failure with two passes contributes no RMSE reason. Three selected curves
+with only one scored curve use the one-scored-curve rule.
+
+Dissociation fraction, parameter bounds and signal ratio
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* **Dissociation fraction.** After applying ``trim_time``, keep only samples
+  with both a finite timestamp and a finite response. Let
+  ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
+  ``start`` and ``end`` of the first and last ``m`` samples. The fraction
+  ``(start - end) / start`` is available only when ``m >= 1`` and
+  ``start > 0``. For an active dissociation-only fit, the calculation also
+  excludes samples at or beyond its time limit. At the highest concentration
+  in either mode, one replicate strictly above **5%** makes the diagnostic
+  ``pass``. If at least one fraction is available and none exceeds 5%,
+  it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
+  classifier adds an upper-limit warning for ``k_off`` and KD only when
+  the fraction diagnostic warns **and** the active fit includes a
+  dissociation prediction. A missing fraction adds no reason by itself.
+* **Skipped highest dose.** When every replicate at the highest concentration
+  falls outside the dissociation-only fit window, the fraction diagnostic
+  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
+  with fitted points. If at least one fraction there is available and none
+  exceeds the configured threshold, QC warns that ``k_off`` may only be an
+  upper limit. This additional warning leaves bound failures intact.
+* **Parameter bounds.** For each fitted parameter and each bound, the
+  parameter is near that bound when ``abs(value - bound) <= 0.01 *
+  abs(bound)``. A zero bound requires an exact zero. The lower bound is
+  used if both match. Apply the following rules for the active model.
+
+  * **Bivalent analyte.** Only ``Kd1`` and ``k_off1`` fail at either bound.
+    The second-arm rates ``k_a2`` and ``k_d2``, Rmax and fitted t0 warn.
+  * **Induced fit.** Only ``k_on`` and ``k_off`` fail at either bound.
+    The conformational rates ``k_c`` and ``k_rev``, Smax and the fitted
+    signal ratio warn. This rule also applies when the ratio is fixed.
+  * **Other kinetic models.** Parameters whose names begin with ``Kd``,
+    ``k_`` or ``sigma`` fail at a bound. Other parameters warn. With the
+    upper-limit warning above, a parameter beginning with ``Kd`` or
+    ``k_off`` near its **lower** bound only warns.
+
+  For bivalent analyte and induced fit, the upper-limit warning never
+  reduces a primary interaction failure. For example, when the highest
+  dose loses 5% and both ``k_off1`` and ``k_d2`` reach their lower bounds,
+  the bivalent fit fails on ``k_off1`` and warns on ``k_d2`` and low decay.
+  The ``Binding`` column in ``check_parameter_bounds()`` still identifies
+  all four secondary rates as binding parameters.
+* **Induced-fit signal ratio.** With ``fit_signal_ratio=True``, the fitted
+  ratio is the signal amplitude of the induced complex (AL) divided by
+  that of the intermediate complex (ALint). A difference greater than
+  **20%** of the intermediate amplitude adds a warning. Ratios below
+  0.8 or above 1.2 warn by default. Both endpoints are allowed. To change
+  the threshold, use ``analysis.set_postfit_qc(signal_ratio_warn_threshold_percent=15)``
+  for a 15% threshold. This setting leaves the fit and RSS bounds unchanged.
+
+The final verdict is ``fail`` if any check contributes a failure. Otherwise
+it is ``warn`` if any check contributes a warning. With neither it is
+``pass``. A passing RMSE cannot clear a bound failure. A warning or failure
+verdict describes the active fit and leaves its results available for
+inspection. The submission method returns optimizer outcomes and pre-fit
+skips separately from these post-fit verdicts.
+
+.. _surface-posterror-qc:
+
+Combined post-error QC
+----------------------
+
+Use ``classify_posterror_qc()`` to review the uncertainty calculations
+already recorded for each active surface fit. It runs no refits and
+leaves the pre-fit and post-fit verdicts unchanged.
+
+.. code-block:: python
+
+   results = analysis.classify_posterror_qc()
+   for name, result in results.items():
+       print(name, result["flag"], result["reasons"])
+       print(result["parameters"])
+       if "loo_influence" in result["checks"]:
+           print(result["checks"]["loo_influence"]["omissions"])
+
+LOO results enable ``loo_robustness``, ``loo_coverage`` and ``loo_influence``.
+RSS profiles enable ``rss_precision``. Steady-state fits include RSS
+profiles automatically. The ``checks`` dictionary contains the full results
+from each applicable check, including its original parameter flags.
+
+Reading the parameter table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``parameters`` table shows the parameter, role, full-fit estimate,
+individual flags and combined ``Flag``. Each Ktr group appears once. When
+both methods are present, the summary uses LOO group labels. The bivalent
+second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
+remain excluded.
+
+For kinetic heterogeneous-ligand fits, the combined table and its reasons
+use the site numbers from the saved fit, even when only RSS is available.
+Each off-rate stays paired with its Kd. The raw RSS table in
+``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
+can differ from those of an older fit.
+
+How the checks combine
+~~~~~~~~~~~~~~~~~~~~~~
+
+* A primary failure gives ``fail``.
+* Otherwise, any warning or secondary failure gives ``warn``. For example,
+  if Ktr fails the CV check, its ``LOO CV`` cell still reads ``fail`` and
+  its combined ``Flag`` reads ``warn``.
+* If every evaluated check passes, the verdict is ``pass``.
+* With no recorded uncertainty calculations, the fit is ``not_evaluated``.
+
+A method that has never run contributes no warning and its cells read
+``not_evaluated``. For example, an LOO-only fit can pass without RSS
+profiles. An attempted calculation with no usable results retains the
+warnings from the individual checks. Older fits with summary tables but
+no detailed diagnostics also warn.
+
+**With only one fitted curve**, the classifier skips LOO entirely, even
+when the uncertainty calculation appears in ``failed_fits`` because it
+could produce no summary. The result is independent of whether LOO ran.
+
+.. rst-class:: surface-qc-rules
+
+====================  =========================
+RSS precision         Combined post-error QC
+====================  =========================
+No RSS calculation    ``not_evaluated``
+``pass``              ``pass``
+``warn``              ``warn``
+``fail``              ``fail``
+====================  =========================
+
+After :ref:`changing uncertainty thresholds <surface-posterror-config>`
+or restoring a saved fit, call ``classify_posterror_qc()`` again.
 
 Leave-one-out uncertainty for surface kinetics
 ----------------------------------------------
@@ -853,6 +1514,10 @@ to the omitted curve. Each row identifies the original one-based ``Trace``,
 the fitter's zero-based ``Smax_ID``. The parameter columns match
 ``df_fit_loo`` and hold numeric estimates. A Ktr group absent from a
 refit has a missing value. A single fitted curve gives an empty table.
+
+Which curves count as omissions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 A curve has an omission row only if it retains observations in a fitted
 phase. For joint fits, either phase counts. For association-only fits,
 dissociation samples alone do not count. Fully trimmed SCK injections
@@ -877,6 +1542,9 @@ observed curve. Multiple observed injections in one cycle still count
 as separate curves. With two or more fitted curves the usual
 checks apply, even if all refits fail.
 
+Interpreting the omission table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 ``Status`` describes the omission and ``Reason`` explains any exception
 or limitation.
 
@@ -894,7 +1562,8 @@ For example, to inspect omissions that need attention, run
 ``fitter.df_fit_loo_details.query("Status != 'success'")``.
 The table is saved and restored with its fit.
 
-The summary applies the following rules.
+How omissions affect the summary
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * Association-only refits must still meet the sampling and dose requirements
   above. With two independent curves at different doses, neither refit qualifies.
@@ -1011,6 +1680,7 @@ For example, a 70% CV for the induced-fit conformational rate k_c gives
 that rate a failure and the overall fit a warning if k_on and k_off pass.
 
 .. list-table::
+   :class: surface-qc-rules
    :header-rows: 1
 
    * - Model
@@ -1197,6 +1867,8 @@ For estimates that meet these conditions, the width is the upper 95%
 limit divided by the lower 95% limit. The default warning and failure
 thresholds are inclusive.
 
+.. rst-class:: surface-qc-rules
+
 ================  ==============  ======================  =================
 Model             Pass            Warn                    Fail
 ================  ==============  ======================  =================
@@ -1241,383 +1913,6 @@ For a single call, pass fold ratios to ``check_rss_precision()`` satisfying
 ``1 <= rss_width_warn < rss_width_fail`` for both model groups. These
 cutoffs leave the missing-endpoint rules unchanged. To change the combined
 verdict, see :ref:`surface-posterror-config`.
-
-.. _surface-posterror-qc:
-
-Combined post-error QC
-----------------------
-
-Use ``classify_posterror_qc()`` to review the uncertainty calculations
-already recorded for each active surface fit. It runs no refits and
-leaves the pre-fit and post-fit verdicts unchanged.
-
-.. code-block:: python
-
-   results = analysis.classify_posterror_qc()
-   for name, result in results.items():
-       print(name, result["flag"], result["reasons"])
-       print(result["parameters"])
-       if "loo_influence" in result["checks"]:
-           print(result["checks"]["loo_influence"]["omissions"])
-
-LOO results enable ``loo_robustness``, ``loo_coverage`` and ``loo_influence``.
-RSS profiles enable ``rss_precision``. Steady-state fits include RSS
-profiles automatically. The ``checks`` dictionary contains the full results
-from each applicable check, including its original parameter flags.
-
-The ``parameters`` table shows the parameter, role, full-fit estimate,
-individual flags and combined ``Flag``. Each Ktr group appears once. When
-both methods are present, the summary uses LOO group labels. The bivalent
-second-arm Kd2 has an RSS profile only. Site fraction and signal ratio
-remain excluded.
-
-For kinetic heterogeneous-ligand fits, the combined table and its reasons
-use the site numbers from the saved fit, even when only RSS is available.
-Each off-rate stays paired with its Kd. The raw RSS table in
-``checks["rss_precision"]`` keeps increasing Kd order, so its site numbers
-can differ from those of an older fit.
-
-* A primary failure gives ``fail``.
-* Otherwise, any warning or secondary failure gives ``warn``. For example,
-  if Ktr fails the CV check, its ``LOO CV`` cell still reads ``fail`` and
-  its combined ``Flag`` reads ``warn``.
-* If every evaluated check passes, the verdict is ``pass``.
-* With no recorded uncertainty calculations, the fit is ``not_evaluated``.
-
-A method that has never run contributes no warning and its cells read
-``not_evaluated``. For example, an LOO-only fit can pass without RSS
-profiles. An attempted calculation with no usable results retains the
-warnings from the individual checks. Older fits with summary tables but
-no detailed diagnostics also warn.
-
-**With only one fitted curve**, the classifier skips LOO entirely, even
-when the uncertainty calculation appears in ``failed_fits`` because it
-could produce no summary. The result is independent of whether LOO ran.
-
-====================  =========================
-RSS precision         Combined post-error QC
-====================  =========================
-No RSS calculation    ``not_evaluated``
-``pass``              ``pass``
-``warn``              ``warn``
-``fail``              ``fail``
-====================  =========================
-
-After :ref:`changing uncertainty thresholds <surface-posterror-config>`
-or restoring a saved fit, call ``classify_posterror_qc()`` again.
-
-.. _surface-postfit-qc:
-
-Post-fit QC
------------
-
-By default, ``submit_steady_state_fitting()`` and ``submit_kinetics_fitting()``
-run post-fit QC for each converged fit, even with ``force=True``. Each
-submission replaces ``postfit_qc_results`` with its own verdicts. Skipped
-samples and unsuccessful fits have no entry. A QC failure leaves the
-converged fit available. If the analyzer cannot evaluate QC for a
-converged fit, it records ``warn`` with the reason.
-
-To keep both sets of verdicts, save the first before submitting the
-second. For example, after generating your surface fitters, run
-
-.. code-block:: python
-
-   analysis.submit_kinetics_fitting()
-   kinetic_qc = analysis.postfit_qc_results.copy()
-
-   analysis.submit_steady_state_fitting()
-   steady_state_qc = analysis.postfit_qc_results.copy()
-   for name, result in steady_state_qc.items():
-       print(name, result["flag"], result["reasons"])
-
-Call ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to
-reassess active fits after restoring a result or changing thresholds.
-Each method returns verdicts for the requested fit type with failures
-listed before warnings. Neither method refits the data or replaces the
-submission snapshot. Use ``fitting_names=["sample"]`` to select a subset.
-Changing the post-fit settings clears the snapshot. With
-``postfit_qc=False``, both classifiers return ``{}``.
-
-.. _surface-ss-postfit-qc:
-
-Steady-state post-fit QC
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-The steady-state verdict combines **parameter bounds** and **nRMSE**.
-The more severe result wins. To inspect both checks on active fits,
-use the following example. It sets the default nRMSE thresholds explicitly
-and changes the bounds tolerance to 2%. These settings also apply to
-kinetic fits.
-
-.. code-block:: python
-
-   analysis.set_postfit_qc(
-       rmse_warn_threshold_percent=5,
-       rmse_fail_threshold_percent=10,
-       bounds_relative_tolerance=0.02,
-   )
-   verdicts = analysis.classify_steady_state_fits()
-   errors = analysis.check_steady_state_fit_rmse()
-   bounds = analysis.check_parameter_bounds(kind="steady_state")
-   for name, result in verdicts.items():
-       print(name, result["flag"], result["reasons"])
-       print(errors[name]["groups"])
-       print(bounds[name]["parameters"])
-
-**Parameter bounds.** By default, a value within 1% of the absolute bound
-counts as near that bound, including exactly 1%. A zero bound requires
-an exact zero. A Kd or fitted ``sigma`` near either bound fails the fit.
-Response amplitudes and the site fraction near a bound give warnings.
-
-**nRMSE per Smax group.** Use only observations retained in the fit.
-Each curve supplies one steady-state response, the median of its last
-ten finite association readings or all available readings if fewer.
-Excluded curves and curves without usable readings contribute neither
-residuals nor a response maximum. Each retained replicate counts separately.
-
-1. Subtract each fitted response from its observed response. Calculate
-   ``RMSE = sqrt(mean(residual**2))`` across the group.
-2. Find the **maximum observed response** in that group. This is the
-   largest retained measurement, even if it occurs below the highest
-   concentration. The fitted Smax and the response range play no part
-   in the denominator.
-3. Calculate ``nRMSE (%) = 100 * RMSE / maximum_observed_response``.
-   By default, a group passes below 5%, warns from **5% through 10%
-   inclusive**, and fails strictly above 10%. For example, an RMSE of
-   0.03 nm with a maximum of 0.40 nm gives 7.5% and a warning.
-
-**Scoring eligibility.** A group needs at least three distinct positive
-concentrations. The whole fit needs more retained observations than
-fitted parameters. If either requirement fails, the group is
-``not_evaluated``. A maximum at or below ``rmse_min_response`` (default 0)
-gives ``low_signal``. The kinetic ``rmse_min_signal_to_noise`` cutoff does
-not apply to steady-state measurements.
-
-**Dataset decision.** Each scored group gets one vote. By default,
-nRMSE fails the fit if at least half of the scored groups fail.
-Otherwise it warns if at least half warn or fail. For example, one
-failure and two passes contribute no nRMSE warning. Change the fraction with
-``rmse_min_flagged_curve_fraction``. With no scored groups the standalone
-check returns ``not_evaluated`` and the combined classifier adds a warning.
-A bound failure still takes precedence.
-
-To try different cutoffs for one call, use
-``analysis.check_steady_state_fit_rmse(threshold_percent=4, fail_threshold_percent=8)``.
-Passing ``fail_threshold_percent=None`` allows warnings only for that
-diagnostic. The analyzer settings and stored verdicts stay unchanged.
-
-A small residual can coexist with an uncertain Kd, particularly when
-one concentration strongly influences the fitted curve. Steady-state
-fits already include RSS confidence intervals. Call
-``classify_posterror_qc()`` while the steady-state fit is active to
-assess their precision separately.
-
-.. _post-fit-qc-for-kinetics:
-
-Kinetic post-fit QC
-~~~~~~~~~~~~~~~~~~~
-
-Kinetic submissions keep converged fits on the successful list even if
-the verdict is ``fail``.
-
-When a new kinetic submission skips a sample at pre-fit QC or fails to
-fit it, the analyzer deactivates that sample's previous kinetic result.
-It disappears from the combined parameter table, fitted curve exports and
-active-fit diagnostics. Raw observations and saved fits remain available.
-Use ``fitter.restore_fit_result(model)`` to reactivate an earlier result.
-Restoring a fit does not change the latest submission's ``postfit_qc_results``.
-Call ``analyzer.get_fitting_results()`` to rebuild the table after a restore.
-It returns an empty table when there are no active kinetic fits.
-
-Before exporting fitted curves, combining parameters or running post-fit QC,
-the analyzer checks the inputs against those used for the active fit. For
-example, editing a concentration from 0.05 to 0.005 µM raises a
-``ValueError`` when exporting predictions. The error identifies the affected
-sample. Restore the original inputs or refit the edited data. This check
-also covers signals, time points, trimming, Smax groups, cycle assignments,
-recorded phase transitions and the traces with an estimated initial state.
-Trace index zero identifies the first curve. Equivalent NumPy arrays of
-trace indices or cycle labels are accepted. Display names can change freely.
-
-For a dissociation-only fit, the stored signals and times must match the
-original observations within the fitted time limit. If those stored arrays
-are edited, restore the intact saved fit or refit before reporting results.
-Switching models leaves the original snapshot available for recovery.
-
-The same check applies to fitted lines and residuals in surface plots.
-Steady-state plots also use the saved fit to identify excluded observations,
-even when the fitted line is hidden. To inspect edited kinetic signals
-without drawing predictions, use the XY kinetics plot with
-``TraceConfig(show_fit=False)``.
-
-Raw exports and pre-fit QC use the current data. Previously computed
-``postfit_qc_results`` and ``fit_params_kinetics_all`` are snapshots.
-An input edit alone does not recompute them.
-
-``KineticsAnalyzer.classify_kinetics_fits()`` evaluates the active kinetic
-fit with a stored kinetic parameter-bounds table. Fitters without such a
-kinetic fit are omitted. The result contains ``flag`` (``pass``, ``warn``,
-or ``fail``) and ``reasons``. Failure reasons come before warning reasons.
-The calculation is identical for MCK and SCK, including how each injection
-or replicate is counted. A pass means these checks found no reason to warn
-or fail. Model choice and parameter identifiability require separate review.
-
-.. _surface-rmse-config:
-
-Configure fit error thresholds
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Use ``set_postfit_qc()`` to change the shared nRMSE thresholds. In this
-example, each kinetic phase or steady-state Smax group warns from 4%
-through 8% and fails above 8%.
-
-.. code-block:: python
-
-   analysis.set_postfit_qc(
-       rmse_warn_threshold_percent=4,
-       rmse_fail_threshold_percent=8,
-       rmse_min_flagged_curve_fraction=0.5,
-   )
-   verdicts = analysis.classify_kinetics_fits()
-
-The first two values are percentages. The last is the fraction of scored
-curves or groups needed for a dataset warning or failure. With three
-scored curves, two must fail for nRMSE to fail the fit. Set
-``rmse_fail_threshold_percent=None`` to allow only warnings from nRMSE.
-Other checks, such as parameter bounds, can still fail the fit.
-
-Changing these settings clears ``postfit_qc_results``. Use the returned
-``verdicts`` to review active fits without refitting. The next surface
-submission stores its own verdicts. To change how parameter uncertainty
-is scored, see :ref:`surface-posterror-config`.
-
-Normalised RMSE per phase
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The following rules use the default thresholds.
-
-1. **Association response span.** Use the median of the first three measured
-   association samples before trimming as the reference. The span is the 95th
-   percentile of the absolute distances to that reference over association
-   samples with ``t - t_first >= trim_time``. At least three such samples are
-   needed. The same span is used for association and dissociation of the
-   curve, including when the fit predicts dissociation only.
-2. **Residuals.** For each fitted phase, subtract the predicted response
-   from the measured response. Restrict the observations to the length of
-   the prediction and keep only samples with ``t - t_first >= trim_time``.
-   A time-limited dissociation fit therefore only contributes its predicted
-   interval. Phases with no prediction have no QC row. Compute
-   ``RMSE = sqrt(mean(residual**2))``. Estimate phase noise from the successive
-   differences of those residuals with the point-to-point formula above.
-3. **Scoring eligibility.** An empty residual window, nonfinite RMSE or
-   unavailable span gives ``not_evaluated``. A span at or below zero gives
-   ``low_signal``. With the default noise check, a missing noise estimate
-   (including fewer than four residuals) gives ``not_evaluated``. With
-   positive noise, ``span / noise < 20`` gives ``low_signal``. Exactly 20
-   is eligible. Zero noise with a positive usable span is also eligible.
-4. **Phase flag.** An eligible phase uses ``nRMSE (%) = 100 * RMSE / span``.
-   The default flags are ``pass`` below 5%, ``warn`` from **5% through
-   10% inclusive**, and ``fail`` strictly above 10%.
-
-The standalone ``check_kinetics_fit_rmse()`` result is ``fail`` if any phase
-fails and ``warn`` if any phase warns in the absence of a failure. It is
-``pass`` when at least one phase passes and all other phases pass or have
-``low_signal``. Otherwise it is ``not_evaluated``. Read its ``traces`` table
-for phase scores. Its ``flagged_curves`` list contains one record per curve with
-at least one warning or failed phase. That standalone summary and the
-final dataset verdict use different aggregation rules.
-
-Dataset RMSE decision
-~~~~~~~~~~~~~~~~~~~~~
-
-Count a curve once if at least one phase is scored. Its worst scored phase
-sets the curve's flag. ``low_signal`` and ``not_evaluated`` phases do not vote.
-If both phases are unscored, the curve is excluded from the denominator.
-Let ``N`` be the number of scored curves and
-``T = ceil(N * rmse_min_flagged_curve_fraction)``. By default,
-``T = ceil(N / 2)``.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 65 35
-
-   * - Condition, in order
-     - Dataset RMSE contribution
-   * - ``N = 0``
-     - ``warn``. The fit error could not be evaluated.
-   * - At least ``T`` curves fail
-     - ``fail``.
-   * - At least ``T`` curves warn or fail in total
-     - ``warn``.
-   * - None of the above
-     - No RMSE reason.
-
-For **one scored curve**, either scored phase above 10% makes the dataset
-fail on RMSE. If its worst scored phase is from 5% through 10%, it warns.
-If only one phase is scored, that phase decides. For **two scored curves**,
-one failing curve is enough to fail. For **three scored curves**, two failures
-are needed to fail. One failure and one warning produce a warning. One
-failure with two passes contributes no RMSE reason. Three selected curves
-with only one scored curve use the one-scored-curve rule.
-
-Dissociation fraction, parameter bounds and signal ratio
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-* **Dissociation fraction.** After applying ``trim_time``, keep only samples
-  with both a finite timestamp and a finite response. Let
-  ``m = min(5, floor(number_of_remaining_samples / 2))``. Take the medians
-  ``start`` and ``end`` of the first and last ``m`` samples. The fraction
-  ``(start - end) / start`` is available only when ``m >= 1`` and
-  ``start > 0``. For an active dissociation-only fit, the calculation also
-  excludes samples at or beyond its time limit. At the highest concentration
-  in either mode, one replicate strictly above **5%** makes the diagnostic
-  ``pass``. If at least one fraction is available and none exceeds 5%,
-  it is ``warn``. If all are unavailable, it is ``not_evaluated``. The
-  classifier adds an upper-limit warning for ``k_off`` and KD only when
-  the fraction diagnostic warns **and** the active fit includes a
-  dissociation prediction. A missing fraction adds no reason by itself.
-* **Skipped highest dose.** When every replicate at the highest concentration
-  falls outside the dissociation-only fit window, the fraction diagnostic
-  stays ``not_evaluated``. Post-fit QC also checks the highest concentration
-  with fitted points. If at least one fraction there is available and none
-  exceeds the configured threshold, QC warns that ``k_off`` may only be an
-  upper limit. This additional warning leaves bound failures intact.
-* **Parameter bounds.** For each fitted parameter and each bound, the
-  parameter is near that bound when ``abs(value - bound) <= 0.01 *
-  abs(bound)``. A zero bound requires an exact zero. The lower bound is
-  used if both match. Apply the following rules for the active model.
-
-  * **Bivalent analyte.** Only ``Kd1`` and ``k_off1`` fail at either bound.
-    The second-arm rates ``k_a2`` and ``k_d2``, Rmax and fitted t0 warn.
-  * **Induced fit.** Only ``k_on`` and ``k_off`` fail at either bound.
-    The conformational rates ``k_c`` and ``k_rev``, Smax and the fitted
-    signal ratio warn. This rule also applies when the ratio is fixed.
-  * **Other kinetic models.** Parameters whose names begin with ``Kd``,
-    ``k_`` or ``sigma`` fail at a bound. Other parameters warn. With the
-    upper-limit warning above, a parameter beginning with ``Kd`` or
-    ``k_off`` near its **lower** bound only warns.
-
-  For bivalent analyte and induced fit, the upper-limit warning never
-  reduces a primary interaction failure. For example, when the highest
-  dose loses 5% and both ``k_off1`` and ``k_d2`` reach their lower bounds,
-  the bivalent fit fails on ``k_off1`` and warns on ``k_d2`` and low decay.
-  The ``Binding`` column in ``check_parameter_bounds()`` still identifies
-  all four secondary rates as binding parameters.
-* **Induced-fit signal ratio.** With ``fit_signal_ratio=True``, the fitted
-  ratio is the signal amplitude of the induced complex (AL) divided by
-  that of the intermediate complex (ALint). A difference greater than
-  **20%** of the intermediate amplitude adds a warning. Ratios below
-  0.8 or above 1.2 warn by default. Both endpoints are allowed. To change
-  the threshold, use ``analyzer.set_postfit_qc(signal_ratio_warn_threshold_percent=15)``
-  for a 15% threshold. This setting leaves the fit and RSS bounds unchanged.
-
-The final verdict is ``fail`` if any check contributes a failure. Otherwise
-it is ``warn`` if any check contributes a warning. With neither it is
-``pass``. A passing RMSE cannot clear a bound failure. A warning or failure
-verdict describes the active fit and leaves its results available for
-inspection. The submission method returns optimizer outcomes and pre-fit
-skips separately from these post-fit verdicts.
 
 Other QC diagnostics
 --------------------
