@@ -128,6 +128,19 @@ def _bound_failures(fitter, near, *, upper_limit=False):
     return near['Binding'] & ~is_limit
 
 
+def _bound_reasons(fitter, table, *, upper_limit=False):
+    """Group near-bound parameters by severity, naming each parameter once."""
+    fail, warn = [], []
+    near = table.dropna(subset='Near bound')
+    fails = _bound_failures(fitter, near, upper_limit=upper_limit)
+    for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
+        if len(parameters):
+            # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
+            names = parameters['Parameter'].str.split().str[0].unique()
+            reasons.append(f"at a fitting bound: {', '.join(names)}")
+    return fail, warn
+
+
 class KineticsAnalyzer:
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -201,11 +214,12 @@ class KineticsAnalyzer:
 
     @property
     def postfit_qc_results(self) -> dict:
-        """Post-fit QC verdicts by fitting name from the latest kinetic submission.
+        """Post-fit QC verdicts from the latest steady-state or kinetic submission.
 
         The dictionary is empty until a submission runs post-fit QC. Changing
         the post-fit settings clears previous verdicts. Use
-        ``classify_kinetics_fits()`` to evaluate existing active fits.
+        ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to evaluate
+        existing active fits without replacing these verdicts.
 
         Returns
         -------
@@ -1330,6 +1344,20 @@ class KineticsAnalyzer:
                               f"{classification[name]['reasons'][kind]}.", stacklevel=3)
         return not_allowed
 
+    def _record_postfit_qc(self, name, *, steady_state=False):
+        """Record QC for one converged surface fit, preserving it if QC is unavailable."""
+        if self.postfit_qc is False or not isinstance(self.fittings[name], KineticsFitter):
+            return
+        classify = self.classify_steady_state_fits if steady_state else self.classify_kinetics_fits
+        try:
+            verdict = classify(fitting_names=(name,)).get(name)
+        except Exception as error:
+            verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+        if verdict is None:
+            kind = 'steady-state' if steady_state else 'kinetic'
+            verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated without {kind} bounds']}
+        self._postfit_qc_results[name] = verdict
+
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False):
         """
         Submit steady-state fitting for all fitting objects whose data allow it.
@@ -1343,6 +1371,10 @@ class KineticsAnalyzer:
         result for that sample. Saved fits remain available through
         ``restore_fit_result()``. If a fit fails, a warning names the sample
         and the other samples are still fitted.
+
+        By default, each successful fit receives a parameter-bounds verdict
+        in ``postfit_qc_results``. A warning or failure leaves the fit active.
+        Passing ``force=True`` still runs post-fit QC.
 
         Parameters
         ----------
@@ -1366,6 +1398,7 @@ class KineticsAnalyzer:
         if fitting_model not in _STEADY_STATE_COUNTS:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
+        self._postfit_qc_results = {}
         classification = {} if force or self.prefit_qc is False else self.classify_fittings(
             steady_state_model=fitting_model, fit_sigma=fit_sigma)
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
@@ -1399,6 +1432,8 @@ class KineticsAnalyzer:
                     if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
                         kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
+                else:
+                    self._record_postfit_qc(name, steady_state=True)
             else:
                 kf._set_default_smax_factor()
         self._refresh_kinetic_table()
@@ -1624,14 +1659,7 @@ class KineticsAnalyzer:
                 continue
             else:
                 successful_fits.append(kf)
-                if self.postfit_qc is not False and isinstance(kf, KineticsFitter):
-                    try:
-                        verdict = self.classify_kinetics_fits(fitting_names=(name,)).get(name)
-                    except Exception as error:
-                        verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
-                    if verdict is None:
-                        verdict = {'flag': 'warn', 'reasons': ['post-fit QC could not be evaluated without kinetic bounds']}
-                    self._postfit_qc_results[name] = verdict
+                self._record_postfit_qc(name)
 
             if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
                 try:
@@ -1973,8 +2001,8 @@ class KineticsAnalyzer:
             One entry per fitting, keyed by fitting name. Fittings whose active
             fit is not of that kind are left out. Each entry has:
 
-            - 'flag': 'error' for a binding parameter near either bound, with
-              two model-specific rules. Only Kd1 and k_off1 trigger errors
+            - 'flag': 'fail' for a binding parameter near either bound, with
+              two model-specific rules. Only Kd1 and k_off1 trigger failures
               for bivalent analyte, and only k_on and k_off for induced fit.
               Other parameters in these models warn, including k_a2, k_d2,
               k_c and k_rev. The flag is 'warn' for warnings alone and
@@ -2017,7 +2045,7 @@ class KineticsAnalyzer:
 
             near = df[at_low | at_high]
             fails = _bound_failures(self.fittings[name], near)
-            flag = 'error' if fails.any() else 'warn' if not near.empty else 'pass'
+            flag = 'fail' if fails.any() else 'warn' if not near.empty else 'pass'
             results[name] = {'flag': flag, 'parameters': df}
 
         return results
@@ -2192,6 +2220,34 @@ class KineticsAnalyzer:
 
         return results
 
+    def classify_steady_state_fits(self, *, fitting_names=None):
+        """Evaluate parameter bounds for active steady-state surface fits.
+
+        A Kd or fitted sigma near a bound fails the fit. Other parameters
+        near a bound contribute warnings. The tolerance comes from
+        ``postfit_qc.bounds_relative_tolerance``. See :ref:`surface-postfit-qc`.
+
+        Parameters
+        ----------
+        fitting_names : iterable of str, optional
+            Names to classify. Omit to evaluate all active steady-state fits.
+
+        Returns
+        -------
+        dict of str to dict
+            Each fit with a steady-state bounds table has a ``flag`` ('pass',
+            'warn' or 'fail') and ``reasons``, failures first. Returns an empty
+            dictionary when post-fit QC is disabled.
+        """
+        if self.postfit_qc is False:
+            return {}
+        bounds = self.check_parameter_bounds(kind='steady_state', _fitting_names=fitting_names)
+        results = {}
+        for name, check in bounds.items():
+            fail, warn = _bound_reasons(self.fittings[name], check['parameters'])
+            results[name] = {'flag': check['flag'], 'reasons': fail + warn}
+        return results
+
     def classify_kinetics_fits(self, *, fitting_names=None):
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
@@ -2233,19 +2289,12 @@ class KineticsAnalyzer:
 
         results = {}
         for name, errors in self.check_kinetics_fit_rmse(_fitting_names=bounds).items():
-            fail, warn = [], []
             fit = self.fittings[name]
             fraction = fractions[name]
             upper_limit = fit.signal_disso_fit is not None and fraction['flag'] == 'warn'
 
             fitted = bounds[name]['parameters']
-            near = fitted.dropna(subset='Near bound')
-            fails = _bound_failures(self.fittings[name], near, upper_limit=upper_limit)
-            for parameters, reasons in ((near[fails], fail), (near[~fails], warn)):
-                if len(parameters):
-                    # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
-                    names = parameters['Parameter'].str.split().str[0].unique()
-                    reasons.append(f"at a fitting bound: {', '.join(names)}")
+            fail, warn = _bound_reasons(fit, fitted, upper_limit=upper_limit)
 
             # Only curves with at least one scored phase contribute to the fraction.
             traces = errors['traces']

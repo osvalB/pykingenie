@@ -68,7 +68,7 @@ def test_real_fits_pass_and_store_their_own_kind():
     pd.testing.assert_frame_equal(analyzer.check_parameter_bounds()[name]["parameters"], table)
 
 
-# Binding parameters near a bound are errors, other parameters are warnings.
+# Binding parameters near a bound are failures, other parameters are warnings.
 def test_flags_depend_on_parameter_type_and_threshold():
     analyzer = _analyzer_with_bounds(
         ok=[("Kd [µM]", 1.0, 0.1, 10.0), ("Smax 1", 2.0, 1.0, np.inf)],
@@ -79,7 +79,7 @@ def test_flags_depend_on_parameter_type_and_threshold():
     )
     results = analyzer.check_parameter_bounds()
     assert {name: r["flag"] for name, r in results.items()} == {
-        "ok": "pass", "smax": "warn", "koff": "error", "undefined": "pass"}
+        "ok": "pass", "smax": "warn", "koff": "fail", "undefined": "pass"}
     assert list(results["smax"]["parameters"]["Near bound"]) == [None, "upper"]
     assert list(results["koff"]["parameters"]["Near bound"]) == ["lower", "lower"]
 
@@ -96,7 +96,7 @@ def test_flags_depend_on_parameter_type_and_threshold():
 ])
 def test_binding_parameters(label, binding):
     analyzer = _analyzer_with_bounds(fit=[(label, 1.0, 1.0, 10.0)])
-    assert analyzer.check_parameter_bounds()["fit"]["flag"] == ("error" if binding else "warn")
+    assert analyzer.check_parameter_bounds()["fit"]["flag"] == ("fail" if binding else "warn")
 
 
 @pytest.fixture(scope="module", params=["bivalent", "induced", "induced_variable_signal"])
@@ -126,7 +126,7 @@ def test_primary_and_secondary_bound_severity(interaction_fit, bound, monkeypatc
         table.loc[index, bound] = table.loc[index, "Value"]
         monkeypatch.setattr(fitter, "fit_params_kinetics_bounds", table)
         check = analyzer.check_parameter_bounds()["sample"]
-        assert check["flag"] == ("error" if parameter in primary else "warn"), label
+        assert check["flag"] == ("fail" if parameter in primary else "warn"), label
         if parameter in secondary:
             assert check["parameters"].loc[index, "Binding"]
         verdict = analyzer.classify_kinetics_fits()["sample"]

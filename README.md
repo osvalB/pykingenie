@@ -80,7 +80,7 @@ best_kd = ranked.iloc[0]["Kd_app"]
 shared_kd = fit.get_apparent_Kd("shared")
 ```
 
-Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_kinetics_fits()` for the post-fit verdict and reasons. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.
+Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_steady_state_fits()` or `analysis.classify_kinetics_fits()` to reassess active fits. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
@@ -88,7 +88,9 @@ For bivalent analytes, `Kd1` is in µM. The reported `Kd2 = k_d2 / k_a2` and its
 
 ### Configure surface QC
 
-Both QC stages run by default. Pre-fit QC checks eligibility before surface fitting. Each successful kinetic fit gets a separate verdict and reasons in `analysis.postfit_qc_results`, keyed by fitting name. A fit that converges stays in the successful-fit list even if its QC verdict is `fail`.
+Pre-fit and post-fit QC run automatically by default. After each steady-state or kinetic submission, `analysis.postfit_qc_results` contains a `pass`, `warn` or `fail` verdict and reasons for each converged fit, keyed by fitting name. Save the verdicts before submitting another batch. A QC failure leaves the fitted parameters available.
+
+Both fit types check parameter bounds. Kinetic fits also check residual error, dissociation and the induced-fit signal ratio where applicable. The standalone `check_parameter_bounds()` now reports bound failures as `fail` for both fit types. Update callers that test for `error`.
 
 Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
 
@@ -96,7 +98,7 @@ Adjust the thresholds on an analyzer before submitting fits or classifying resul
 
 ```python
 analysis.set_prefit_qc(weak_association_min_signal_to_noise=30, dose_order_response_tolerance=0.15)
-analysis.set_postfit_qc(rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
+analysis.set_postfit_qc(bounds_relative_tolerance=0.02, rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
 ```
 
 Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. Standalone diagnostics are available with their defaults when a QC stage is disabled. [QC configuration fields](src/pykingenie/qc.py)

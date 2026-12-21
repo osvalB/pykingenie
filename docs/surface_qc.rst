@@ -10,18 +10,17 @@ be possible. Single-cycle kinetics (SCK) supports kinetic fitting only.
 .. figure:: figures/surface_qc.svg
    :align: center
    :width: 100%
-   :alt: Pre-fit QC selects eligible fits. After kinetic QC or a steady-state
-         bounds check, pass and warn lead to uncertainty review. Post-error
-         QC reports pass, warn, fail or not evaluated.
+   :alt: Pre-fit QC selects eligible fits. Kinetic and steady-state fits
+         receive automatic post-fit QC. Pass and warn lead to uncertainty
+         review. Post-error QC reports pass, warn, fail or not evaluated.
 
    **Suggested workflow.** After a pass or warning, review the parameter
-   uncertainty. Investigate a failure or bounds error before continuing.
+   uncertainty. Investigate a failure before continuing.
    The analyzer keeps converged fits available regardless of the verdict.
 
-Kinetic fits receive a post-fit verdict automatically. For steady-state
-fits, call ``check_parameter_bounds(kind="steady_state")`` for the optional
-bounds check. The fit already includes confidence intervals, so you can
-go directly to ``classify_posterror_qc()``.
+The analyzer runs post-fit QC automatically for both fit types by default.
+Read ``analysis.postfit_qc_results`` after each submission. Each converged
+fit has a ``pass``, ``warn`` or ``fail`` verdict and a list of reasons.
 
 All three QC stages are enabled by default. Choose the settings by the
 question you want to answer.
@@ -29,10 +28,12 @@ question you want to answer.
 * **Can I fit the measured curves?** :ref:`surface-prefit-qc` evaluates
   steady-state and kinetic fitting separately. Use ``prefit_qc`` with
   ``PreFitQCConfig`` or call ``set_prefit_qc()``.
-* **How closely does the model fit the data?** :ref:`surface-postfit-qc`
-  checks residual error (nRMSE), parameter bounds, dissociation and the
-  induced-fit signal ratio. Use ``postfit_qc`` with ``PostFitQCConfig``
-  or call ``set_postfit_qc()``. See the :ref:`nRMSE example <surface-rmse-config>`.
+* **Did the fit reach a parameter bound?** :ref:`surface-postfit-qc`
+  checks bounds for both fit types. Kinetic fits also have checks for
+  residual error (nRMSE), dissociation and the induced-fit signal ratio.
+  Use ``postfit_qc`` with ``PostFitQCConfig`` or call ``set_postfit_qc()``.
+  See the :ref:`bounds example <surface-ss-postfit-qc>` and the
+  :ref:`nRMSE example <surface-rmse-config>`.
 * **How reliable are the fitted parameters?** :ref:`surface-posterror-qc`
   checks leave-one-out (LOO) estimates and confidence intervals from
   residual sum of squares (RSS) profiles. :ref:`surface-posterror-config`
@@ -1300,13 +1301,76 @@ or restoring a saved fit, call ``classify_posterror_qc()`` again.
 
 .. _surface-postfit-qc:
 
-Post-fit QC for kinetics
-------------------------
+Post-fit QC
+-----------
 
-By default, ``submit_kinetics_fitting()`` runs post-fit QC after a
-successful surface fit and stores its verdict in ``postfit_qc_results``.
-A fit that converges stays on the successful list even if the verdict is
-``fail``.
+By default, ``submit_steady_state_fitting()`` and ``submit_kinetics_fitting()``
+run post-fit QC for each converged fit, even with ``force=True``. Each
+submission replaces ``postfit_qc_results`` with its own verdicts. Skipped
+samples and unsuccessful fits have no entry. A QC failure leaves the
+converged fit available. If the analyzer cannot evaluate QC for a
+converged fit, it records ``warn`` with the reason.
+
+To keep both sets of verdicts, save the first before submitting the
+second. For example, after generating your surface fitters, run
+
+.. code-block:: python
+
+   analysis.submit_kinetics_fitting()
+   kinetic_qc = analysis.postfit_qc_results.copy()
+
+   analysis.submit_steady_state_fitting()
+   steady_state_qc = analysis.postfit_qc_results.copy()
+   for name, result in steady_state_qc.items():
+       print(name, result["flag"], result["reasons"])
+
+Call ``classify_steady_state_fits()`` or ``classify_kinetics_fits()`` to
+reassess active fits after restoring a result or changing thresholds.
+Each method returns verdicts for the requested fit type with failures
+listed before warnings. Neither method refits the data or replaces the
+submission snapshot. Use ``fitting_names=["sample"]`` to select a subset.
+Changing the post-fit settings clears the snapshot. With
+``postfit_qc=False``, both classifiers return ``{}``.
+
+.. _surface-ss-postfit-qc:
+
+Steady-state post-fit QC
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The steady-state classifier checks fitted parameters against their lower
+and upper bounds. By default, a value within 1% of the absolute bound
+counts as near that bound, including exactly 1%. A zero bound requires
+an exact zero.
+
+* **Fail** if any Kd or fitted ``sigma`` is near a bound.
+* **Warn** if only response amplitudes or the fitted site fraction are
+  near a bound.
+* **Pass** if no fitted parameter is near a bound.
+
+To use a 2% tolerance for both fit types and inspect the individual
+parameters of an active steady-state fit, run
+
+.. code-block:: python
+
+   analysis.set_postfit_qc(bounds_relative_tolerance=0.02)
+   verdicts = analysis.classify_steady_state_fits()
+   details = analysis.check_parameter_bounds(kind="steady_state")
+   for name, result in verdicts.items():
+       print(name, result["flag"], result["reasons"])
+       print(details[name]["parameters"])
+
+A pass only establishes that the parameters cleared the bounds check.
+Steady-state fits already include RSS confidence intervals. Call
+``classify_posterror_qc()`` while the steady-state fit is active to
+assess their precision separately.
+
+.. _post-fit-qc-for-kinetics:
+
+Kinetic post-fit QC
+~~~~~~~~~~~~~~~~~~~
+
+Kinetic submissions keep converged fits on the successful list even if
+the verdict is ``fail``.
 
 When a new kinetic submission skips a sample at pre-fit QC or fails to
 fit it, the analyzer deactivates that sample's previous kinetic result.
@@ -1375,7 +1439,7 @@ two must fail for nRMSE to fail the fit. Set
 Other checks, such as parameter bounds, can still fail the fit.
 
 Changing these settings clears ``postfit_qc_results``. Use the returned
-``verdicts`` to review active fits without refitting. The next kinetic
+``verdicts`` to review active fits without refitting. The next surface
 submission stores its own verdicts. To change how parameter uncertainty
 is scored, see :ref:`surface-posterror-config`.
 
@@ -1489,9 +1553,8 @@ Dissociation fraction, parameter bounds and signal ratio
   reduces a primary interaction failure. For example, when the highest
   dose loses 5% and both ``k_off1`` and ``k_d2`` reach their lower bounds,
   the bivalent fit fails on ``k_off1`` and warns on ``k_d2`` and low decay.
-  The standalone ``check_parameter_bounds()`` reports ``error`` for a bound
-  failure. Its ``Binding`` column still identifies all four secondary rates
-  as binding parameters.
+  The ``Binding`` column in ``check_parameter_bounds()`` still identifies
+  all four secondary rates as binding parameters.
 * **Induced-fit signal ratio.** With ``fit_signal_ratio=True``, the fitted
   ratio is the signal amplitude of the induced complex (AL) divided by
   that of the intermediate complex (ALint). A difference greater than
@@ -1510,11 +1573,11 @@ skips separately from these post-fit verdicts.
 Other QC diagnostics
 --------------------
 
-* ``check_parameter_bounds(kind='steady_state')`` applies the same
-  bound-distance and parameter-name rules to the stored steady-state fit.
-  It returns ``error`` for any binding parameter near a bound, ``warn``
-  for other near-bound parameters only, and ``pass`` otherwise. There is
-  no combined post-fit steady-state classifier.
+* ``check_parameter_bounds()`` returns a parameter table and a ``pass``,
+  ``warn`` or ``fail`` flag for kinetic fits by default. Use
+  ``kind="steady_state"`` for steady-state fits. Code that previously
+  tested for ``"error"`` should now test for ``"fail"`` for both fit types.
+  This diagnostic remains available when post-fit QC is disabled.
 * ``check_inter_step_correction()`` is a standalone diagnostic for a jump
   between the last association sample and first dissociation sample. Its
   default warning requires the absolute jump to exceed both 5% of the

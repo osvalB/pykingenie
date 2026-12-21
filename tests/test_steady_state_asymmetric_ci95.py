@@ -377,7 +377,8 @@ def test_weak_second_site_reaches_same_bound_for_equivalent_signals(scale):
         analyzer = KineticsAnalyzer()
         analyzer.add_fitting(fitter, "weak")
         qc = analyzer.check_parameter_bounds(kind="steady_state")["weak"]
-        assert qc["flag"] == "error"
+        assert qc["flag"] == "fail"
+        assert analyzer.classify_steady_state_fits()["weak"]["flag"] == "fail"
         assert qc["parameters"].set_index("Parameter").loc["Kd2 [µM]", "Near bound"] == "upper"
 
 
