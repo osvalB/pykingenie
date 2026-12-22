@@ -659,6 +659,8 @@ class KineticsFitter(KineticsFitterGeneral):
     #: Sample identifier for the whole dataset, independent of the group
     #: labels in ``names``. Set by the analyzer or the surface CSV reader.
     sample_id = None
+    # A filename or legacy placeholder is local to this import.
+    _inferred_sample_id = None
     cycle_id = None
     initial_state_traces = ()
     cycle_transitions = None

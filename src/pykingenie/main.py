@@ -2,9 +2,13 @@
 
 from collections import Counter
 from copy import copy
-from .surface_selection import prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN
+from .surface_selection import (
+    available_sample_id, combine_surface_selections, inferred_sample_ids,
+    prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN,
+)
 from dataclasses import replace
 from fractions import Fraction
+from functools import partial
 from typing import Literal
 import warnings
 
@@ -524,7 +528,8 @@ class KineticsAnalyzer(SurfaceResults):
             Fitting object to add.
         fitting_name : str
             Name of the fitting. Provides the sample ID for a surface fitter
-            that does not already have one.
+            that does not already have one. Passing an inferred CSV filename
+            numbers duplicate names to keep the previously loaded fits.
 
         Returns
         -------
@@ -538,6 +543,12 @@ class KineticsAnalyzer(SurfaceResults):
             If an existing results table cannot be refreshed because a fit
             is stale. The registered fits, table and QC verdicts stay intact.
         """
+        # A repeated filename from a direct CSV read is not a request to
+        # replace an existing fit. Explicit aliases retain replacement semantics.
+        inferred = (isinstance(fitting, KineticsFitter) and fitting_name is not None
+                    and fitting_name == fitting.sample_id == fitting._inferred_sample_id)
+        if inferred and self.fittings.get(fitting_name) is not fitting:
+            fitting_name = available_sample_id(fitting_name, self.fittings)
         table = None
         if hasattr(self, 'fit_params_kinetics_all'):
             # Validate the proposed registry once, without copying the fit data
@@ -553,7 +564,9 @@ class KineticsAnalyzer(SurfaceResults):
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
             self.postfit_qc_results.pop(fitting_name, None)
-        if isinstance(fitting, KineticsFitter) and fitting.sample_id is None:
+        if inferred:
+            fitting.sample_id = fitting._inferred_sample_id = fitting_name
+        elif isinstance(fitting, KineticsFitter) and fitting.sample_id is None:
             fitting.sample_id = fitting_name
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
@@ -588,7 +601,8 @@ class KineticsAnalyzer(SurfaceResults):
 
         The combined table keeps an Experiment column when multiple runs
         are registered, even if only one contributes rows. The source
-        tables retain their original names. Keep the injection identifiers
+        tables retain their original names. Unnamed CSVs get distinct
+        filename-based IDs after reserving declared IDs. Keep the injection identifiers
         needed to find the same steps after filtering a source table.
 
         Returns
@@ -596,8 +610,13 @@ class KineticsAnalyzer(SurfaceResults):
         None
         """
         # Imported names can repeat. Use the same keys as generate_fittings.
-        dfs = [exp.ligand_conc_df.assign(Experiment=name)
-               for name, exp in self.experiments.items()]
+        defaults = inferred_sample_ids(self.experiments)
+        dfs = []
+        for name, exp in self.experiments.items():
+            table = exp.ligand_conc_df.assign(Experiment=name)
+            if name in defaults:
+                table["SampleID"] = defaults[name]
+            dfs.append(table)
         df = pd.concat(dfs, ignore_index=True)
 
         # Select every curve, unless an import already marked some (for
@@ -748,7 +767,8 @@ class KineticsAnalyzer(SurfaceResults):
             spike. The points are kept and plotted, and the models still start
             at the beginning of each step, so the fitted rates are not shifted.
             Defaults to the saved trim for PyKinGenie exports and 0 otherwise.
-            Pass 0 explicitly to fit every point.
+            Pass 0 explicitly to fit every point. If exports of the same
+            sample have different trims, supply one common value to join them.
         append : bool, optional
             By default, replace all stored surface fittings with this selection.
             An empty selection clears them. Pass True to keep fittings for other
@@ -874,11 +894,9 @@ class KineticsAnalyzer(SurfaceResults):
         if 'Cycle_ID' in df.columns:
             _validate_explicit_cycles(df, cycles_all, time_assoc_all, time_diss_all)
 
-        # Find same samples with different experiment IDs
-        unique_sample = df['SampleID'].unique()
-
         # Build the whole selection before changing the active fittings.
         generated = {}
+        defaults = inferred_sample_ids(self.experiments)
 
         def store_fitter(unq, sample_rows, ids, **options):
             """Build from the current observations, either with saved or inferred timing."""
@@ -896,32 +914,16 @@ class KineticsAnalyzer(SurfaceResults):
             )
 
             fit.sample_id = unq
+            if all(defaults.get(name) == unq for name in sample_rows.Experiment.unique()):
+                fit._inferred_sample_id = unq
             fit.get_steady_state()
             # Validated rows include omitted injections that determine restarts.
             fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
             generated[unq] = fit
 
-        for unq in unique_sample:
-
-            sample_rows = df[df['SampleID'] == unq]
-            sample = sample_rows[sample_rows['Select']]
-            unq_smax_id = sample['Smax_ID'].unique()
-            selected = sample[sample['Concentration_micromolar'] > 0]
-            if selected.empty:
-                continue
-
-            messages.append("Creating a new fitting object for sample: " + unq)
-            # An export already has an acquisition order, including overlapping
-            # clocks and interleaved capacity groups. Do not infer it from time.
-            source = self.experiments[selected.Experiment.iloc[0]]
-            restore = getattr(source, "_export_selection", None)
-            if restore is not None and selected.Experiment.nunique() == 1:
-                restored = restore(selected)
-                if restored is not None:
-                    ids, options = restored
-                    store_fitter(unq, sample_rows, ids, **options)
-                    continue
-
+        def infer_selection(sample_rows, selected):
+            """Infer timing from acquisition steps for sources without saved linkage."""
+            unq_smax_id = selected["Smax_ID"].unique()
             ids = [row for smax in unq_smax_id
                    for row in selected.index[selected['Smax_ID'] == smax]]
             cycle_indices = {}
@@ -1010,8 +1012,7 @@ class KineticsAnalyzer(SurfaceResults):
                 empty = starts_cycle and index not in initial_state_traces
                 association_delays.append(association_delays_all[row] if empty else 0.0)
             phase_switches = [phase_switch_all[i] for i in ids]
-            store_fitter(
-                unq, sample_rows, ids,
+            return ids, dict(
                 is_single_cycle=(cycle_id is not None or any(phase_origin(t) > 1 for t in time_assoc_lst)
                                  or len(time_assoc_lst) == 1),
                 dissociation_baselines=[baseline_all[i] for i in ids],
@@ -1021,6 +1022,34 @@ class KineticsAnalyzer(SurfaceResults):
                 phase_switches=phase_switches if any(phase_switches) else None,
                 association_delays=association_delays if any(association_delays) else None,
             )
+
+        # Preparation retains only positive selections and their linked history.
+        for unq, sample_rows in df.groupby("SampleID", sort=False):
+            selected = sample_rows[sample_rows["Select"]]
+            messages.append("Creating a new fitting object for sample: " + unq)
+            names = selected.Experiment.unique()
+            if not any(getattr(self.experiments[name], "_export_indices", None) is not None for name in names):
+                ids, options = infer_selection(sample_rows, selected)
+            else:
+                # Keep each file's acquisition order and independent clock.
+                # Native runs in a mixed selection still use their own steps.
+                parts = []
+                for name, source in self.experiments.items():
+                    if name not in names:
+                        continue
+                    block = selected[selected.Experiment == name]
+                    restore = getattr(source, "_export_selection", None)
+                    if restore is None:
+                        parts.append(infer_selection(sample_rows, block))
+                    else:
+                        parts.append(restore(block, joint=len(names) > 1,
+                                             infer=partial(infer_selection, sample_rows, block)))
+                if len(parts) == 1:
+                    ids, options = parts[0]
+                else:
+                    ids, options = combine_surface_selections(
+                        unq, parts, use_saved_trim=trim_time is _DEFAULT_TRIM)
+            store_fitter(unq, sample_rows, ids, **options)
 
         return generated, messages
 

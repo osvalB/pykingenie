@@ -18,10 +18,10 @@ _CONCENTRATION = 'Analyte_concentration_micromolar_constant'
 
 
 def _export_read_options(columns):
-    """Read exact decimals and literal sample IDs only for PyKinGenie exports."""
-    if not {"Trace", "Smax_ID"} <= set(columns):
-        return {}
-    types = {"Time": str, "Signal": str, _CONCENTRATION: str}
+    """Read literal IDs and keep exact decimal parsing specific to fitter exports."""
+    types = {}
+    if {"Trace", "Smax_ID"} <= set(columns):
+        types.update({"Time": str, "Signal": str, _CONCENTRATION: str})
     if "SampleID" in columns:
         # Both "0007" and "NA" can be identifiers. Blank cells still mark
         # missing observations, independent cycles and optional metadata.
@@ -30,14 +30,18 @@ def _export_read_options(columns):
     return dict(dtype=types)
 
 
-def _export_sample_id(frame, file):
-    """One file represents one dataset, regardless of its capacity groups."""
+def _export_sample_id(frame):
+    """Return only a declared identity. Never promote a filename to a saved ID."""
     if "SampleID" in frame:
         ids = [s for s in frame["SampleID"].dropna().unique() if s.strip()]
         if len(ids) > 1:
             raise ValueError("A surface export must contain only one SampleID.")
         if ids:
             return ids[0]
+    return None
+
+
+def _filename_id(file):
     path = file if isinstance(file, (str, PathLike)) else getattr(file, "name", None)
     if isinstance(path, (str, PathLike)):
         return Path(path).stem
@@ -107,6 +111,8 @@ class KinGenieCsv(SurfaceBasedExperiment):
         return None
 
     _export_indices = None
+    # Inferred labels for (standalone, combined) use. Explicit IDs have neither.
+    _implicit_sample = None
 
     def __init__(self, name='kingenie_csv'):
         """Initialize a surface-based KinGenie CSV experiment named ``name``."""
@@ -163,6 +169,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
         if df.empty or df['Smax'].isna().any():
             raise ValueError("Each simulated trace needs an Smax value.")
 
+        sample_id = _export_sample_id(df)
         n_cycles = 0
         if 'Cycle' in df and df['Cycle'].notna().any():
             cycles = pd.to_numeric(df['Cycle'], errors='coerce')
@@ -212,7 +219,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
                     'Sensor': sensors[-1],
                     'Analyte_location': location,
                     'Concentration_micromolar': assoc[_CONCENTRATION].iloc[0],
-                    'SampleID': 'simulation',
+                    'SampleID': sample_id or 'simulation',
                     'Replicate': 1,
                     'Loading_location': loading,
                     'Experiment': self.name,
@@ -222,6 +229,9 @@ class KinGenieCsv(SurfaceBasedExperiment):
 
         self._sensor_metadata = ()
         self._export_indices = None
+        # Keep the legacy single-run lookup, but use the filename when more
+        # runs are loaded and never write the placeholder as a declared ID.
+        self._implicit_sample = None if sample_id else ("simulation", _filename_id(file) or self.name)
         self.xs, self.ys = xs, ys
         self.sensor_names = sensors
         self.no_sensors = len(sensors)
@@ -241,13 +251,17 @@ class KinGenieCsv(SurfaceBasedExperiment):
 
     def _load_export(self, fit):
         """Expose each exported trace as an editable sensor on its original clock."""
+        sample_id = fit.sample_id or self.name
+        self._implicit_sample = ((sample_id, sample_id)
+                                 if fit.sample_id == fit._inferred_sample_id else None)
         self.no_sensors = len(fit.lig_conc_lst)
         self._sensor_metadata = ("_export_indices",)
         self._export_indices = list(range(self.no_sensors))
         # Keep the original linkage even after a user deselects a sensor.
         self._chained = np.zeros(self.no_sensors, dtype=bool)
         if fit.is_single_cycle and fit.cycle_id is None:
-            _, self._chained = association_state_flags(fit.time_assoc_lst, fit.time_disso_lst)
+            empty, self._chained = association_state_flags(fit.time_assoc_lst, fit.time_disso_lst)
+            self._clock_cycles = np.cumsum(empty)
         self._export_options = {
             key: getattr(fit, key) for key in (
                 "trim_time", "is_single_cycle", "cycle_id", "initial_state_traces",
@@ -264,7 +278,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
             "Column_location": ["1", "3"], "Loading_location": ["2", "NA"],
         })
         self.ligand_conc_df = pd.DataFrame({
-            "Sensor": self.sensor_names, "SampleID": fit.sample_id or self.name, "Experiment": self.name,
+            "Sensor": self.sensor_names, "SampleID": sample_id, "Experiment": self.name,
             "Replicate": 1, "Analyte_location": 1, "Loading_location": 2,
             "Concentration_micromolar": fit.lig_conc_lst, "Smax": fit.smax_id,
         })
@@ -281,31 +295,38 @@ class KinGenieCsv(SurfaceBasedExperiment):
             return self.xs[self.sensor_names.index(sensor_name)][int(step_type == "DISASSOC")]
         return data
 
-    def _export_selection(self, selected):
+    def _export_selection(self, selected, *, joint, infer):
         """Map saved settings to live sensors without reusing any saved response."""
         if self._export_indices is None:
-            return None  # Ordinary simulation, with acquisition steps inferred from the file.
+            return infer()  # Ordinary simulation, with acquisition steps inferred from the file.
         indices = {row: self._export_indices[self.sensor_names.index(sensor)]
                    for row, sensor in selected.Sensor.items()}
         order = sorted(indices, key=indices.get)
         source = [indices[row] for row in order]
         saved = self._export_options
         cycles = saved["cycle_id"]
-        # If the user explicitly regroups cycles, use the analyzer's ordinary
-        # selection logic instead of imposing the exported linkage.
+        # Infer the new order after explicit regrouping, while retaining
+        # trace metadata and transitions that still connect the same pair.
         current = selected.loc[order, "Cycle_ID"] if "Cycle_ID" in selected else [None] * len(order)
+        options = {"is_single_cycle": saved["is_single_cycle"]}
         if any((None if pd.isna(c) else c) != (cycles[i] if cycles is not None else None)
                for i, c in zip(source, current)):
-            return None
-        options = {"trim_time": saved["trim_time"], "is_single_cycle": saved["is_single_cycle"]}
+            order, options = infer()
+            source = [indices[row] for row in order]
+        elif cycles is not None:
+            options["cycle_id"] = [cycles[i] for i in source]
+        elif joint and saved["is_single_cycle"]:
+            # Resolve implicit linkage on the original clock before joining
+            # another file whose first injection starts a separate series.
+            options["cycle_id"] = [self._clock_cycles[i] for i in source]
+        options["trim_time"] = saved["trim_time"]
         for key in ("phase_switches", "association_delays", "dissociation_baselines"):
             if saved[key] is not None:
                 options[key] = [saved[key][i] for i in source]
-        if cycles is not None:
-            options["cycle_id"] = [cycles[i] for i in source]
         # A new omission breaks the incoming transition, just like a restart
         # recorded before export. Keep following adjacent transitions intact.
-        starts = []
+        starts = set(options.get("initial_state_traces", ()))
+        groups = options.get("cycle_id")
         transitions = []
         recorded = saved["cycle_transitions"]
         for j, i in enumerate(source):
@@ -313,9 +334,14 @@ class KinGenieCsv(SurfaceBasedExperiment):
             linked = self._chained[i] if cycles is None else (
                 i > 0 and cycles[i] is not None and cycles[i] == cycles[i - 1])
             if i in saved["initial_state_traces"] or (linked and not adjacent):
-                starts.append(j)
-            transitions.append(recorded[i] if recorded is not None and adjacent else None)
-        options["initial_state_traces"] = starts
+                starts.add(j)
+            same_cycle = (groups is not None and j > 0 and groups[j] is not None
+                          and groups[j] == groups[j - 1])
+            if options.get("association_delays") is not None and (same_cycle or j in starts):
+                options["association_delays"][j] = 0.
+            keep = adjacent and same_cycle and j not in starts
+            transitions.append(recorded[i] if recorded is not None and keep else None)
+        options["initial_state_traces"] = sorted(starts)
         if any(transitions):
             options["cycle_transitions"] = transitions
         return order, options
@@ -377,7 +403,8 @@ def surface_csv_tables(fit, export_type="raw", *, split_series=False):
     Return a list of dictionaries with a DataFrame under "table", one-based
     "traces" in the source fitter and a list of "warnings". Keep the whole
     dataset together by default, including independent and restarted traces.
-    Each table includes the dataset's SampleID when available.
+    Each table includes a declared SampleID when available. Inferred
+    filenames and the default legacy simulation label stay local to the reader.
     Use split_series=True for separate uninterrupted series for other readers.
     Choose "raw" for observations or "fit"/"fitted" for predictions
     of both phases. For an archived fit, use the analyzer's surface_results
@@ -400,7 +427,7 @@ def surface_csv_tables(fit, export_type="raw", *, split_series=False):
     # measured capacity for raw traces or changing groups after a fit.
     frame["Smax"] = "group_" + frame["Smax_ID"].astype(str)
     columns = ["Time", "Signal", "Smax", _CONCENTRATION, "Injection_concentration_micromolar", "Trace", "Smax_ID"]
-    if isinstance(fit.sample_id, str) and fit.sample_id.strip():
+    if isinstance(fit.sample_id, str) and fit.sample_id.strip() and fit.sample_id != fit._inferred_sample_id:
         frame["SampleID"] = fit.sample_id
         columns.append("SampleID")
     series = list(_series(fit))
@@ -571,5 +598,7 @@ def _parse_export(frame, file, restore_options):
         name_lst=[f"group_{group}" for group in dict.fromkeys(groups)],
         **options,
     )
-    fit.sample_id = _export_sample_id(frame, file)
+    fit.sample_id = _export_sample_id(frame)
+    if fit.sample_id is None:
+        fit.sample_id = fit._inferred_sample_id = _filename_id(file)
     return fit

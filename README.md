@@ -72,7 +72,7 @@ repeat.add_fitting(restored, restored.sample_id)
 repeat.submit_kinetics_fitting(shared_smax=True)
 ```
 
-Use the same model and fit settings as the original analysis. You can also load the CSV with `analysis.load()` in a fresh analyzer. Both readers use the filename without its extension if the CSV has no `SampleID`. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
+Use the same model and fit settings as the original analysis. To analyse several exports together, call `analysis.load()` once per file in a fresh analyzer before merging the sample table. Matching declared sample IDs give a joint fit. Files without IDs get separate names based on their filenames. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
 
 Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit.
 For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins

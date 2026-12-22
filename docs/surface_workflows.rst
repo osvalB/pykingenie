@@ -113,16 +113,26 @@ load each file before merging the table.
    repeat.generate_fittings(repeat.combined_ligand_conc_df)
    repeat.submit_kinetics_fitting()
 
-The CSV stores the original ``SampleID`` as text, including leading zeros.
-For a fitter registered without an ID, ``add_fitting`` supplies its first
-registered name. Both readers use the filename without its extension when
-the file has no ID. For example, ``run.2.csv`` becomes ``run.2``.
-Renaming a file with a saved ID leaves the sample unchanged.
+Each file describes one sample. The CSV stores a declared ``SampleID`` as
+text, including leading zeros. Renaming the file leaves that ID unchanged.
+For a new fitter without an ID, ``add_fitting`` supplies its first registered
+name. An ID edited in the sample table is saved with the next export.
 
-Each CSV describes a single sample. The analyzer groups rows with the
-same ``SampleID`` into one fit, even across experiments. If two files
-share an ID and need separate fits, give them distinct IDs in
-``combined_ligand_conc_df`` before generating fittings.
+When a file has no ID, the readers use the filename without its extension.
+The analyzer reserves declared IDs first, then numbers duplicate filenames
+in load order. For example, two unnamed files called ``sample.csv`` become
+``sample`` and ``sample (2)``. These temporary names stay local to the import.
+A single legacy KinGenie simulation keeps its ``simulation`` lookup for
+compatibility. The analyzer uses filenames when loading several runs.
+Only an explicitly assigned ``simulation`` ID is written to a new export.
+
+Use the standard loader above for a joint fit. Matching declared IDs
+combine the runs, with separate clocks and cycles for each file. Each run
+keeps its occupancy restarts, switch times, delays and baseline references.
+The fit uses one trim time. If saved values differ, preparation reports the
+conflict and retains the previous fit. Supply a shared value with
+``generate_fittings(rows, trim_time=0.25)`` or give the runs distinct
+``SampleID`` values in ``combined_ligand_conc_df`` to fit them separately.
 
 Both paths keep the original trace order, capacity groups, dose units (µM),
 phase clocks, trimming, restart positions and dissociation references for QC.
