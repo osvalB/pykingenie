@@ -58,3 +58,17 @@ def test_stale_neighbor_cannot_leave_deleted_rows_in_combined_table(pair):
         pair.experiments["A"].delete_sensors("A1")
     assert pair.fit_params_kinetics_all.empty and pair.last_invalidation["warnings"]
     assert pair.fittings_names == ["B"] and set(pair.postfit_qc_results) == {"B"}
+
+
+def test_renamed_sensor_without_baseline_invalidates_original_source():
+    panel = KineticsAnalyzer()
+    panel.load(["./test_files/simulation_Kd-10_koff-0.01.csv"])
+    panel.merge_ligand_conc_df()
+    panel.generate_fittings(panel.combined_ligand_conc_df)
+    experiment, = panel.experiments.values()
+    source = experiment.sensor_names[0]
+    experiment.align_association([source])
+    assert not experiment.last_edited_sensors and panel.fittings
+    experiment.align_association([source], new_names=True)
+    assert experiment.last_edited_sensors == {source}
+    assert not panel.fittings and source not in experiment.sensor_names
