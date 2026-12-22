@@ -7,6 +7,7 @@ from collections import Counter
 from functools import partial, wraps
 
 import numpy as np
+from .surface_selection import validate_trim_time
 import pandas as pd
 
 from .utils.observations import observation_masks, observed_mask, observed_pairs, phase_origin
@@ -720,8 +721,7 @@ class KineticsFitter(KineticsFitterGeneral):
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
 
-        if trim_time < 0:
-            raise ValueError("trim_time must be zero or positive.")
+        validate_trim_time(trim_time)
 
         super().__init__()
 
