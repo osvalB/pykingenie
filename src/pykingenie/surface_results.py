@@ -48,7 +48,7 @@ def _exclusions(fit, region):
 def _unavailable(config, reason=None):
     if config is False:
         return {"flag": "disabled", "reasons": []}
-    return {"flag": "not_evaluated", "reasons": [reason] if reason else []}
+    return {"flag": "not_evaluated", "reasons": [reason or "No assessment available."]}
 
 
 def _assess(name, label, check, *, missing=None, **options):
@@ -115,9 +115,11 @@ class SurfaceResults:
             excluded = list(_exclusions(fit, options.get("fitting_region", kind))) if key else []
             selected = len(fit.lig_conc_lst)
             eligibility = preview.get(name, {})
+            unavailable = _unavailable(self.postfit_qc, reasons[0] if reasons else "No current fit.")
             report = {
                 "kind": kind, "model": model, "settings": settings, "force": force,
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
+                "warnings": list(notes.get(name, [])),
                 "prefit": {k: deepcopy(v) for k, v in eligibility.items() if k in
                            ("flags", "reasons", "excluded_curves")},
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,
@@ -125,7 +127,7 @@ class SurfaceResults:
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],
                 "qc_config": config,
                 "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
-                "postfit": deepcopy(assessments.get(name) or _unavailable(self.postfit_qc)),
+                "postfit": deepcopy(assessments.get(name) or unavailable),
             }
             submission = Submission(key, report)
             vars(fit).setdefault("_surface_submissions", {})[kind] = submission
@@ -245,7 +247,8 @@ class SurfaceResults:
             if stage == "prefit":
                 continue
             available = submission and submission["fit_key"]
-            reason = None
+            reason = (submission["reasons"][0] if submission and submission["reasons"]
+                      else f"No current {kind} fit.")
             if available:
                 try:
                     single = self.surface_results(kind, datasets=[name])
@@ -281,9 +284,12 @@ class SurfaceResults:
         if outcome is None:
             outcome = calculate_attempt(fit, method, propagate=legacy and method == "rss", **options)
             fit.save_fit_result()
+        error = outcome.pop("_exception", None)
         quality = assess_uncertainty(self._surface_selection([name]), name)
         if submission and submission.key == fit.active_fit_result:
             record_attempt(submission, method, outcome, quality, _settings(self, "posterror"))
+        if error is not None:
+            raise error
         return {**outcome, "posterror": quality}
 
     def calculate_surface_uncertainty(self, method, *, datasets=None):

@@ -58,9 +58,8 @@ def calculate_attempt(fit, method, *, propagate=False, **options):
     except Exception as exc:
         failure["reason"] = str(exc) or type(exc).__name__
         if propagate:
-            fit._restore_fit_state(previous)
-            fit.save_fit_result()
-            raise
+            # The legacy analyzer raises this after recording the attempt.
+            failure["_exception"] = exc
 
     # A diagnostic may have saved a partial result before failing. Restore both
     # the live state and the matching configuration in the native archive.
@@ -84,7 +83,11 @@ def assess_uncertainty(single, name):
         if fit.fit_params_kinetics is not None:
             result["loo_applicable"] = loo_applicable(fit)
         if single.posterror_qc:
-            result.update(single.classify_posterror_qc().get(name, {}))
+            verdict = single.classify_posterror_qc().get(name)
+            if verdict:
+                result.update(verdict)
+            else:
+                result["reasons"] = ["Uncertainty QC returned no assessment."]
     except Exception as exc:
         if single.posterror_qc:
             reason = str(exc) or type(exc).__name__

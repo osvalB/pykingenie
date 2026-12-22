@@ -1502,8 +1502,10 @@ class KineticsAnalyzer(SurfaceResults):
                     excluded = classification[name]['excluded_curves'] if name in classification else []
                     if excluded:
                         kf.steady_state_excluded = excluded
-                        warnings.warn(f"{name}: curves left out of the steady-state fit because they did not "
-                                      f"reach equilibrium: {', '.join(map(str, excluded))}.", stacklevel=2)
+                        warning = ("curves left out of the steady-state fit because they did not "
+                                   f"reach equilibrium: {', '.join(map(str, excluded))}.")
+                        notes[name] = [warning]
+                        warnings.warn(f"{name}: {warning}", stacklevel=2)
                     if fitting_model == 'one_to_one':
                         kf.fit_steady_state_one_site()
                     elif fitting_model == 'two_to_one':
@@ -1795,7 +1797,7 @@ class KineticsAnalyzer(SurfaceResults):
         settings["fitting_region"] = fitting_region
         if fitting_region != "dissociation":
             settings["shared_smax"] = shared_smax
-            if fitting_model != "one_to_one_if":
+            if fitting_region == "association_dissociation" and fitting_model != "one_to_one_if":
                 settings["fixed_t0"] = fixed_t0
             if fitting_model == "one_to_one":
                 settings["compute_k_obs"] = compute_k_obs
@@ -1954,12 +1956,14 @@ class KineticsAnalyzer(SurfaceResults):
         reasons and the bound factors attempted during profiling.
         """
         options = dict(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=fit_ktr)
-        for name, kf in self.fittings.items():
-            if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
-                self._surface_attempt(name, kf, "rss", legacy=True, **options)
-            else:
-                kf.calculate_ci95(**options)
-        self._refresh_after_batch()
+        try:
+            for name, kf in self.fittings.items():
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    self._surface_attempt(name, kf, "rss", legacy=True, **options)
+                else:
+                    kf.calculate_ci95(**options)
+        finally:
+            self._refresh_after_batch()
         return None
 
     def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):
