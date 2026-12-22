@@ -490,11 +490,14 @@ def _noise_residuals(time, signal, boundary, window):
 def _corrected_residuals(time, signal, boundary, window, count):
     """Estimate endpoint deviations from local averages outside the correction."""
     offsets = np.asarray(time[count:], dtype=float) - boundary
-    nearby = np.isfinite(offsets) & (np.abs(offsets) <= window)
-    values = np.asarray(signal[count:], dtype=float)[nearby]
-    if len(values) < count:
+    values = np.asarray(signal[count:], dtype=float)
+    valid = np.isfinite(offsets) & (np.abs(offsets) <= window) & np.isfinite(values)
+    indices = np.flatnonzero(valid)
+    if indices.size < count:
         return np.array([])
-    # Preserve gaps. A window crossing a missing reading is not a correction sample.
+    # Restrict the span without closing gaps between valid time-response pairs.
+    span = slice(indices[0], indices[-1] + 1)
+    values = np.where(valid[span], values[span], np.nan)
     windows = np.lib.stride_tricks.sliding_window_view(values, count)
     residuals = windows[:, 0] - windows.mean(axis=1)
     residuals = residuals[np.isfinite(residuals)]

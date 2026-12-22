@@ -42,3 +42,22 @@ def test_cutoff_equality_and_dataset_aggregation():
     result = analyzer(sample=pair).check_inter_step_correction(correction_npoints=3)["sample"]
     assert list(result["traces"]["Flag"]) == ["pass", "warn"]
     assert result["flag"] == "warn"
+
+
+@pytest.mark.parametrize("gap", ["time", "signal", "boundary", "short"])
+def test_missing_samples_cannot_create_adjacent_windows(gap):
+    times = np.arange(14.)
+    signal = np.ones(14)
+    signal[0] = 1.25
+    if gap == "time":
+        times[3::2] = np.nan
+    elif gap == "signal":
+        signal[3::2] = np.nan
+    elif gap == "boundary":
+        times[0] = np.nan
+    else:
+        times, signal = times[:3], signal[:3]
+    fit = fitter([np.ones(14)], [signal], time_assoc=[np.arange(-14., 0.)], time_disso=[times])
+    result = analyzer(sample=fit).check_inter_step_correction(correction_npoints=2)["sample"]
+    assert result["flag"] == "not_evaluated"
+    assert np.isnan(result["traces"]["Local noise"][0])

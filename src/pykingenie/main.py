@@ -1481,7 +1481,8 @@ class KineticsAnalyzer(SurfaceResults):
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
         view = self._surface_selection(datasets)
-        preview = {} if (force and not return_report) or self.prefit_qc is False else view._preview_surface(fitting_model, fit_sigma)
+        preview = {} if self.prefit_qc is False else view._preview_surface(
+            fitting_model, fit_sigma, strict=not force)
         classification = {} if force else preview
         self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
         failures, notes, assessments = {}, {}, {}
@@ -1690,7 +1691,7 @@ class KineticsAnalyzer(SurfaceResults):
         successful_fits = []
         failed_fits = []
         view = self._surface_selection(datasets)
-        preview = {} if (force and not return_report) or self.prefit_qc is False else view._preview_surface()
+        preview = {} if self.prefit_qc is False else view._preview_surface(strict=not force)
         classification = {} if force else preview
         if fitting_model in heterogeneous_ligand_models:
             for key, grid in (("Kd1_values", Kd1_values), ("Kd2_values", Kd2_values)):
