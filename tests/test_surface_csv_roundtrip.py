@@ -102,7 +102,9 @@ def test_linked_carterra_timing_and_restarts(tmp_path, omit):
 
 
 @pytest.mark.parametrize("options", [
-    {"smax_id": [1] * 4}, {"initial_state_traces": [0]}, {"trim_time": -1},
+    {"smax_id": [1] * 4}, {"initial_state_traces": [4]}, {"trim_time": -1},
+    {"initial_state_traces": [False]}, {"initial_state_traces": [0, 0]},
+    {"is_single_cycle": "false"}, {"cycle_id": [1, 1, 1, 1]},
     {"association_delays": [1.]}, {"association_delays": [True] * 4},
     {"phase_switches": [[1, 0]] * 4}, {"cycle_transitions": [None, [0, 1], None, None]},
     {"phase_switches": [[np.nan, 0]] * 4}, "bad JSON",
@@ -148,3 +150,75 @@ def test_mixed_series_keep_membership_and_recorded_gaps():
         table.at[0, "KineticsFitter_options"] = json.dumps({"cycle_transitions": [pair, None]})
         with pytest.raises(ValueError, match="cycle_transitions"):
             reload(table, restore_options=True)
+
+
+def test_legacy_timed_cycle_preserves_prefit_qc_and_association_parameters():
+    from pykingenie import KineticsFitter
+    from .test_association_identifiability import series
+
+    doses = [.01, .03, .1, .3, 1.]
+    data = series(doses, linked=True, gap=24.)
+    original = KineticsFitter(data.time_assoc_lst, data.assoc_lst, doses, data.time_disso_lst,
+                              data.disso_lst, is_single_cycle=True)
+    record, = surface_csv_tables(original)
+    restored = reload(record["table"], restore_options=True)
+    assert restored.is_single_cycle and restored.cycle_id is None
+    for fit in (original, restored):
+        fit.get_steady_state()
+        panel = KineticsAnalyzer()
+        panel.add_fitting(fit, "cycle")
+        assert "steady_state_blocked" in panel.classify_fittings()["cycle"]["flags"]
+        fit.fit_one_site_association(shared_smax=True)
+    np.testing.assert_allclose(restored.params, original.params, rtol=1e-6)
+    np.testing.assert_allclose(restored.signal_assoc_fit, original.signal_assoc_fit)
+
+
+@pytest.mark.parametrize("starts", [[0], [1], [0, 2]])
+def test_independent_restarts_survive_round_trip(starts):
+    from .test_association_identifiability import series
+
+    original = series([.1, .3, .6, 1.2], initial_state_traces=starts)
+    record, = surface_csv_tables(original)
+    restored = reload(record["table"], restore_options=True)
+    assert restored.initial_state_traces == tuple(starts)
+    assert restored.cycle_id == original.cycle_id
+    assert any("starting occupancy" in warning for warning in record["warnings"])
+
+
+def test_explicit_independent_ids_keep_the_recorded_acquisition_mode():
+    fit = sample()
+    fit.is_single_cycle = True
+    fit.cycle_id = (None,) * len(fit.assoc_lst)
+    record, = surface_csv_tables(fit)
+    restored = reload(record["table"], restore_options=True)
+    assert restored.is_single_cycle
+    assert restored.cycle_id == fit.cycle_id
+
+
+def test_mixed_series_remap_independent_restart_indices():
+    fit = sample()
+    fit.cycle_id = (None, "same", "same", None)
+    fit.initial_state_traces = (3,)
+    independent, linked = surface_csv_tables(fit)
+    assert reload(independent["table"], restore_options=True).initial_state_traces == (1,)
+    assert not reload(linked["table"], restore_options=True).initial_state_traces
+
+
+def test_metadata_must_appear_only_on_first_row():
+    table = surface_csv_tables(sample())[0]["table"]
+    table["KineticsFitter_options"] = ""
+    assert reload(table, restore_options=True).trim_time == 0
+    table.at[1, "KineticsFitter_options"] = "{}"
+    with pytest.raises(ValueError, match="first row"):
+        reload(table, restore_options=True)
+
+
+def test_reject_incomplete_or_reordered_traces():
+    table = surface_csv_tables(sample())[0]["table"]
+    with pytest.raises(ValueError, match="Trace"):
+        reload(table.drop(columns=["Trace"]))
+    with pytest.raises(ValueError, match="wash"):
+        reload(table.iloc[::-1])
+    table["Cycle"] = 2
+    with pytest.raises(ValueError, match="cycle order"):
+        reload(table)

@@ -228,8 +228,15 @@ def _timing_options(fit, traces):
     options = {}
     if fit.trim_time:
         options["trim_time"] = fit.trim_time
-    if indices[0] in fit.initial_state_traces:
-        options["initial_state_traces"] = [0]
+    # Preserve the acquisition mode when no linked IDs imply it. An explicit
+    # list of None IDs also disables automatic linkage based on the clock.
+    if fit.is_single_cycle and (fit.cycle_id is None or all(c is None for c in fit.cycle_id)):
+        options["is_single_cycle"] = True
+    if fit.cycle_id is not None and fit.cycle_id[indices[0]] is None:
+        options["cycle_id"] = [None] * len(indices)
+    starts = [local for local, source in enumerate(indices) if source in fit.initial_state_traces]
+    if starts:
+        options["initial_state_traces"] = starts
     if fit.association_delays is not None:
         delays = [fit.association_delays[i] for i in indices]
         if any(delays):
@@ -281,12 +288,12 @@ def surface_csv_tables(fit, export_type="raw"):
             if table["Smax"].nunique() > 1:
                 table["Smax"] = "linked"
                 warnings.append("This series shares one CSV sensor. Original capacity groups are in Smax_ID.")
-            if traces[0] - 1 in fit.initial_state_traces:
-                warnings.append(
-                    "This series starts after an omitted injection. The CSV reader cannot restore "
-                    "the fitted starting occupancy or the earlier injection history."
-                )
         timing = _timing_options(fit, traces)
+        if "initial_state_traces" in timing:
+            warnings.append(
+                "A restart requires estimating the starting occupancy again. "
+                "The CSV does not contain earlier omitted injections."
+            )
         if timing:
             # One optional JSON cell per file, readable with standard PyKinGenie
             # constructor arguments. KinGenieCsv ignores unrecognized columns.
@@ -306,7 +313,7 @@ def write_surface_csv(table, destination):
 
 
 def _read_timing_options(frame, count, linked):
-    """Only the writer's five timing settings can enter the fitter constructor."""
+    """Only the writer's supported timing settings can enter the fitter constructor."""
     key = "KineticsFitter_options"
     if key not in frame or frame[key].isna().all():
         return {}
@@ -316,13 +323,19 @@ def _read_timing_options(frame, count, linked):
         options = json.loads(frame[key].iloc[0])
     except (ValueError, TypeError) as exc:
         raise ValueError(f"Invalid {key} JSON.") from exc
-    allowed = {"trim_time", "initial_state_traces", "association_delays", "phase_switches", "cycle_transitions"}
+    allowed = {"trim_time", "initial_state_traces", "association_delays", "phase_switches",
+               "cycle_transitions", "is_single_cycle", "cycle_id"}
     if not isinstance(options, dict) or set(options).difference(allowed):
         raise ValueError(f"Unsupported {key}.")
+    if "is_single_cycle" in options and (linked or options["is_single_cycle"] is not True):
+        raise ValueError("Invalid timing mode for this series.")
+    if "cycle_id" in options and (linked or options["cycle_id"] != [None] * count):
+        raise ValueError("Only independent cycle IDs are allowed outside a linked series.")
     if "initial_state_traces" in options:
         starts = options["initial_state_traces"]
-        if not linked or starts != [0] or type(starts[0]) is not int:
-            raise ValueError("Only the first injection of a linked series may restart.")
+        if (not isinstance(starts, list) or any(type(i) is not int or not 0 <= i < count for i in starts)
+                or len(set(starts)) != len(starts) or (linked and starts != [0])):
+            raise ValueError("Invalid restart indices for this series.")
 
     for field in ("association_delays", "phase_switches", "cycle_transitions"):
         if field not in options:
@@ -384,8 +397,10 @@ def read_surface_fitter(file, *, restore_options=False):
 
     count = len(doses)
     options = _read_timing_options(frame, count, linked) if restore_options else {}
+    if linked:
+        options["cycle_id"] = [0] * count
     return KineticsFitter(
         times, signals, doses, washes, responses, smax_id=groups,
         name_lst=[f"group_{group}" for group in dict.fromkeys(groups)],
-        cycle_id=[0] * count if linked else None, **options,
+        **options,
     )

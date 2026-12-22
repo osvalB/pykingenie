@@ -39,7 +39,9 @@ Submission and current QC
 
 Both submission methods accept ``datasets`` and ``return_report``. Omitting
 ``return_report`` preserves the original return type. Pre-fit proposals
-are under ``prefit``. The top-level exclusions describe the completed fit.
+are under ``prefit``. With ``force=True``, a failed pre-fit classifier is
+reported as ``not_evaluated`` and the fit proceeds in both return formats.
+The top-level exclusions describe the completed fit.
 The original threshold settings and native verdict are available under
 ``qc_config`` and ``native_postfit``. Changing thresholds and reading current
 :doc:`QC <surface_qc>` leaves the original record intact. An unavailable
@@ -52,9 +54,10 @@ analyzer resolves it on a copy to protect existing results.
 Use ``analysis.surface_results("kinetics")`` or
 ``analysis.surface_results("steady_state")`` for plots, residuals and
 parameter tables. These views contain detached fitters and leave the
-active model unchanged. A failed or skipped submission removes the
-previous fit from that family's current view. Pass ``fitted_only=False``
-to include unfitted traces.
+active model unchanged. They have an empty experiment registry. Restoring
+an earlier configuration on the source fitter leaves the submission intact.
+A failed or skipped submission removes the previous fit from that family's
+current view. Pass ``fitted_only=False`` to include unfitted traces.
 
 Uncertainty history
 -------------------
@@ -106,6 +109,9 @@ files and ignores the optional ``KineticsFitter_options`` cell.
 
 ``read_surface_fitter`` reads exported files in trace order, using
 ``Smax_ID`` for capacity groups. With ``restore_options=True`` it also
-validates and restores trimming, phase timing and restart flags. A restart
-allows the next fit to estimate the starting occupancy. The CSV contains
-no discarded injections, fitted occupancies, parameter archive or QC history.
+validates and restores trimming, phase timing and restart flags. This includes
+single cycles identified by the acquisition clock alone and independent
+injections with a fitted initial state. Restart indices refer to local,
+zero-based positions in each file. A restart allows the next fit to
+estimate the starting occupancy. The CSV contains no discarded injections,
+fitted occupancies, parameter archive or QC history.
