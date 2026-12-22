@@ -64,9 +64,7 @@ def test_subtract_repeated_names():
     assert len(bli.sensor_names) == len(sensor_names) + 2, "The sensor_names list should have two more sensors after repeated subtraction."
 
     # Delete the newly created sensor to avoid conflicts in other tests
-    bli.sensor_names = bli.sensor_names[:len(sensor_names)]
-    bli.xs = bli.xs[:len(sensor_names)]
-    bli.ys = bli.ys[:len(sensor_names)]
+    bli.delete_sensors(bli.sensor_names[len(sensor_names):])
 
 
 def test_align_association():
@@ -82,9 +80,7 @@ def test_align_association():
     assert len(bli.sensor_names) == (len(sensor_names)*2), "The sensor_names list should have twice the number of sensors after aligning with new names."
 
     # Delete the newly created sensors to avoid conflicts in other tests
-    bli.sensor_names = bli.sensor_names[:len(sensor_names)]
-    bli.xs = bli.xs[:len(sensor_names)]
-    bli.ys = bli.ys[:len(sensor_names)]
+    bli.delete_sensors(bli.sensor_names[len(sensor_names):])
 
 
 def test_align_dissociation():
@@ -99,9 +95,7 @@ def test_align_dissociation():
     assert len(bli.sensor_names) == (len(sensor_names)*2), "The sensor_names list should have twice the number of sensors after aligning with new names."
 
     # Delete the newly created sensors to avoid conflicts in other tests
-    bli.sensor_names = bli.sensor_names[:len(sensor_names)]
-    bli.xs = bli.xs[:len(sensor_names)]
-    bli.ys = bli.ys[:len(sensor_names)]
+    bli.delete_sensors(bli.sensor_names[len(sensor_names):])
 
 
 def test_subtract():

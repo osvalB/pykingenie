@@ -72,3 +72,50 @@ def test_renamed_sensor_without_baseline_invalidates_original_source():
     experiment.align_association([source], new_names=True)
     assert experiment.last_edited_sensors == {source}
     assert not panel.fittings and source not in experiment.sensor_names
+
+
+def test_delete_after_octet_copy_keeps_sensor_metadata_aligned():
+    from pykingenie import OctetExperiment
+    from .test_octet import frd_files
+
+    run = OctetExperiment()
+    run.read_sensor_data(sorted(frd_files))
+    name = run.sensor_names[0]
+    files = run.fns.copy()
+    run.align_association([name], inplace=False)
+    assert run.no_sensors == len(files) + 1
+    assert run.step_info[0] is not run.step_info[-1]
+    assert run.exp_info[0] is not run.exp_info[-1]
+    run.delete_sensors(name)
+    assert [entry["SensorName"] for entry in run.exp_info] == run.sensor_names
+    assert run.fns == files[1:] + files[:1]
+    assert len(run.xs) == len(run.ys) == len(run.step_info) == run.no_sensors
+    run.generate_ligand_conc_df()
+    assert name not in run.sensor_names and run.sensor_names[-1] == name + " aligned"
+
+
+def test_deletion_preserves_per_curve_boundaries_and_run_files(tmp_path):
+    from .test_per_curve_timing import write_curves, read, OFFSETS, DURATION
+
+    path, names = write_curves(tmp_path / "timed.csv")
+    run = read(path, association_start=OFFSETS, association_end=[x + DURATION for x in OFFSETS])
+    run.align_association(names[0], inplace=False)
+    run.delete_sensors(names[0])
+    assert [run._phase_start_time(i, 1) for i in range(run.no_sensors)] == OFFSETS[1:] + OFFSETS[:1]
+    run = load(concentrations=concs)
+    files = run.fns.copy()
+    with pytest.raises(ValueError, match="Unknown sensors"):
+        run.delete_sensors(["A1", "missing"])
+    assert run.sensor_names == ["A1", "B1"]
+    run.delete_sensors("A1")
+    assert run.fns == files
+
+
+def test_refresh_without_removal_keeps_last_valid_table(pair):
+    pair.submit_kinetics_fitting(force=True)
+    table = pair.get_fitting_results()
+    pair.fittings["B"].assoc_lst[0][0] += 1
+    with pytest.warns(UserWarning, match="Previous combined kinetic table retained") as warning:
+        messages = pair._refresh_after_batch()
+    assert messages == [str(warning[0].message)]
+    assert table.equals(pair.fit_params_kinetics_all)
