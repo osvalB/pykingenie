@@ -661,6 +661,8 @@ class KineticsFitter(KineticsFitterGeneral):
     sample_id = None
     # A filename or legacy placeholder is local to this import.
     _inferred_sample_id = None
+    # Keep the original stem when a later explicit ID requires renumbering.
+    _sample_id_base = None
     cycle_id = None
     initial_state_traces = ()
     cycle_transitions = None

@@ -122,6 +122,12 @@ When a file has no ID, the readers use the filename without its extension.
 The analyzer reserves declared IDs first, then numbers duplicate filenames
 in load order. For example, two unnamed files called ``sample.csv`` become
 ``sample`` and ``sample (2)``. These temporary names stay local to the import.
+The same rule applies to ``add_fitting(restored, restored.sample_id)``.
+If a later file declares ``sample``, the two earlier fits move to
+``sample (2)`` and ``sample (3)`` with their QC and uncertainty history.
+Check ``repeat.fittings_names`` for the final names. Registering a second
+explicit fit under an already declared name still replaces the earlier fit.
+
 A single legacy KinGenie simulation keeps its ``simulation`` lookup for
 compatibility. The analyzer uses filenames when loading several runs.
 Only an explicitly assigned ``simulation`` ID is written to a new export.

@@ -158,6 +158,13 @@ def test_same_filename_in_two_folders_never_pools_or_overwrites_fits(tmp_path):
         assert len(analysis.submit_kinetics_fitting()[0]) == 2
         assert [f.trim_time for f in analysis.fittings.values()] == [.25, .5]
         np.testing.assert_allclose([f.params[0] for f in analysis.fittings.values()], [.6, 1.2])
+        # Adding a declared ID later should reuse the original filename stem
+        # in both workflows, even for the already numbered second fit.
+        declared = sample()
+        declared.sample_id = "sample"
+        analysis.add_fitting(declared, declared.sample_id)
+        assert analysis.fittings_names == ["sample (2)", "sample (3)", "sample"]
+        assert [fit.trim_time for fit in analysis.fittings.values()] == [.25, .5, 0.]
 
 
 def test_declared_id_takes_priority_even_if_loaded_last(tmp_path):
@@ -176,3 +183,80 @@ def test_declared_id_takes_priority_even_if_loaded_last(tmp_path):
             assert "SampleID" not in table
         else:
             assert table.SampleID.eq(key).all()
+
+
+@pytest.mark.parametrize("explicit_first", [True, False])
+def test_direct_reader_reserves_declared_id_in_either_order(tmp_path, explicit_first):
+    unnamed, named = tmp_path / "sample.csv", tmp_path / "named.csv"
+    write_surface_csv(sample(), unnamed)
+    declared = sample()
+    declared.sample_id = "sample"
+    declared.lig_conc_lst = [2 * dose for dose in declared.lig_conc_lst]
+    write_surface_csv(declared, named)
+
+    panel = KineticsAnalyzer()
+    for path in ([named, unnamed] if explicit_first else [unnamed, named]):
+        fit = read_surface_fitter(path)
+        panel.add_fitting(fit, fit.sample_id)
+
+    assert set(panel.fittings) == {"sample", "sample (2)"}
+    assert len(panel.submit_kinetics_fitting()[0]) == 2
+    for name, kd in (("sample", 1.2), ("sample (2)", .6)):
+        fit = panel.fittings[name]
+        assert fit.sample_id == name
+        assert fit.params[0] == pytest.approx(kd)
+        assert ("SampleID" in surface_csv_tables(fit)[0]["table"]) == (name == "sample")
+
+
+def test_renumber_direct_imports_keeps_fits_qc_and_uncertainty(tmp_path):
+    panel = KineticsAnalyzer()
+    unnamed = tmp_path / "sample.csv"
+    write_surface_csv(sample(), unnamed)
+    first, second = read_surface_fitter(unnamed), read_surface_fitter(unnamed)
+    for fit in (first, second):
+        panel.add_fitting(fit, fit.sample_id)
+    panel.submit_kinetics_fitting()
+    panel.calculate_surface_uncertainty("rss")
+    table = panel.get_fitting_results()
+    verdicts = panel.postfit_qc_results.copy()
+    history = panel.get_surface_uncertainty("rss")
+
+    for name in ("sample (2)", "sample"):
+        declared = sample()
+        declared.sample_id = name
+        panel.add_fitting(declared, name)
+
+    assert panel.fittings_names == ["sample (3)", "sample (4)", "sample (2)", "sample"]
+    assert list(panel.fittings) == panel.fittings_names
+    moved = {"sample": "sample (3)", "sample (2)": "sample (4)"}
+    assert panel.fit_params_kinetics_all.equals(table.assign(Name=table.Name.map(moved)))
+    assert set(panel.postfit_qc_results) == set(moved.values())
+    assert set(panel.get_surface_submissions()) == set(moved.values())
+    after = panel.get_surface_uncertainty("rss")
+    assert set(after) == set(moved.values())
+    for (old, new), fit in zip(moved.items(), (first, second), strict=True):
+        assert panel.fittings[new] is fit and fit.sample_id == new
+        assert panel.postfit_qc_results[new] is verdicts[old]
+        assert after[new]["snapshots"] == history[old]["snapshots"]
+        assert after[new]["intervals"].equals(history[old]["intervals"])
+
+
+def test_failed_direct_import_cannot_rename_existing_fit(tmp_path):
+    path = tmp_path / "sample.csv"
+    write_surface_csv(sample(), path)
+    first = read_surface_fitter(path)
+    panel = KineticsAnalyzer()
+    panel.add_fitting(first, first.sample_id)
+    panel.submit_kinetics_fitting()
+    table = panel.get_fitting_results()
+    verdict = panel.postfit_qc_results["sample"]
+    incoming = sample()
+    incoming.sample_id = "sample"
+    incoming.fit_one_site_association()
+    incoming.assoc_lst[0][-1] += 1.
+    with pytest.raises(ValueError, match="^sample:"):
+        panel.add_fitting(incoming, incoming.sample_id)
+    assert panel.fittings == {"sample": first}
+    assert panel.fittings_names == [first.sample_id] == ["sample"]
+    assert panel.postfit_qc_results["sample"] is verdict
+    assert panel.fit_params_kinetics_all.equals(table)

@@ -3,7 +3,7 @@
 from collections import Counter
 from copy import copy
 from .surface_selection import (
-    available_sample_id, combine_surface_selections, inferred_sample_ids,
+    allocate_sample_ids, available_sample_id, combine_surface_selections, inferred_sample_ids,
     prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN,
 )
 from dataclasses import replace
@@ -45,6 +45,14 @@ _STEADY_STATE_COUNTS = {
     'two_to_one_heterogeneous_ligand': (1, 3),
     'heterogeneous_ligand': (1, 3),
 }
+
+
+def _inferred_filename(name, fit):
+    """Only an unedited filename used as the registration key may move."""
+    if (isinstance(fit, KineticsFitter) and name is not None
+            and name == fit.sample_id == fit._inferred_sample_id):
+        return fit._sample_id_base or name
+    return None
 
 
 def _validate_explicit_cycles(data, cycles, assoc_times, disso_times):
@@ -528,8 +536,9 @@ class KineticsAnalyzer(SurfaceResults):
             Fitting object to add.
         fitting_name : str
             Name of the fitting. Provides the sample ID for a surface fitter
-            that does not already have one. Passing an inferred CSV filename
-            numbers duplicate names to keep the previously loaded fits.
+            that does not already have one. Declared IDs take precedence over
+            CSV filenames regardless of load order. On a collision, earlier
+            filename-based fits and their results move to numbered names.
 
         Returns
         -------
@@ -543,35 +552,46 @@ class KineticsAnalyzer(SurfaceResults):
             If an existing results table cannot be refreshed because a fit
             is stale. The registered fits, table and QC verdicts stay intact.
         """
-        # A repeated filename from a direct CSV read is not a request to
-        # replace an existing fit. Explicit aliases retain replacement semantics.
-        inferred = (isinstance(fitting, KineticsFitter) and fitting_name is not None
-                    and fitting_name == fitting.sample_id == fitting._inferred_sample_id)
-        if inferred and self.fittings.get(fitting_name) is not fitting:
-            fitting_name = available_sample_id(fitting_name, self.fittings)
-        table = None
-        if hasattr(self, 'fit_params_kinetics_all'):
-            # Validate the proposed registry once, without copying the fit data
-            # or discarding the previous result if table construction fails.
-            proposed = copy(self)
-            proposed.fittings = self.fittings.copy()
-            proposed.fittings[fitting_name] = fitting
-            proposed.fittings_names = [n for n in self.fittings_names if n != fitting_name]
-            proposed.fittings_names.append(fitting_name)
-            table = proposed.get_fitting_results()
+        base = _inferred_filename(fitting_name, fitting)
+        existing = self.fittings.get(fitting_name)
+        renamed = {}
+        if existing is not fitting and base is not None:
+            fitting_name = available_sample_id(base, self.fittings)
+        elif existing is not fitting and _inferred_filename(fitting_name, existing) is not None:
+            # A late declaration can displace several numbered filenames.
+            # Use the same allocation order as merge_ligand_conc_df.
+            pending = {name: stem for name, fit in self.fittings.items()
+                       if (stem := _inferred_filename(name, fit)) is not None}
+            reserved = set(self.fittings).difference(pending) | {fitting_name}
+            renamed = allocate_sample_ids(pending, reserved)
 
-        if fitting_name in self.fittings_names:
-            del self.fittings[fitting_name]
-            self.fittings_names.remove(fitting_name)
-            self.postfit_qc_results.pop(fitting_name, None)
-        if inferred:
+        # Resolve all keys together so moving A to A (2) cannot overwrite
+        # another fit that is moving from A (2) to A (3).
+        registry = {renamed.get(name, name): fit for name, fit in self.fittings.items()}
+        registry.pop(fitting_name, None)
+        registry[fitting_name] = fitting
+        if hasattr(self, 'fit_params_kinetics_all'):
+            # Validate before changing any IDs, verdicts or cached results.
+            proposed = copy(self)
+            proposed.fittings = registry
+            proposed.fittings_names = list(registry)
+            self.fit_params_kinetics_all = proposed.get_fitting_results()
+
+        self._postfit_qc_results = {
+            renamed.get(name, name): verdict for name, verdict in self.postfit_qc_results.items()
+            if renamed.get(name, name) != fitting_name
+        }
+        for old, new in renamed.items():
+            moved = self.fittings[old]
+            moved._sample_id_base = moved._sample_id_base or old
+            moved.sample_id = moved._inferred_sample_id = new
+        if base is not None:
+            fitting._sample_id_base = base
             fitting.sample_id = fitting._inferred_sample_id = fitting_name
         elif isinstance(fitting, KineticsFitter) and fitting.sample_id is None:
             fitting.sample_id = fitting_name
-        self.fittings[fitting_name] = fitting
-        self.fittings_names.append(fitting_name)
-        if table is not None:
-            self.fit_params_kinetics_all = table
+        self.fittings = registry
+        self.fittings_names = list(registry)
         return None
 
     def get_experiment_properties(self, variable, fittings=False):
@@ -615,7 +635,7 @@ class KineticsAnalyzer(SurfaceResults):
         for name, exp in self.experiments.items():
             table = exp.ligand_conc_df.assign(Experiment=name)
             if name in defaults:
-                table["SampleID"] = defaults[name]
+                table["SampleID"] = defaults[name][0]
             dfs.append(table)
         df = pd.concat(dfs, ignore_index=True)
 
@@ -914,8 +934,12 @@ class KineticsAnalyzer(SurfaceResults):
             )
 
             fit.sample_id = unq
-            if all(defaults.get(name) == unq for name in sample_rows.Experiment.unique()):
-                fit._inferred_sample_id = unq
+            sources = sample_rows.Experiment.unique()
+            if len(sources) == 1 and sources[0] in defaults:
+                assigned, base = defaults[sources[0]]
+                if assigned == unq:
+                    fit._inferred_sample_id = assigned
+                    fit._sample_id_base = base
             fit.get_steady_state()
             # Validated rows include omitted injections that determine restarts.
             fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))

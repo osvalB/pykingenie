@@ -24,8 +24,18 @@ def available_sample_id(base, used):
     return candidate
 
 
+def allocate_sample_ids(pending, reserved):
+    """Assign temporary IDs in load order, keeping all declared names free."""
+    used = set(reserved)
+    assigned = {}
+    for key, base in pending.items():
+        assigned[key] = available_sample_id(base, used)
+        used.add(assigned[key])
+    return assigned
+
+
 def inferred_sample_ids(experiments):
-    """Resolve unnamed CSVs in load order after reserving explicit IDs."""
+    """Return (assigned ID, original base) by experiment for unnamed CSVs."""
     pending = {}
     for name, exp in experiments.items():
         default = getattr(exp, "_implicit_sample", None)
@@ -36,10 +46,8 @@ def inferred_sample_ids(experiments):
     used = {sample for name, exp in experiments.items()
             if name not in pending and getattr(exp, "ligand_conc_df", None) is not None
             for sample in exp.ligand_conc_df["SampleID"].unique()}
-    for name, base in pending.items():
-        pending[name] = available_sample_id(base, used)
-        used.add(pending[name])
-    return pending
+    assigned = allocate_sample_ids(pending, used)
+    return {name: (assigned[name], base) for name, base in pending.items()}
 
 
 def combine_surface_selections(sample, parts, *, use_saved_trim):
