@@ -1,9 +1,10 @@
 """Surface batch outcomes are separate from the archive of successful models."""
 
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from .fitter_surface import KineticsFitter
+from .qc import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
 from .utils.observations import observed_mask
 
 
@@ -41,6 +42,34 @@ def _exclusions(fit, region):
                 yield i + 1, "No finite observations in either phase of the fit window"
 
 
+def _unavailable(config, reason=None):
+    if config is False:
+        return {"flag": "disabled", "reasons": []}
+    return {"flag": "not_evaluated", "reasons": [reason] if reason else []}
+
+
+def _assess(name, label, check, *, missing=None, **options):
+    """One failed diagnostic must not prevent other assessments."""
+    try:
+        result = check(**options).get(name)
+    except Exception as exc:
+        return _unavailable(True, f"{label} could not be evaluated ({str(exc) or type(exc).__name__}).")
+    return result if result is not None else _unavailable(True, missing or f"{label} is unavailable.")
+
+
+def _settings(analysis, stage):
+    config = getattr(analysis, f"{stage}_qc")
+    if config is False:
+        return {"enabled": False, "settings": None}
+    result = {"enabled": True, "settings": asdict(config)}
+    if stage == "posterror":
+        result["rss_width_limits"] = {
+            model: dict(zip(("warn", "fail"), config.rss_width_limits(one_to_one=plain)))
+            for model, plain in (("plain_one_to_one", True), ("other", False))
+        }
+    return result
+
+
 class SurfaceResults:
     """Access to the latest submission of each family on each generated fitter."""
 
@@ -61,8 +90,9 @@ class SurfaceResults:
         view.fittings = {name: self.fittings[name] for name in names}
         return view
 
-    def _record_batch(self, view, kind, model, options, force, preview, blocked, failures, notes):
+    def _record_batch(self, view, kind, model, options, force, preview, blocked, failures, notes, assessments):
         reports = {}
+        config = {stage: _settings(self, stage) for stage in ("prefit", "postfit", "posterror")}
         for name, fit in view.fittings.items():
             if not isinstance(fit, KineticsFitter):
                 continue
@@ -90,7 +120,9 @@ class SurfaceResults:
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,
                 "excluded_curves": [i for i, reason in excluded],
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],
-                "postfit": deepcopy(self.postfit_qc_results.get(name)),
+                "qc_config": config,
+                "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
+                "postfit": deepcopy(assessments.get(name) or _unavailable(self.postfit_qc)),
             }
             vars(fit).setdefault("_surface_submissions", {})[kind] = Submission(key, report)
             reports[name] = deepcopy(report)
@@ -133,10 +165,88 @@ class SurfaceResults:
                     fit.restore_fit_result(saved.key)
                 except (ValueError, KeyError) as exc:
                     raise ValueError(f"{name}: {exc}") from exc
-                if saved.report["postfit"]:
-                    view._postfit_qc_results[name] = deepcopy(saved.report["postfit"])
+                if saved.report["native_postfit"]:
+                    view._postfit_qc_results[name] = deepcopy(saved.report["native_postfit"])
             else:
                 fit.clear_fittings()
             view.fittings[name] = fit
         view.fittings_names = list(view.fittings)
         return view
+
+    def surface_qc_config(self):
+        """Read current settings, defaults and resolved model-specific RSS limits."""
+        return {
+            stage: dict(_settings(self, stage), defaults=asdict(cls()))
+            for stage, cls in (("prefit", PreFitQCConfig), ("postfit", PostFitQCConfig),
+                               ("posterror", PostErrorQCConfig))
+        }
+
+    def _preview_surface(self, steady_state_model="one_to_one", fit_sigma=False, *, strict=True):
+        results = {}
+        for name in self.fittings_names:
+            single = self._surface_selection([name])
+            if self.prefit_qc is False:
+                results[name] = _unavailable(False)
+                continue
+            try:
+                results.update(single.classify_fittings(steady_state_model=steady_state_model, fit_sigma=fit_sigma))
+            except Exception as exc:
+                reason = f"Pre-fit QC could not be evaluated ({str(exc) or type(exc).__name__})."
+                if strict:
+                    raise ValueError(f"{name}: {reason}") from exc
+                results[name] = _unavailable(True, reason)
+        return results
+
+    def _current_postfit(self, name, kind, diagnostics):
+        if self.postfit_qc is False:
+            return _unavailable(False)
+        kinetic = kind == "kinetics"
+        classify = self.classify_kinetics_fits if kinetic else self.classify_steady_state_fits
+        label = "kinetic" if kinetic else "steady-state"
+        verdict = _assess(name, "Post-fit QC", classify, fitting_names=[name],
+                          missing=f"Post-fit QC could not be evaluated (missing {label} bounds).")
+        if diagnostics:
+            rmse = self.check_kinetics_fit_rmse if kinetic else self.check_steady_state_fit_rmse
+            verdict["bounds"] = _assess(name, "Parameter bounds", self.check_parameter_bounds, kind=kind)
+            verdict["nrmse"] = _assess(name, "nRMSE", rmse)
+            if kinetic:
+                verdict["dissociation"] = _assess(name, "Dissociation fraction", self.check_dissociation_fraction)
+        return verdict
+
+    def get_surface_qc(self, kind="kinetics", *, datasets=None, stage="all", diagnostics=False,
+                       steady_state_model="one_to_one", fit_sigma=False):
+        """Reassess existing data by dataset without altering saved submission verdicts.
+
+        Stages are prefit, postfit, posterror and all. An unavailable check
+        carries a reason. Request diagnostics for the individual post-fit checks.
+        """
+        if stage not in ("all", "prefit", "postfit", "posterror"):
+            raise ValueError(f"Unknown QC stage {stage!r}.")
+        selected = self._surface_selection(datasets)
+        submissions = selected.get_surface_submissions(kind)
+        prefit = {}
+        if stage in ("prefit", "all"):
+            prefit = selected._preview_surface(steady_state_model, fit_sigma, strict=False)
+        reports = {}
+        for name in selected.fittings_names:
+            submission = submissions.get(name)
+            row = {"submission": submission, "fit_status": submission["fit_status"] if submission else "not_submitted"}
+            reports[name] = row
+            if name in prefit:
+                row["prefit"] = prefit[name]
+            if stage == "prefit":
+                continue
+            available = submission and submission["fit_key"]
+            reason = None
+            if available:
+                try:
+                    single = self.surface_results(kind, datasets=[name])
+                except ValueError as exc:
+                    available, reason = False, str(exc)
+            if stage in ("postfit", "all"):
+                row["postfit"] = (single._current_postfit(name, kind, diagnostics)
+                                  if available else _unavailable(self.postfit_qc, reason))
+            if stage in ("posterror", "all"):
+                row["posterror"] = (_assess(name, "Uncertainty QC", single.classify_posterror_qc)
+                                    if available and self.posterror_qc else _unavailable(self.posterror_qc, reason))
+        return reports
