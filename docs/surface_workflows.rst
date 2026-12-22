@@ -1,0 +1,111 @@
+Surface datasets, results and CSV
+=================================
+
+Start with a loaded ``KineticsAnalyzer``. Keep the complete sample table,
+including rows marked ``Select=False``, so the analyzer can identify
+interruptions in a linked series.
+
+.. code-block:: python
+
+   analysis.merge_ligand_conc_df()
+   rows = analysis.combined_ligand_conc_df.copy()
+   prepared = analysis.prepare_surface_fittings(rows, trim_time=0)
+   print(prepared["conversions"], prepared["prefit"])
+   name = prepared["generated"][0]
+
+Preparation accepts a DataFrame or a sequence of records. Use one analyte
+concentration column per row, in M, mM, µM, μM, uM, nM or pM. The analyzer
+reports conversions to micromolar and rejects duplicate measurements in the
+same dataset. Set ``require_both_phases=True`` for paired traces. Pass
+``datasets=[name]`` to regenerate only that sample. A validation or preview
+error leaves the existing results in place. Eligibility warnings and blocked
+fits are valid previews.
+
+A change to a source sensor invalidates its dependent datasets. Check
+``analysis.last_invalidation["removed"]`` after editing or deleting a sensor.
+After a change to the experiment's sensor list, merge the sample table again
+before preparing replacement datasets.
+
+Submission and current QC
+-------------------------
+
+.. code-block:: python
+
+   batch = analysis.submit_kinetics_fitting(datasets=[name], return_report=True)
+   row = batch["datasets"][name]
+   print(row["fit_status"], row["excluded_curves"], row["postfit"])
+   original = analysis.get_surface_submissions("kinetics")[name]
+   current = analysis.get_surface_qc("kinetics", datasets=[name], diagnostics=True)[name]
+
+Both submission methods accept ``datasets`` and ``return_report``. Omitting
+``return_report`` preserves the original return type. Pre-fit proposals
+are under ``prefit``. The top-level exclusions describe the completed fit.
+The original threshold settings and native verdict are available under
+``qc_config`` and ``native_postfit``. Changing thresholds and reading current
+:doc:`QC <surface_qc>` leaves the original record intact. An unavailable
+classifier reports ``not_evaluated`` with its reason.
+
+For heterogeneous ligand fits, a supplied Kd grid is checked for every
+eligible dataset before the batch starts. If one grid is automatic, the
+analyzer resolves it on a copy to protect existing results.
+
+Use ``analysis.surface_results("kinetics")`` or
+``analysis.surface_results("steady_state")`` for plots, residuals and
+parameter tables. These views contain detached fitters and leave the
+active model unchanged. A failed or skipped submission removes the
+previous fit from that family's current view. Pass ``fitted_only=False``
+to include unfitted traces.
+
+Uncertainty history
+-------------------
+
+Run the desired calculations separately after reviewing a converged fit.
+
+.. code-block:: python
+
+   for method in ("loo", "rss"):
+       attempt = analysis.calculate_surface_uncertainty(method, datasets=[name])
+       print(method, attempt["datasets"][name]["status"])
+   history = analysis.get_surface_uncertainty("rss", datasets=[name])
+   if name in history:
+       print(history[name]["snapshots"])
+
+These calculations activate the submitted kinetic model. Each attempted
+calculation saves its assessment and settings. Skipped and inapplicable
+requests have no snapshot. Failed retries can keep earlier evidence for
+QC. In that case ``retained_snapshot_id`` identifies the source. Use
+``kind="steady_state"`` to read the RSS assessment recorded during a
+steady-state fit. A new submission starts a new history for that family.
+
+For a separate jump diagnostic after inter-step correction, pass the
+same averaging width to
+``analysis.check_inter_step_correction(correction_npoints=4)``.
+Omit the argument for uncorrected traces.
+
+Export and reimport
+-------------------
+
+.. code-block:: python
+
+   from pykingenie import surface_csv_tables, write_surface_csv, read_surface_fitter
+
+   fit = analysis.fittings[name]
+   records = surface_csv_tables(fit, "raw")
+   for index, record in enumerate(records, start=1):
+       print(record["traces"], record["warnings"])
+       path = f"series-{index}.csv"
+       write_surface_csv(record["table"], path)
+       restored = read_surface_fitter(path, restore_options=True)
+       restored.get_steady_state()
+
+For fitted curves, take the fitter from the kinetic results view and choose
+``"fitted"``. Both phases must be present. Independent injections share a
+file. Each uninterrupted linked series has its own file, with one-based
+source trace numbers. The standard ``KinGenieCsv`` reader can load these
+files and ignores the optional ``KineticsFitter_options`` cell.
+
+``read_surface_fitter`` reads exported files in trace order, using
+``Smax_ID`` for capacity groups. With ``restore_options=True`` it also
+validates and restores trimming, phase timing and restart flags. A restart
+allows the next fit to estimate the starting occupancy. The CSV contains
+no discarded injections, fitted occupancies, parameter archive or QC history.

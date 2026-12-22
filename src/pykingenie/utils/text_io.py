@@ -9,7 +9,7 @@ from pandas.io.common import get_handle
 DELIMITERS = ("\t", ",", ";")
 
 
-def read_delimited_table(file, *, skiprows=0, header="infer"):
+def read_delimited_table(file, *, skiprows=0, header="infer", dtype=None):
     """Read a comma-, tab- or semicolon-separated table with CSV quoting.
 
     Detect the separator from up to ten non-empty rows, after ``skiprows``.
@@ -43,4 +43,5 @@ def read_delimited_table(file, *, skiprows=0, header="infer"):
             skiprows=skiprows,
             header=header,
             skipinitialspace=True,
+            dtype=dtype,
         )

@@ -11,6 +11,7 @@ Welcome to PyKinGenie, a Python package for analyzing binding kinetics data with
    installation
    quickstart
    surface_qc
+   surface_workflows
    examples
    citation
    modules
