@@ -1,7 +1,7 @@
 """Resolve surface samples, dose units and physical injection history."""
 
 import math
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from numbers import Integral, Real
 from typing import Any
 
@@ -48,7 +48,7 @@ def _normalize_dose(row: dict[str, Any], from_frame) -> str | None:
     # 0.13 μM produce exactly the same floating-point concentration.
     try:
         dose = float(Decimal(str(value)) * _TO_MICROMOLAR[unit])
-    except (ValueError, OverflowError):
+    except (DecimalException, ValueError, OverflowError):
         return None
     # Underflow must never turn a positive injection into a zero-dose reference.
     if not math.isfinite(dose) or (value > 0 and dose == 0):
@@ -197,14 +197,23 @@ def _check_measurement(row, index, step, measurement_rows):
         measurement_rows[key] = index
 
 
-def _include_sample_row(row, requested):
-    """Keep unidentified injections until their acquisition can be checked."""
-    if not isinstance(row, dict):
-        return False
-    sample = _sample_id(row)
-    if sample is not None:
-        return sample in requested
-    return type(row.get("Select")) is bool
+def _check_unlinked_conflict(analysis, row, index, sources, measurement_rows):
+    """Check physical identity even when this row supplies no cycle history."""
+    sample, sensor = _sample_id(row), row.get("Sensor")
+    if not sample or not isinstance(sensor, str):
+        return
+    for name in sources.get((sample, sensor), ()):
+        if row.get("Experiment", name) != name:
+            continue
+        # Unrelated exclusions need no dose or trace data. Only a resolvable
+        # association on the same sensor can contradict a selected trace.
+        candidate = {**_LOCATION_DEFAULTS, **row, "Experiment": name}
+        try:
+            _validate_locations(candidate, (), f"Sample row {index}")
+            step = _step(analysis.experiments[name], candidate)
+        except (IndexError, KeyError, ValueError):
+            continue
+        _check_measurement(candidate, index, step, measurement_rows)
 
 
 def prepare_sample_rows(
@@ -230,7 +239,8 @@ def prepare_sample_rows(
         requested = set(datasets)
         # Filter by sample before validating traces. An unrelated, edited
         # sensor can be absent, and unselected injections still carry history.
-        numbered_rows = [(index, row) for index, row in numbered_rows if _include_sample_row(row, requested)]
+        numbered_rows = [(index, row) for index, row in numbered_rows
+                         if isinstance(row, dict) and (_sample_id(row) is None or _sample_id(row) in requested)]
 
     normalized = []
     columns = set()
@@ -239,13 +249,14 @@ def prepare_sample_rows(
         sample_id = _sample_id(original) if isinstance(original, dict) else None
         if sample_id is not None:
             prefix += f" ({sample_id})"
-        if not isinstance(original, dict) or type(original.get("Select")) is not bool:
+        unidentified = datasets is not None and sample_id is None
+        if not isinstance(original, dict) or (not unidentified and type(original.get("Select")) is not bool):
             raise ValueError(f"{prefix}: Select must be true or false.")
         row = original.copy()
         cycle = row.get("Cycle_ID")
         if "Cycle_ID" in row and (pd.isna(cycle) or (isinstance(cycle, str) and not cycle.strip())):
             row["Cycle_ID"] = None
-        if datasets is not None and sample_id is None:
+        if unidentified:
             # Validate the acquisition against the requested cycles below.
             # An unidentified row must never supply a trace or define columns.
             row["Select"] = False
@@ -264,6 +275,7 @@ def prepare_sample_rows(
         if row["Select"]:
             columns.update(row)
 
+    sources = {}
     measurement_rows = {}
     selected = {}
     for index, prefix, row, _ in normalized:
@@ -310,6 +322,7 @@ def prepare_sample_rows(
         experiment = analysis.experiments[row["Experiment"]]
         step = _step(experiment, row)
         _check_measurement(row, index, step, measurement_rows)
+        sources.setdefault((row["SampleID"], row["Sensor"]), set()).add(row["Experiment"])
         _index_selected_cycle(analysis, selected, row)
 
     if datasets is not None:
@@ -324,6 +337,7 @@ def prepare_sample_rows(
         if not row["Select"]:
             step = _resolve_excluded_step(analysis, row, prefix, valid_dose, selected, columns)
             if step is None:
+                _check_unlinked_conflict(analysis, row, index, sources, measurement_rows)
                 continue
             _check_measurement(row, index, step, measurement_rows)
         rows.append(row)
