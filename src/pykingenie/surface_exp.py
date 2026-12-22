@@ -69,6 +69,10 @@ class SurfaceBasedExperiment:
         Whether the sample plate information has been loaded.
     """
 
+    # Only readers with per-sensor metadata should move it with the traces.
+    # A run-level file list can coincidentally have the same length.
+    _sensor_metadata = ()
+
     def __init__(self, name, type):
         """Initialize the SurfaceBasedExperiment instance.
         
@@ -123,11 +127,9 @@ class SurfaceBasedExperiment:
         if unknown:
             raise ValueError(f"Unknown sensors: {sorted(unknown)}")
         keep = [i for i, name in enumerate(self.sensor_names) if name not in names]
-        size = len(self.sensor_names)
-        for key in ("xs", "ys", "sensor_names", "exp_info", "step_info", "fns"):
-            values = getattr(self, key, None)
-            if isinstance(values, list) and len(values) == size:
-                setattr(self, key, [values[i] for i in keep])
+        for key in ("xs", "ys", "sensor_names", *self._sensor_metadata):
+            values = getattr(self, key)
+            setattr(self, key, [values[i] for i in keep])
         self._edited_sensors.update(names)
         self.no_sensors = len(keep)
         self.create_unique_sensor_names()
@@ -138,6 +140,10 @@ class SurfaceBasedExperiment:
     def _append_sensor_clock(self, sensor):
         """Copy a sensor's time arrays so later edits cannot affect other traces."""
         self.xs.append(copy.deepcopy(self.xs[sensor]))
+        for key in self._sensor_metadata:
+            values = getattr(self, key)
+            values.append(copy.deepcopy(values[sensor]))
+        self.no_sensors = len(self.xs)
 
     def create_unique_sensor_names(self):
         """Create unique sensor names by adding the experiment name to each sensor name.

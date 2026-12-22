@@ -86,3 +86,91 @@ def test_region_settings_and_dataset_warnings(panel, monkeypatch):
     assert "fixed_t0" not in rows["A: control"]["settings"]
     assert rows["A: control"]["warnings"] == ["k_obs could not be evaluated, rate estimate unavailable"]
     assert not rows["A"]["warnings"]
+
+
+def test_configuration_restore_and_direct_refit_cannot_replace_submission(panel):
+    fit = panel.fittings["A"]
+    for shared in (False, True):
+        panel.submit_kinetics_fitting(datasets=["A"], force=True, shared_smax=shared,
+                                     fitting_region="association")
+    expected = fit.params.copy()
+    fit.restore_fit_result(fit.active_fit_result, shared_smax=False)
+    for _ in range(2):
+        current = panel.surface_results(datasets="A").fittings["A"]
+        np.testing.assert_array_equal(current.params, expected)
+        assert current.fit_settings["shared_smax"] and not fit.fit_settings["shared_smax"]
+        fit.fit_one_site_association(shared_smax=False)
+
+
+def test_result_view_has_no_mutable_source_registry():
+    from .test_surface_csv import load, concs
+
+    parent = KineticsAnalyzer()
+    parent.add_experiment(load(concentrations=concs), "run")
+    parent.merge_ligand_conc_df()
+    parent.prepare_surface_fittings(parent.combined_ligand_conc_df)
+    view = parent.surface_results(fitted_only=False)
+    view.delete_experiment("run")
+    assert parent.experiment_names == ["run"] and "run" in parent.experiments
+    assert "sample" in parent.fittings and not view.experiments
+
+
+@pytest.mark.parametrize("method", ["submit_kinetics_fitting", "submit_steady_state_fitting"])
+def test_force_does_not_depend_on_report_format(panel, monkeypatch, method):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("no classification")
+    monkeypatch.setattr(KineticsAnalyzer, "classify_fittings", unavailable)
+    submit = getattr(panel, method)
+    submit(force=True)
+    legacy = panel.get_surface_submissions("steady_state" if "steady" in method else "kinetics")
+    reports = submit(force=True, return_report=True)["datasets"]
+    assert all(legacy[name]["fit_status"] == row["fit_status"] == "converged"
+               for name, row in reports.items())
+
+
+@pytest.mark.parametrize("region", ["association", "association_dissociation", "steady_state"])
+@pytest.mark.parametrize("trim", [False, True])
+def test_observations_excluded_even_when_forced(panel, region, trim):
+    fit = panel.fittings["A"]
+    if region != "steady_state":
+        fit.trim_time = 2.
+        for values in (fit.time_assoc_lst, fit.assoc_lst, fit.time_disso_lst, fit.disso_lst):
+            values[0] = values[0][:2].copy()
+    if not trim or region == "steady_state":
+        fit.assoc_lst[0][:] = np.nan
+    if region == "steady_state":
+        result = panel.submit_steady_state_fitting(force=True, datasets="A", return_report=True)
+    else:
+        result = panel.submit_kinetics_fitting(force=True, fitting_region=region, datasets="A",
+                                               compute_k_obs=False, return_report=True)
+    row = result["datasets"]["A"]
+    assert row["fit_status"] == "converged"
+    assert row["excluded_curves"] == [1] and row["fitted_curves"] == 3
+    assert row["exclusion_details"][0]["reason"].startswith("No finite")
+
+
+def test_unknown_families_and_invalid_subsets(panel):
+    for method in (panel.surface_results, panel.get_surface_submissions):
+        with pytest.raises(ValueError, match="Expected"):
+            method("unknown")
+        with pytest.raises(ValueError, match="Select"):
+            method(datasets=[])
+        with pytest.raises(ValueError, match="Unknown"):
+            method(datasets=["not here"])
+
+
+def test_mixed_registry_returns_only_surface_submissions(panel):
+    from pykingenie import KineticsFitterSolution
+
+    panel.add_fitting(KineticsFitterSolution("solution", [], [], [], []), "solution")
+    assert set(panel.surface_results(fitted_only=False).fittings) == {"A", "A: control"}
+    assert panel.get_surface_submissions() == {}
+    with pytest.warns(UserWarning, match="solution"):
+        batch = panel.submit_kinetics_fitting(force=True, return_report=True)
+    assert set(batch["datasets"]) == {"A", "A: control"}
+
+
+def test_single_cycle_steady_state_reports_block(panel):
+    panel.fittings["A"].is_single_cycle = True
+    result = panel.submit_steady_state_fitting(datasets="A", force=True, return_report=True)
+    assert result["datasets"]["A"]["fit_status"] == "blocked"

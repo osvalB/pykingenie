@@ -132,3 +132,93 @@ def test_absent_uncertainty_assessment_is_explained(fitted, monkeypatch):
     assert record["status"] == "completed"
     assert record["posterror"]["flag"] == "not_evaluated"
     assert record["posterror"]["reasons"] == ["Uncertainty QC returned no assessment."]
+
+
+def test_native_restore_cannot_relabel_submitted_evidence(fitted):
+    fit = fitted.fittings["A"]
+    for shared in (False, True):
+        fitted.submit_kinetics_fitting(fitting_region="association", shared_smax=shared, force=True)
+    fitted.calculate_surface_uncertainty("loo")
+    initial = fitted.get_surface_uncertainty("loo")["A"]
+    fit.restore_fit_result(fit.active_fit_result, shared_smax=False)
+    # A legacy calculation operates on the chosen historical configuration.
+    fitted.calculate_leave_one_out_errors()
+    saved = fitted.get_surface_uncertainty("loo")["A"]
+    assert saved["snapshots"] == initial["snapshots"]
+    pd.testing.assert_frame_equal(saved["summary"], initial["summary"])
+    assert not fit.fit_settings["shared_smax"]
+    # Explicit surface calculations must activate the submitted configuration.
+    rss = fitted.calculate_surface_uncertainty("rss")["datasets"]["A"]
+    assert fit.fit_settings["shared_smax"]
+    assert rss["snapshot_id"] == 2 and rss["posterror"]["methods"] == ["loo", "rss"]
+    pd.testing.assert_frame_equal(fitted.get_surface_uncertainty("loo")["A"]["summary"], initial["summary"])
+
+
+def test_same_settings_direct_refit_cannot_replace_submitted_loo(fitted):
+    fitted.calculate_surface_uncertainty("loo")
+    original = fitted.get_surface_uncertainty("loo")["A"]
+    fit = fitted.fittings["A"]
+    fit.fit_one_site_association(shared_smax=True)
+    assert getattr(fit, "df_fit_loo", None) is None
+    second = fitted.calculate_surface_uncertainty("rss")["datasets"]["A"]
+    assert second["posterror"]["methods"] == ["loo", "rss"]
+    pd.testing.assert_frame_equal(fit.df_fit_loo, original["summary"])
+
+
+def test_invalid_uncertainty_queries_and_empty_batch():
+    analyzer = KineticsAnalyzer()
+    with pytest.raises(ValueError, match="No fitting datasets"):
+        analyzer.calculate_surface_uncertainty("rss")
+    with pytest.raises(ValueError, match="loo or rss"):
+        analyzer.calculate_surface_uncertainty("bad")
+    with pytest.raises(ValueError, match="steady_state rss"):
+        analyzer.get_surface_uncertainty("loo", kind="steady_state")
+
+
+def test_stale_fit_and_eligibility_error_do_not_block_other_attempts(fitted, monkeypatch):
+    fitted.add_fitting(sample(), "B")
+    fitted.submit_kinetics_fitting(datasets=["B"], force=True)
+    fit = fitted.fittings["A"]
+
+    def unavailable():
+        raise ValueError("missing eligibility data")
+
+    monkeypatch.setattr(fit, "_loo_omissions", unavailable)
+    results = fitted.calculate_surface_uncertainty("loo")["datasets"]
+    assert results["A"]["status"] == "skipped" and "eligibility" in results["A"]["reason"]
+    assert results["B"]["status"] == "completed"
+    assert "A" not in fitted.get_surface_uncertainty("loo")
+    fit.assoc_lst[0][0] += 1
+    results = fitted.calculate_surface_uncertainty("loo")["datasets"]
+    assert results["A"]["status"] == "failed" and "changed" in results["A"]["reason"]
+    assert results["B"]["snapshot_id"] == 2
+
+
+def test_legacy_calculations_without_native_archive():
+    from unittest.mock import Mock
+
+    panel = KineticsAnalyzer()
+    external = Mock(df_fit_loo=pd.DataFrame({"Kd": [.1]}))
+    panel.add_fitting(external, "external")
+    assert panel.calculate_leave_one_out_errors() == ([external], [])
+    panel.calculate_asymmetric_error()
+    external.calculate_ci95.assert_called_once_with(shared_smax=None, fixed_t0=None, fit_ktr=None)
+
+
+def test_unresolved_endpoint_replaces_previous_evidence(fitted, monkeypatch):
+    fit = fitted.fittings["A"]
+    fitted.calculate_surface_uncertainty("rss")
+    original = fit.df_fit_ci95_details.copy()
+    incomplete = original.copy()
+    incomplete["Upper status"] = "optimization_failed"
+
+    def unresolved():
+        fit.df_fit_ci95_details = incomplete
+
+    monkeypatch.setattr(fit, "calculate_ci95", unresolved)
+    outcome = fitted.calculate_surface_uncertainty("rss")["datasets"]["A"]
+    assert outcome["status"] == "incomplete"
+    saved = fitted.get_surface_uncertainty("rss")["A"]
+    pd.testing.assert_frame_equal(saved["intervals"], incomplete)
+    assert saved["snapshots"][-1]["status"] == "incomplete"
+    assert "retained_snapshot_id" not in saved["calculation"]
