@@ -115,6 +115,7 @@ class SurfaceResults:
             report = {
                 "kind": kind, "model": model, "settings": settings, "force": force,
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
+                "warnings": list(notes.get(name, [])),
                 "prefit": {k: deepcopy(v) for k, v in eligibility.items() if k in
                            ("flags", "reasons", "excluded_curves")},
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,

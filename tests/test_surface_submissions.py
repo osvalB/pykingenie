@@ -70,3 +70,19 @@ def test_selective_refresh_retains_table_when_neighbor_stale(panel):
     assert result["warnings"] and previous.equals(panel.fit_params_kinetics_all)
     with pytest.raises(ValueError, match="A:"):
         panel.surface_results()
+
+
+def test_region_settings_and_dataset_warnings(panel, monkeypatch):
+    fit = panel.fittings["A: control"]
+
+    def failed_rates():
+        raise RuntimeError("rate estimate unavailable")
+
+    monkeypatch.setattr(fit, "fit_single_exponentials", failed_rates)
+    with pytest.warns(UserWarning, match="rate estimate unavailable"):
+        result = panel.submit_kinetics_fitting(fitting_region="association", compute_k_obs=True,
+                                               return_report=True, force=True)
+    rows = result["datasets"]
+    assert "fixed_t0" not in rows["A: control"]["settings"]
+    assert rows["A: control"]["warnings"] == ["k_obs could not be evaluated, rate estimate unavailable"]
+    assert not rows["A"]["warnings"]
