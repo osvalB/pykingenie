@@ -145,6 +145,9 @@ def test_parallel_and_single_density_files_share_rates_only(tmp_path):
     table = analyzer.combined_ligand_conc_df
     assert table['Smax_ID'].nunique() == 3
     assert table['Smax_ID'].notna().all()
+    # Independent simulations only share rates when assigned the same sample.
+    assert table['SampleID'].unique().tolist() == ['parallel', 'single_cycle_kingenie']
+    table['SampleID'] = 'shared'
     analyzer.generate_fittings(table)
     fitted, failed = analyzer.submit_kinetics_fitting(shared_smax=True)
     assert not failed
