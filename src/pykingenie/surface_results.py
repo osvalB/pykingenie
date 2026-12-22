@@ -45,7 +45,7 @@ def _exclusions(fit, region):
 def _unavailable(config, reason=None):
     if config is False:
         return {"flag": "disabled", "reasons": []}
-    return {"flag": "not_evaluated", "reasons": [reason] if reason else []}
+    return {"flag": "not_evaluated", "reasons": [reason or "No assessment available."]}
 
 
 def _assess(name, label, check, *, missing=None, **options):
@@ -112,6 +112,7 @@ class SurfaceResults:
             excluded = list(_exclusions(fit, options.get("fitting_region", kind))) if key else []
             selected = len(fit.lig_conc_lst)
             eligibility = preview.get(name, {})
+            unavailable = _unavailable(self.postfit_qc, reasons[0] if reasons else "No current fit.")
             report = {
                 "kind": kind, "model": model, "settings": settings, "force": force,
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
@@ -123,7 +124,7 @@ class SurfaceResults:
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],
                 "qc_config": config,
                 "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
-                "postfit": deepcopy(assessments.get(name) or _unavailable(self.postfit_qc)),
+                "postfit": deepcopy(assessments.get(name) or unavailable),
             }
             vars(fit).setdefault("_surface_submissions", {})[kind] = Submission(key, report)
             reports[name] = deepcopy(report)
@@ -238,7 +239,8 @@ class SurfaceResults:
             if stage == "prefit":
                 continue
             available = submission and submission["fit_key"]
-            reason = None
+            reason = (submission["reasons"][0] if submission and submission["reasons"]
+                      else f"No current {kind} fit.")
             if available:
                 try:
                     single = self.surface_results(kind, datasets=[name])

@@ -62,3 +62,16 @@ def test_defaults_thresholds_and_submission_are_detached(panel):
     assert "nrmse" in report["postfit"] and "bounds" in report["postfit"]
     previous.clear()
     assert panel.get_surface_submissions()["A"]["qc_config"]["posterror"]
+
+
+def test_missing_and_blocked_fits_explain_unavailable_assessments(panel):
+    before = panel.get_surface_qc()["A"]
+    for stage in ("postfit", "posterror"):
+        assert before[stage]["flag"] == "not_evaluated"
+        assert before[stage]["reasons"] == ["No current kinetics fit."]
+    panel.set_prefit_qc(association_min_points=10000)
+    with pytest.warns(UserWarning, match="skipped"):
+        blocked = panel.submit_kinetics_fitting(return_report=True)["datasets"]["A"]
+    assert blocked["fit_status"] == "blocked"
+    assert blocked["postfit"]["reasons"] == blocked["reasons"]
+    assert panel.get_surface_qc()["A"]["posterror"]["reasons"] == blocked["reasons"]
