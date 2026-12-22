@@ -1,6 +1,8 @@
 """Base abstractions for surface-based kinetic experiments."""
 
 import re
+from functools import wraps
+from weakref import WeakSet
 
 import pandas as pd
 import numpy  as np
@@ -10,6 +12,21 @@ import warnings
 
 from .utils.observations import phase_edges
 from .utils.processing import if_string_to_list, find_index_of_previous_step_type
+
+
+def _sensor_edit(method):
+    """Publish real changes once, including changes made before an exception."""
+    @wraps(method)
+    def edit(self, *args, **kwargs):
+        changed = self._edited_sensors = set()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            del self._edited_sensors
+            for analyzer in list(getattr(self, "_analyzers", ())):
+                analyzer._sensors_changed(self, changed)
+    return edit
+
 
 class SurfaceBasedExperiment:
     """A class representing surface-based kinetics experiments.
@@ -84,6 +101,35 @@ class SurfaceBasedExperiment:
         self.sensor_names_unique = None
         self.sample_conc         = None
         self.sample_conc_labeled = None
+
+    def _register_analyzer(self, analyzer):
+        if not hasattr(self, "_analyzers"):
+            self._analyzers = WeakSet()
+        self._analyzers.add(analyzer)
+
+    def __getstate__(self):
+        """A copied or serialized experiment has no owners until registered."""
+        return {k: v for k, v in vars(self).items() if k not in ("_analyzers", "_edited_sensors")}
+
+    @_sensor_edit
+    def delete_sensors(self, sensor_names):
+        """Delete the requested sensors and associated clocks and metadata."""
+        names = set(if_string_to_list(sensor_names))
+        unknown = names.difference(self.sensor_names)
+        if unknown:
+            raise ValueError(f"Unknown sensors: {sorted(unknown)}")
+        keep = [i for i, name in enumerate(self.sensor_names) if name not in names]
+        size = len(self.sensor_names)
+        for key in ("xs", "ys", "sensor_names", "exp_info", "step_info", "fns"):
+            values = getattr(self, key, None)
+            if isinstance(values, list) and len(values) == size:
+                setattr(self, key, [values[i] for i in keep])
+        self._edited_sensors.update(names)
+        self.no_sensors = len(keep)
+        self.create_unique_sensor_names()
+        if self.ligand_conc_df is not None:
+            frame = self.ligand_conc_df
+            self.ligand_conc_df = frame.loc[~frame["Sensor"].isin(names)].copy()
 
     def _append_sensor_clock(self, sensor):
         """Copy a sensor's time arrays so later edits cannot affect other traces."""
@@ -251,6 +297,7 @@ class SurfaceBasedExperiment:
         except ValueError:
             raise ValueError(f"Unknown sensor {name!r} for subtraction") from None
 
+    @_sensor_edit
     def _subtract_sensor_pairs(self, pairs, inplace):
         """Prepare every pair from the original traces before publishing any results."""
         if not self.traces_loaded:
@@ -273,6 +320,7 @@ class SurfaceBasedExperiment:
         for target, name, ref_name, signals in pending:
             new_name = self.check_sensor_name(name + " - " + ref_name)
             if inplace:
+                self._edited_sensors.add(name)
                 self.ys[target] = signals
                 self.sensor_names[target] = new_name
                 self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
@@ -368,6 +416,7 @@ class SurfaceBasedExperiment:
                     )
         return first.reset_index(drop=True)
 
+    @_sensor_edit
     def average(self, list_of_sensor_names, new_sensor_name='Average'):
         """Average replicate sensors with matching samples and concentrations.
 
@@ -419,6 +468,7 @@ class SurfaceBasedExperiment:
 
         return None
 
+    @_sensor_edit
     def align_association(self, sensor_names=None, inplace=True, new_names=False, npoints=10):
         """Align surface traces to the signal before association.
         
@@ -509,6 +559,8 @@ class SurfaceBasedExperiment:
             # End of - Determine the new sensor name
 
             # Each offset applies up to the next cycle's baseline.
+            if inplace and offsets:
+                self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
             stop = len(ys)
             for start, offset in reversed(offsets):
@@ -634,6 +686,7 @@ class SurfaceBasedExperiment:
             return True, mode
         return False, "none"
 
+    @_sensor_edit
     def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False):
         """Subtract another SurfaceBasedExperiment from this one on a sensor-by-sensor basis.
 
@@ -691,6 +744,7 @@ class SurfaceBasedExperiment:
             new_name = self.check_sensor_name(name + " - " + ref_name)
 
             if inplace:
+                self._edited_sensors.add(name)
                 self.ys[sensor] = ys
                 self.sensor_names[sensor] = new_name
                 self.ligand_conc_df["Sensor"] = self.ligand_conc_df["Sensor"].replace(name, new_name)
@@ -765,6 +819,7 @@ class SurfaceBasedExperiment:
         self._subtract_sensor_pairs(pairs, inplace)
         return [f"Subtracted {reference} from {name}" for name, reference in pairs]
 
+    @_sensor_edit
     def assoc_inter_step_correction(self, sensor_names, inplace=True, new_names=False, npoints=4):
         """
         First, find the difference between the end of the association step and the beginning of the dissociation step.
@@ -819,6 +874,8 @@ class SurfaceBasedExperiment:
             offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
             if offsets is None:
                 continue
+            if inplace and offsets:
+                self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
@@ -856,6 +913,7 @@ class SurfaceBasedExperiment:
 
         return None
 
+    @_sensor_edit
     def align_dissociation(self, sensor_names, inplace=True, new_names=False, npoints=10):
         """Align BLI traces based on the signal before the dissociation step(s).
         
@@ -908,6 +966,8 @@ class SurfaceBasedExperiment:
             offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
             if offsets is None:
                 continue
+            if inplace and offsets:
+                self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
             # Determine the new sensor name
@@ -977,6 +1037,7 @@ class SurfaceBasedExperiment:
             offsets[step] = np.mean(start) - np.mean(end)
         return offsets
 
+    @_sensor_edit
     def discard_steps(self, sensor_names, step_types=['KREGENERATION', 'LOADING']):
         """Discard specific step types from the sensors in the list.
         
@@ -1014,6 +1075,7 @@ class SurfaceBasedExperiment:
 
                 for sensor in sensor_indices:
 
+                    self._edited_sensors.add(self.sensor_names[sensor])
                     self.ys[sensor][step_index] = np.repeat(np.nan,len(self.ys[sensor][step_index]))
 
         return None
