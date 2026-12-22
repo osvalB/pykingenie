@@ -22,6 +22,7 @@ def _sensor_edit(method):
         try:
             return method(self, *args, **kwargs)
         finally:
+            self.last_edited_sensors = frozenset(changed)
             del self._edited_sensors
             for analyzer in list(getattr(self, "_analyzers", ())):
                 analyzer._sensors_changed(self, changed)
@@ -62,6 +63,8 @@ class SurfaceBasedExperiment:
         List of steps performed in the experiment.
     traces_loaded : bool
         Whether traces have been loaded.
+    last_edited_sensors : frozenset
+        Original names changed or removed by the most recent sensor edit.
     sample_plate_loaded : bool
         Whether the sample plate information has been loaded.
     """
@@ -82,6 +85,7 @@ class SurfaceBasedExperiment:
 
         self.xs                  = None
         self.ys                  = None
+        self.last_edited_sensors = frozenset()
         self.sensor_names        = None
         self.ligand_conc_df      = None
         self.df_steps            = None
@@ -559,7 +563,7 @@ class SurfaceBasedExperiment:
             # End of - Determine the new sensor name
 
             # Each offset applies up to the next cycle's baseline.
-            if inplace and offsets:
+            if inplace and (offsets or use_new_names):
                 self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
             stop = len(ys)
@@ -874,7 +878,7 @@ class SurfaceBasedExperiment:
             offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
             if offsets is None:
                 continue
-            if inplace and offsets:
+            if inplace and (offsets or use_new_names):
                 self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
@@ -966,7 +970,7 @@ class SurfaceBasedExperiment:
             offsets = self._transition_offsets(sensor, dissociation_steps_indices, npoints)
             if offsets is None:
                 continue
-            if inplace and offsets:
+            if inplace and (offsets or use_new_names):
                 self._edited_sensors.add(self.sensor_names[sensor])
             ys = self.ys[sensor] if inplace else copy.deepcopy(self.ys[sensor])
 
