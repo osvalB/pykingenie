@@ -665,7 +665,7 @@ class KineticsFitter(KineticsFitterGeneral):
     #: One value per fitted Rmax for bivalent analytes. None before
     #: fitting or for dissociation alone. See :meth:`get_apparent_Kd`.
     Kd_app = None
-    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app', 'dissociation_fit_indices')
+    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app', 'dissociation_fit_indices', '_submission_id')
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,

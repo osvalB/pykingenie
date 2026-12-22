@@ -75,3 +75,40 @@ def test_missing_and_blocked_fits_explain_unavailable_assessments(panel):
     assert blocked["fit_status"] == "blocked"
     assert blocked["postfit"]["reasons"] == blocked["reasons"]
     assert panel.get_surface_qc()["A"]["posterror"]["reasons"] == blocked["reasons"]
+
+
+@pytest.mark.parametrize("kind", ["steady_state", "kinetics"])
+def test_force_preserves_unavailable_preview_and_successful_fit(panel, monkeypatch, kind):
+    def unavailable(*args, **kwargs):
+        raise ValueError("invalid diagnostic")
+
+    monkeypatch.setattr(KineticsAnalyzer, "classify_fittings", unavailable)
+    submit = panel.submit_kinetics_fitting if kind == "kinetics" else panel.submit_steady_state_fitting
+    for report in (False, True):
+        submit(force=True, return_report=report)
+        row = panel.get_surface_submissions(kind)["A"]
+        assert row["fit_status"] == "converged"
+        assert row["prefit"]["flag"] == "not_evaluated"
+        assert "invalid diagnostic" in row["prefit"]["reasons"][0]
+
+
+def test_prefit_only_and_disabled_queries(panel):
+    panel.set_prefit_qc(False)
+    panel.set_postfit_qc(False)
+    panel.submit_kinetics_fitting()
+    row = panel.get_surface_qc(stage="prefit")["A"]
+    assert "postfit" not in row and row["prefit"]["flag"] == "disabled"
+    assert panel.get_surface_qc(stage="postfit")["A"]["postfit"]["flag"] == "disabled"
+    with pytest.raises(ValueError, match="Unknown QC stage"):
+        panel.get_surface_qc(stage="other")
+
+
+def test_stale_fit_only_prevents_its_own_assessments(panel):
+    panel.submit_kinetics_fitting(force=True)
+    panel.fittings["A"].assoc_lst[0][0] += 1
+    rows = panel.get_surface_qc()
+    for stage in ("postfit", "posterror"):
+        assert rows["A"][stage]["flag"] == "not_evaluated"
+        assert "changed" in rows["A"][stage]["reasons"][0]
+    assert rows["A: control"]["postfit"]["flag"] == "pass"
+    assert rows["A"]["submission"]["postfit"]["flag"] == "pass"

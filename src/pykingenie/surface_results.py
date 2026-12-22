@@ -2,6 +2,7 @@
 
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field
+from uuid import uuid4
 
 from .fitter_surface import KineticsFitter
 from .qc import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
@@ -13,8 +14,16 @@ from .surface_uncertainty import assess_uncertainty, calculate_attempt, loo_appl
 class Submission:
     key: str | None
     report: dict
+    # Native archives replace their entries on save. Pin the exact entry so
+    # restoring an older configuration at the same model key cannot change it.
+    state: dict | None
     calculations: dict = field(default_factory=dict)
     snapshots: list = field(default_factory=list)
+
+    def is_active(self, fit):
+        """A restored model key alone does not identify a submission."""
+        return (self.state is not None and self.key == fit.active_fit_result
+                and self.state["_submission_id"] == getattr(fit, "_submission_id", None))
 
 
 def _exclusions(fit, region):
@@ -108,6 +117,7 @@ class SurfaceResults:
             # Custom fitting backends may complete without creating a native archive.
             key = fit.active_fit_result if status == "converged" else None
             if key is not None:
+                fit._submission_id = uuid4().hex
                 fit.save_fit_result()
             settings = deepcopy(options)
             if kind == "kinetics":
@@ -121,7 +131,7 @@ class SurfaceResults:
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
                 "warnings": list(notes.get(name, [])),
                 "prefit": {k: deepcopy(v) for k, v in eligibility.items() if k in
-                           ("flags", "reasons", "excluded_curves")},
+                           ("flag", "flags", "reasons", "excluded_curves")},
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,
                 "excluded_curves": [i for i, reason in excluded],
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],
@@ -129,7 +139,7 @@ class SurfaceResults:
                 "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
                 "postfit": deepcopy(assessments.get(name) or unavailable),
             }
-            submission = Submission(key, report)
+            submission = Submission(key, report, fit.fit_results.get(key))
             vars(fit).setdefault("_surface_submissions", {})[kind] = submission
             reports[name] = deepcopy(report)
             if kind == "steady_state" and key and getattr(fit, "df_fit_ci95_details", None) is not None:
@@ -157,11 +167,11 @@ class SurfaceResults:
         """
         if kind not in ("kinetics", "steady_state"):
             raise ValueError("Expected kinetics or steady_state.")
-        view = self._surface_selection(datasets)
-        view.fittings = {}
-        view._postfit_qc_results = {}
-        vars(view).pop("fit_params_kinetics_all", None)
-        for name in view.fittings_names:
+        # Return a results-only analyzer. An experiment registry or combined
+        # sample table shared with the parent would let edits leak back.
+        view = type(self)(prefit_qc=self.prefit_qc, postfit_qc=self.postfit_qc,
+                          posterror_qc=self.posterror_qc)
+        for name in self._surface_selection(datasets).fittings_names:
             original = self.fittings[name]
             if not isinstance(original, KineticsFitter):
                 continue
@@ -172,7 +182,7 @@ class SurfaceResults:
             fit.active_fit_result = None
             if saved is not None and saved.key is not None:
                 try:
-                    fit.restore_fit_result(saved.key)
+                    fit._activate_snapshot(saved.key, saved.state, replace=True)
                 except (ValueError, KeyError) as exc:
                     raise ValueError(f"{name}: {exc}") from exc
                 if saved.report["native_postfit"]:
@@ -270,8 +280,8 @@ class SurfaceResults:
         if not legacy:
             if not submission or not submission.key:
                 return {"status": "skipped", "reason": "No current kinetic fit."}
-            if fit.active_fit_result != submission.key:
-                fit.restore_fit_result(submission.key)
+            if not submission.is_active(fit):
+                fit._activate_snapshot(submission.key, submission.state, replace=True)
         fit.validate_fit_result()
         outcome = None
         if method == "loo" and not legacy:
@@ -286,7 +296,8 @@ class SurfaceResults:
             fit.save_fit_result()
         error = outcome.pop("_exception", None)
         quality = assess_uncertainty(self._surface_selection([name]), name)
-        if submission and submission.key == fit.active_fit_result:
+        if submission and submission.is_active(fit):
+            submission.state = fit.fit_results[submission.key]
             record_attempt(submission, method, outcome, quality, _settings(self, "posterror"))
         if error is not None:
             raise error

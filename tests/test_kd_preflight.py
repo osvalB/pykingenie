@@ -44,3 +44,36 @@ def test_valid_partial_grid_leaves_no_seed_results(left, right):
     fit = sample()
     fit.validate_heterogeneous_grid(left, right, shared_smax=False)
     assert not fit.fit_results and fit.active_fit_result is None
+
+
+def test_automatic_grid_defers_validation_and_explicit_grid_requires_a_positive_dose():
+    fit = sample()
+    fit.lig_conc_lst = [0.] * 4
+    fit.validate_heterogeneous_grid()
+    with pytest.raises(ValueError, match="positive concentration"):
+        fit.validate_heterogeneous_grid([.01], [1.])
+    assert not fit.fit_results
+
+
+def test_grid_preflight_includes_blocked_datasets_only_when_forced():
+    panel = KineticsAnalyzer()
+    eligible, blocked = sample(), sample()
+    blocked.lig_conc_lst = [10 * dose for dose in blocked.lig_conc_lst]
+    blocked.assoc_lst[-1] = np.zeros_like(blocked.assoc_lst[-1])
+    panel.add_fitting(eligible, "eligible")
+    panel.add_fitting(blocked, "blocked")
+    options = dict(fitting_model="heterogeneous_ligand", Kd1_values=[.05], Kd2_values=[.2])
+    with pytest.warns(UserWarning, match="blocked.*skipped"):
+        assert panel.submit_kinetics_fitting(**options) == ([eligible], [blocked])
+    result = eligible.fit_params_kinetics
+    with pytest.raises(ValueError, match="blocked:.*Kd2"):
+        panel.submit_kinetics_fitting(**options, force=True)
+    assert eligible.fit_params_kinetics is result and result is not None
+
+
+def test_partial_grid_initializes_missing_capacity_guesses_only_on_the_probe():
+    fit = sample()
+    fit.Kd_ss = .6
+    fit.validate_heterogeneous_grid([.01], None)
+    assert fit.Kd_ss == .6
+    assert fit.smax_guesses_unq is fit.smax_guesses_shared is None

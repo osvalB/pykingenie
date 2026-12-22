@@ -364,14 +364,16 @@ class KineticsFitterGeneral:
             arguments, restores the latest snapshot at the given key.
         """
         state = self._select_fit_result(name, fit_arguments)
-        self._validate_fit_data(state)
-        state = copy.deepcopy(state)
+        self._activate_snapshot(name, state, replace=bool(fit_arguments))
 
-        if name != self.active_fit_result or fit_arguments:
+    def _activate_snapshot(self, name, state, *, replace):
+        """Validate and activate a particular saved result, even if a model key was reused."""
+        self._validate_fit_data(state)
+        if name != self.active_fit_result or replace:
             self._save_active_fit_result()
         self._restore_fit_state(state)
         self.active_fit_result = name
-        if fit_arguments:
+        if replace:
             self.fit_results[name] = copy.deepcopy(state)
 
     def compare_saved_fits(self, names=None, sort_by=None):
