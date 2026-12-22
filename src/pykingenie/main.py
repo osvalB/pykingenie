@@ -11,7 +11,7 @@ import warnings
 import pandas as pd
 import numpy as np
 
-from .fitter_surface  import KineticsFitter
+from .fitter_surface import KineticsFitter, _kd_values
 from .fitter_solution import KineticsFitterSolution
 from .qc import (
     PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig,
@@ -1604,9 +1604,22 @@ class KineticsAnalyzer:
 
         successful_fits = []
         failed_fits = []
-        self._postfit_qc_results = {}
-
         classification = {} if force or self.prefit_qc is False else self.classify_fittings()
+        if fitting_model in heterogeneous_ligand_models:
+            for key, grid in (("Kd1_values", Kd1_values), ("Kd2_values", Kd2_values)):
+                if grid is not None:
+                    _kd_values(key, grid)
+            if Kd1_values is not None and Kd2_values is not None and min(Kd1_values) >= max(Kd2_values):
+                raise ValueError("Grid search requires at least one Kd pair with Kd1 < Kd2.")
+            if Kd1_values is not None or Kd2_values is not None:
+                for name, fit in self.fittings.items():
+                    if "kinetics" in classification.get(name, {}).get("reasons", {}):
+                        continue
+                    try:
+                        fit.validate_heterogeneous_grid(Kd1_values, Kd2_values, shared_smax=shared_smax)
+                    except Exception as exc:
+                        raise ValueError(f"{name}: cannot initialize Kd grid ({exc}).") from exc
+        self._postfit_qc_results = {}
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         for name, kf in self.fittings.items():
 
