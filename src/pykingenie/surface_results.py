@@ -2,6 +2,7 @@
 
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass
+from uuid import uuid4
 
 from .fitter_surface import KineticsFitter
 from .qc import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
@@ -12,6 +13,9 @@ from .utils.observations import observed_mask
 class Submission:
     key: str | None
     report: dict
+    # Native archives replace their entries on save. Pin the exact entry so
+    # restoring an older configuration at the same model key cannot change it.
+    state: dict | None
 
 
 def _exclusions(fit, region):
@@ -105,6 +109,7 @@ class SurfaceResults:
             # Custom fitting backends may complete without creating a native archive.
             key = fit.active_fit_result if status == "converged" else None
             if key is not None:
+                fit._submission_id = uuid4().hex
                 fit.save_fit_result()
             settings = deepcopy(options)
             if kind == "kinetics":
@@ -118,7 +123,7 @@ class SurfaceResults:
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
                 "warnings": list(notes.get(name, [])),
                 "prefit": {k: deepcopy(v) for k, v in eligibility.items() if k in
-                           ("flags", "reasons", "excluded_curves")},
+                           ("flag", "flags", "reasons", "excluded_curves")},
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,
                 "excluded_curves": [i for i, reason in excluded],
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],
@@ -126,7 +131,7 @@ class SurfaceResults:
                 "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
                 "postfit": deepcopy(assessments.get(name) or unavailable),
             }
-            vars(fit).setdefault("_surface_submissions", {})[kind] = Submission(key, report)
+            vars(fit).setdefault("_surface_submissions", {})[kind] = Submission(key, report, fit.fit_results.get(key))
             reports[name] = deepcopy(report)
         return {"datasets": reports, "warnings": self._refresh_after_batch()}
 
@@ -149,11 +154,11 @@ class SurfaceResults:
         """
         if kind not in ("kinetics", "steady_state"):
             raise ValueError("Expected kinetics or steady_state.")
-        view = self._surface_selection(datasets)
-        view.fittings = {}
-        view._postfit_qc_results = {}
-        vars(view).pop("fit_params_kinetics_all", None)
-        for name in view.fittings_names:
+        # Return a results-only analyzer. An experiment registry or combined
+        # sample table shared with the parent would let edits leak back.
+        view = type(self)(prefit_qc=self.prefit_qc, postfit_qc=self.postfit_qc,
+                          posterror_qc=self.posterror_qc)
+        for name in self._surface_selection(datasets).fittings_names:
             original = self.fittings[name]
             if not isinstance(original, KineticsFitter):
                 continue
@@ -164,7 +169,7 @@ class SurfaceResults:
             fit.active_fit_result = None
             if saved is not None and saved.key is not None:
                 try:
-                    fit.restore_fit_result(saved.key)
+                    fit._activate_snapshot(saved.key, saved.state, replace=True)
                 except (ValueError, KeyError) as exc:
                     raise ValueError(f"{name}: {exc}") from exc
                 if saved.report["native_postfit"]:

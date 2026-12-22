@@ -59,6 +59,15 @@ class OctetExperiment(SurfaceBasedExperiment):
         3         BaselineLoading      3        50
     """
 
+    _sensor_metadata = ("exp_info", "step_info", "fns")
+
+    def create_unique_sensor_names(self):
+        """Keep Octet's per-sensor labels in sync when rebuilding the step table."""
+        super().create_unique_sensor_names()
+        if self.exp_info is not None:
+            for name, info in zip(self.sensor_names, self.exp_info, strict=True):
+                info["SensorName"] = name
+
     def __init__(self, name = 'BLI_experiment'):
         """
         Initialize the OctetExperiment instance.
