@@ -43,7 +43,8 @@ def test_raw_and_fitted_exports_use_the_correct_family(tmp_path):
         reader.load([str(path)])
         reader.merge_ligand_conc_df()
         reader.generate_fittings(reader.combined_ligand_conc_df)
-        read = reader.fittings["simulation"]
+        read = reader.fittings["sample"]
+        assert table.SampleID.eq("sample").all()
         np.testing.assert_allclose(read.assoc_lst[0], expected, atol=1e-12)
         np.testing.assert_array_equal(read_surface_fitter(path).assoc_lst[0], expected)
         assert fit.active_fit_result == active
@@ -163,7 +164,7 @@ def test_legacy_timed_cycle_preserves_prefit_qc_and_association_parameters(tmp_p
                               data.disso_lst, is_single_cycle=True)
     path = tmp_path / "timed.csv"
     write_surface_csv(original, path)
-    readers = [read_surface_fitter(path), analyzer_reload(path).fittings["simulation"]]
+    readers = [read_surface_fitter(path), analyzer_reload(path).fittings["timed"]]
     for fit in [original, *readers]:
         assert fit.is_single_cycle and fit.cycle_id is None
         fit.get_steady_state()
@@ -236,6 +237,82 @@ def analyzer_reload(path):
     return panel
 
 
+@pytest.mark.parametrize("with_ids", [True, False])
+def test_two_exports_keep_separate_default_fits(tmp_path, with_ids):
+    source = KineticsAnalyzer()
+    loaded = KineticsAnalyzer()
+    expected = {}
+    for i, name in enumerate(("0007", "NA"), 1):
+        fit = sample()
+        # Doubling the dose at the same response doubles Kd.
+        fit.lig_conc_lst = [dose * i for dose in fit.lig_conc_lst]
+        fit.trim_time = .25 * i
+        fit.get_steady_state()
+        path = tmp_path / f"run.{i}.csv"
+        key = name if with_ids else path.stem
+        if with_ids:
+            fit.sample_id = name
+        write_surface_csv(fit, path)
+        source.add_fitting(fit, key)
+        expected[key] = fit
+        assert read_surface_fitter(path).sample_id == key
+        loaded.load(path, name=f"experiment {i}")
+
+    loaded.merge_ligand_conc_df()
+    loaded.prepare_surface_fittings(loaded.combined_ligand_conc_df)
+    assert loaded.fittings.keys() == expected.keys()
+    for panel in (source, loaded):
+        assert len(panel.submit_kinetics_fitting()[0]) == 2
+    for key, original in expected.items():
+        restored = loaded.fittings[key]
+        assert restored.sample_id == key
+        assert_same_inputs(original, restored)
+        np.testing.assert_array_equal(restored.params, original.params)
+    np.testing.assert_allclose([fit.params[0] for fit in loaded.fittings.values()], [.6, 1.2])
+
+
+@pytest.mark.parametrize("identity", ['α, "batch" 1_id_2', " leading space"])
+def test_edited_sample_id_survives_renaming_and_reexport(tmp_path, identity):
+    path = tmp_path / "original.csv"
+    write_surface_csv(sample(), path)
+    panel = analyzer_reload(path)
+    rows = panel.combined_ligand_conc_df.copy()
+    rows["SampleID"] = identity
+    panel.generate_fittings(rows)
+    renamed = tmp_path / "renamed.csv"
+    write_surface_csv(panel.fittings[identity], renamed)
+    direct = read_surface_fitter(renamed, restore_options=False)
+    panel.add_fitting(direct, "local alias")
+    assert direct.sample_id == identity
+    assert reload(surface_csv_tables(direct)[0]["table"]).sample_id == identity
+    assert list(analyzer_reload(renamed).fittings) == [identity]
+
+
+def test_padded_export_keeps_text_sample_id():
+    stream = StringIO()
+    fit = sample()
+    fit.sample_id = "0007"
+    write_surface_csv(fit, stream)
+    padded = StringIO(stream.getvalue().replace(",", ", "))
+    assert read_surface_fitter(padded).sample_id == "0007"
+
+
+def test_missing_and_conflicting_sample_identifiers(tmp_path):
+    path = tmp_path / "unnamed.csv"
+    table = surface_csv_tables(sample())[0]["table"]
+    table["SampleID"] = ""
+    write_surface_csv(table, path)
+    assert reload(table).sample_id is None
+    with path.open() as stream:
+        assert read_surface_fitter(stream).sample_id == path.stem
+    assert list(analyzer_reload(path).fittings) == [path.stem]
+    table.loc[:1, "SampleID"] = ["first", "second"]
+    write_surface_csv(table, path)
+    for reader in (read_surface_fitter, KineticsAnalyzer().load):
+        with pytest.raises(ValueError, match="one SampleID"):
+            reader(path)
+
+
 def assert_same_inputs(before, after):
     for field in ("lig_conc_lst", "smax_id", "initial_state_traces", "trim_time",
                   "is_single_cycle", "phase_switches", "association_delays",
@@ -265,23 +342,24 @@ def test_one_default_file_recovers_joint_fit_and_qc(tmp_path, omit):
 
     loaded = analyzer_reload(path)
     direct = KineticsAnalyzer()
-    direct.add_fitting(read_surface_fitter(path), "simulation")
+    direct.add_fitting(read_surface_fitter(path), "sample")
     for panel in (direct, loaded):
-        fit = panel.fittings["simulation"]
+        fit = panel.fittings["sample"]
+        assert fit.sample_id == "sample"
         assert_same_inputs(original, fit)
         assert fit.cycle_id == original.cycle_id
-        verdict = panel.classify_fittings()["simulation"]
+        verdict = panel.classify_fittings()["sample"]
         for field in ("flags", "excluded_curves", "reasons"):
             assert verdict[field] == expected[field]
         assert panel.submit_kinetics_fitting()[0] == [fit]
         np.testing.assert_array_equal(fit.params, original.params)
-        assert panel.postfit_qc_results["simulation"]["flag"] == source.postfit_qc_results["sample"]["flag"]
+        assert panel.postfit_qc_results["sample"]["flag"] == source.postfit_qc_results["sample"]["flag"]
         for field in ("signal_assoc_fit", "signal_disso_fit"):
             for actual, reference in zip(getattr(fit, field), getattr(original, field), strict=True):
                 np.testing.assert_array_equal(actual, reference)
 
     loaded.prepare_surface_fittings(loaded.combined_ligand_conc_df, trim_time=0)
-    assert loaded.fittings["simulation"].trim_time == 0
+    assert loaded.fittings["sample"].trim_time == 0
 
 
 def test_reselection_after_reload_restarts_at_new_gap(tmp_path):
@@ -296,7 +374,7 @@ def test_reselection_after_reload_restarts_at_new_gap(tmp_path):
         rows = panel.combined_ligand_conc_df.copy()
         rows.at[1, "Select"] = False
         panel.prepare_surface_fittings(rows)
-    assert_same_inputs(source.fittings["sample"], loaded.fittings["simulation"])
+    assert_same_inputs(source.fittings["sample"], loaded.fittings["sample"])
 
 
 def test_default_mixed_series_preserve_order_and_qc_references(tmp_path):
@@ -311,7 +389,7 @@ def test_default_mixed_series_preserve_order_and_qc_references(tmp_path):
     fit.dissociation_baselines = [(0., False), None, (3.2, True), None]
     path = tmp_path / "mixed.csv"
     write_surface_csv(fit, path)
-    for result in (read_surface_fitter(path), analyzer_reload(path).fittings["simulation"]):
+    for result in (read_surface_fitter(path), analyzer_reload(path).fittings["mixed"]):
         assert_same_inputs(fit, result)
         assert result.cycle_id == (None, 0, 0, None)
 
@@ -345,7 +423,7 @@ def test_invalid_options_fail_in_both_readers(tmp_path):
         with pytest.raises(ValueError, match="trim_time"):
             reader(path)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
-    assert analyzer.fittings["simulation"].trim_time == .5
+    assert analyzer.fittings["good"].trim_time == .5
     assert read_surface_fitter(path, restore_options=False).trim_time == 0
 
 
@@ -386,4 +464,4 @@ def test_explicit_cycle_edits_override_exported_linkage(tmp_path):
     rows = loaded.combined_ligand_conc_df.copy()
     rows["Cycle_ID"] = [1, 2, 2]
     loaded.generate_fittings(rows)
-    assert loaded.fittings["simulation"].cycle_id == (0, 1, 1)
+    assert loaded.fittings["linked"].cycle_id == (0, 1, 1)

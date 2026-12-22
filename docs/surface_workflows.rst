@@ -97,18 +97,32 @@ reloaded observations to reproduce a default analysis.
 
    write_surface_csv(analysis.fittings[name], "sample.csv")
    repeat = KineticsAnalyzer()
-   repeat.add_fitting(read_surface_fitter("sample.csv"), name)
+   restored = read_surface_fitter("sample.csv")
+   repeat.add_fitting(restored, restored.sample_id)
    repeat.submit_kinetics_fitting()
 
-To inspect or edit the sample table first, use the standard loader instead.
+To inspect or edit the sample table or reload several datasets together,
+load each file before merging the table.
 
 .. code-block:: python
 
    repeat = KineticsAnalyzer()
    repeat.load("sample.csv")
+   repeat.load("another_sample.csv")
    repeat.merge_ligand_conc_df()
    repeat.generate_fittings(repeat.combined_ligand_conc_df)
    repeat.submit_kinetics_fitting()
+
+The CSV stores the original ``SampleID`` as text, including leading zeros.
+For a fitter registered without an ID, ``add_fitting`` supplies its first
+registered name. Both readers use the filename without its extension when
+the file has no ID. For example, ``run.2.csv`` becomes ``run.2``.
+Renaming a file with a saved ID leaves the sample unchanged.
+
+Each CSV describes a single sample. The analyzer groups rows with the
+same ``SampleID`` into one fit, even across experiments. If two files
+share an ID and need separate fits, give them distinct IDs in
+``combined_ligand_conc_df`` before generating fittings.
 
 Both paths keep the original trace order, capacity groups, dose units (µM),
 phase clocks, trimming, restart positions and dissociation references for QC.

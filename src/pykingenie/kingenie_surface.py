@@ -1,6 +1,8 @@
 """Read and write surface sensorgrams in the KinGenie CSV format."""
 
 import json
+from os import PathLike
+from pathlib import Path
 
 import pandas as pd
 import numpy  as np
@@ -15,10 +17,31 @@ from .utils.processing import association_state_flags
 _CONCENTRATION = 'Analyte_concentration_micromolar_constant'
 
 
-def _export_dtypes(columns):
-    # Parse 17-digit fields from strings without changing simulation CSV inference.
-    if {"Trace", "Smax_ID"} <= set(columns):
-        return {"Time": str, "Signal": str, _CONCENTRATION: str}
+def _export_read_options(columns):
+    """Read exact decimals and literal sample IDs only for PyKinGenie exports."""
+    if not {"Trace", "Smax_ID"} <= set(columns):
+        return {}
+    types = {"Time": str, "Signal": str, _CONCENTRATION: str}
+    if "SampleID" in columns:
+        # Both "0007" and "NA" can be identifiers. Blank cells still mark
+        # missing observations, independent cycles and optional metadata.
+        types["SampleID"] = str
+        return dict(dtype=types, keep_default_na=False, na_values=[""], skipinitialspace=False)
+    return dict(dtype=types)
+
+
+def _export_sample_id(frame, file):
+    """One file represents one dataset, regardless of its capacity groups."""
+    if "SampleID" in frame:
+        ids = [s for s in frame["SampleID"].dropna().unique() if s.strip()]
+        if len(ids) > 1:
+            raise ValueError("A surface export must contain only one SampleID.")
+        if ids:
+            return ids[0]
+    path = file if isinstance(file, (str, PathLike)) else getattr(file, "name", None)
+    if isinstance(path, (str, PathLike)):
+        return Path(path).stem
+    return None
 
 
 def _injections(series, single_cycle):
@@ -132,9 +155,9 @@ class KinGenieCsv(SurfaceBasedExperiment):
         their acquisition settings by default when generating fitters.
         """
 
-        df = read_delimited_table(file, dtype_from_header=_export_dtypes)
+        df = read_delimited_table(file, options_from_header=_export_read_options)
         if "KineticsFitter_options" in df or {"Trace", "Smax_ID"} <= set(df):
-            self._load_export(_parse_export(df, restore_options=True))
+            self._load_export(_parse_export(df, file, restore_options=True))
             return
 
         if df.empty or df['Smax'].isna().any():
@@ -241,7 +264,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
             "Column_location": ["1", "3"], "Loading_location": ["2", "NA"],
         })
         self.ligand_conc_df = pd.DataFrame({
-            "Sensor": self.sensor_names, "SampleID": "simulation", "Experiment": self.name,
+            "Sensor": self.sensor_names, "SampleID": fit.sample_id or self.name, "Experiment": self.name,
             "Replicate": 1, "Analyte_location": 1, "Loading_location": 2,
             "Concentration_micromolar": fit.lig_conc_lst, "Smax": fit.smax_id,
         })
@@ -354,6 +377,7 @@ def surface_csv_tables(fit, export_type="raw", *, split_series=False):
     Return a list of dictionaries with a DataFrame under "table", one-based
     "traces" in the source fitter and a list of "warnings". Keep the whole
     dataset together by default, including independent and restarted traces.
+    Each table includes the dataset's SampleID when available.
     Use split_series=True for separate uninterrupted series for other readers.
     Choose "raw" for observations or "fit"/"fitted" for predictions
     of both phases. For an archived fit, use the analyzer's surface_results
@@ -376,6 +400,9 @@ def surface_csv_tables(fit, export_type="raw", *, split_series=False):
     # measured capacity for raw traces or changing groups after a fit.
     frame["Smax"] = "group_" + frame["Smax_ID"].astype(str)
     columns = ["Time", "Signal", "Smax", _CONCENTRATION, "Injection_concentration_micromolar", "Trace", "Smax_ID"]
+    if isinstance(fit.sample_id, str) and fit.sample_id.strip():
+        frame["SampleID"] = fit.sample_id
+        columns.append("SampleID")
     series = list(_series(fit))
     if not split_series and len(series) > 1:
         # Cycle numbers in older files denote injection order within ONE series.
@@ -488,18 +515,20 @@ def read_surface_fitter(file, *, restore_options=True):
 
     Use the explicit Trace and Smax_ID columns to preserve trace order and
     group membership, even for interleaved densities or a one-trace restart.
+    Keep the file's SampleID in ``fit.sample_id``, falling back to the filename
+    without its extension, or None for an unnamed stream without an ID.
     By default restore and validate timing, restart and baseline metadata.
     Set restore_options=False to ignore that optional metadata. Refit using
     the same model and settings. Use KinGenieCsv.read_csv for older simulation
     files without trace identifiers.
     """
-    frame = read_delimited_table(file, dtype_from_header=_export_dtypes)
-    fit = _parse_export(frame, restore_options)
+    frame = read_delimited_table(file, options_from_header=_export_read_options)
+    fit = _parse_export(frame, file, restore_options)
     fit.get_steady_state()
     return fit
 
 
-def _parse_export(frame, restore_options):
+def _parse_export(frame, file, restore_options):
     """Share one lossless, validated decoder across both public CSV readers."""
     required = {"Time", "Signal", "Trace", "Smax_ID", _CONCENTRATION}
     if frame.empty or required.difference(frame) or frame[["Trace", "Smax_ID"]].isna().any().any():
@@ -537,8 +566,10 @@ def _parse_export(frame, restore_options):
     if cycles is not None:
         association_state_flags(times, washes, cycles, cycle_transitions=options.get("cycle_transitions"))
         options["cycle_id"] = cycles
-    return KineticsFitter(
+    fit = KineticsFitter(
         times, signals, doses, washes, responses, smax_id=groups,
         name_lst=[f"group_{group}" for group in dict.fromkeys(groups)],
         **options,
     )
+    fit.sample_id = _export_sample_id(frame, file)
+    return fit

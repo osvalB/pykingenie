@@ -523,7 +523,8 @@ class KineticsAnalyzer(SurfaceResults):
         fitting : object
             Fitting object to add.
         fitting_name : str
-            Name of the fitting.
+            Name of the fitting. Provides the sample ID for a surface fitter
+            that does not already have one.
 
         Returns
         -------
@@ -552,6 +553,8 @@ class KineticsAnalyzer(SurfaceResults):
             del self.fittings[fitting_name]
             self.fittings_names.remove(fitting_name)
             self.postfit_qc_results.pop(fitting_name, None)
+        if isinstance(fitting, KineticsFitter) and fitting.sample_id is None:
+            fitting.sample_id = fitting_name
         self.fittings[fitting_name] = fitting
         self.fittings_names.append(fitting_name)
         if table is not None:
@@ -892,6 +895,7 @@ class KineticsAnalyzer(SurfaceResults):
                 **options,
             )
 
+            fit.sample_id = unq
             fit.get_steady_state()
             # Validated rows include omitted injections that determine restarts.
             fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))

@@ -60,18 +60,19 @@ print(fit.Kd_app)  # µM at half occupancy of the surface sites
 plot_association_dissociation(analysis).show()
 ```
 
-To reanalyse a prepared surface dataset, write the fitter directly. The raw CSV keeps all cycles in one file and restores timing, capacity groups, restart positions and QC baselines by default.
+To reanalyse a prepared surface dataset, write the fitter directly. The raw CSV keeps all cycles in one file and restores the sample ID, timing, capacity groups, restart positions and QC baselines by default.
 
 ```python
 from pykingenie import read_surface_fitter, write_surface_csv
 
 write_surface_csv(fit, "sample.csv")
 repeat = KineticsAnalyzer()
-repeat.add_fitting(read_surface_fitter("sample.csv"), "sample")
+restored = read_surface_fitter("sample.csv")
+repeat.add_fitting(restored, restored.sample_id)
 repeat.submit_kinetics_fitting(shared_smax=True)
 ```
 
-Use the same model and fit settings as the original analysis. You can also load the CSV with `analysis.load()` in a fresh analyzer. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
+Use the same model and fit settings as the original analysis. You can also load the CSV with `analysis.load()` in a fresh analyzer. Both readers use the filename without its extension if the CSV has no `SampleID`. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
 
 Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit.
 For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins
