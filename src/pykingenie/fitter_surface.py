@@ -665,7 +665,7 @@ class KineticsFitter(KineticsFitterGeneral):
     #: One value per fitted Rmax for bivalent analytes. None before
     #: fitting or for dissociation alone. See :meth:`get_apparent_Kd`.
     Kd_app = None
-    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app',)
+    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app', 'dissociation_fit_indices')
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
@@ -2368,6 +2368,7 @@ class KineticsFitter(KineticsFitterGeneral):
             predictions = [one_site_dissociation_analytical(t - phase_origin(t), s0, fit[0])
                            for t, s0 in zip(full_times, fit[1:])]
 
+        self.dissociation_fit_indices = tuple(indices)
         predicted_by_trace = dict(zip(indices, predictions))
         self.signal_disso_fit = [
             predicted_by_trace[i] if i in predicted_by_trace else np.full(len(time), np.nan)
