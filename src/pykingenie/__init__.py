@@ -1,6 +1,7 @@
 """Public API for surface- and solution-based kinetic analysis."""
 
 from .main              import KineticsAnalyzer
+from .surface_uncertainty import loo_applicable
 from .qc                import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
 from .fitter_solution   import KineticsFitterSolution
 from .fitter_surface    import KineticsFitter
