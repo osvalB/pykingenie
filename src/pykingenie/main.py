@@ -1956,12 +1956,14 @@ class KineticsAnalyzer(SurfaceResults):
         reasons and the bound factors attempted during profiling.
         """
         options = dict(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=fit_ktr)
-        for name, kf in self.fittings.items():
-            if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
-                self._surface_attempt(name, kf, "rss", legacy=True, **options)
-            else:
-                kf.calculate_ci95(**options)
-        self._refresh_after_batch()
+        try:
+            for name, kf in self.fittings.items():
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    self._surface_attempt(name, kf, "rss", legacy=True, **options)
+                else:
+                    kf.calculate_ci95(**options)
+        finally:
+            self._refresh_after_batch()
         return None
 
     def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):

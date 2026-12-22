@@ -108,3 +108,27 @@ def test_single_curve_and_skips_have_no_snapshot():
     assert analyzer.calculate_surface_uncertainty("loo")["datasets"]["sample"]["status"] == "not_applicable"
     assert not analyzer.get_surface_uncertainty("loo")
     assert analyzer.calculate_surface_uncertainty("rss")["datasets"]["sample"]["snapshot_id"] == 1
+
+
+def test_legacy_rss_exception_records_retry_and_refreshes_table(fitted):
+    fitted.calculate_surface_uncertainty("rss")
+    fitted.get_fitting_results()
+    fit = fitted.fittings["A"]
+    with patch.object(fit, "calculate_ci95", side_effect=ValueError("profile failed")):
+        with patch.object(fitted, "_refresh_kinetic_table", wraps=fitted._refresh_kinetic_table) as refresh:
+            with pytest.raises(ValueError, match="profile failed"):
+                fitted.calculate_asymmetric_error()
+        refresh.assert_called_once()
+    row = fitted.get_surface_uncertainty("rss")["A"]
+    failed = row["snapshots"][-1]
+    assert failed["status"] == "failed" and failed["retained_snapshot_id"] == 1
+    assert failed["reason"] == "profile failed" and "_exception" not in failed
+    assert not row["intervals"].empty
+
+
+def test_absent_uncertainty_assessment_is_explained(fitted, monkeypatch):
+    monkeypatch.setattr(KineticsAnalyzer, "classify_posterror_qc", lambda self: {})
+    record = fitted.calculate_surface_uncertainty("loo")["datasets"]["A"]
+    assert record["status"] == "completed"
+    assert record["posterror"]["flag"] == "not_evaluated"
+    assert record["posterror"]["reasons"] == ["Uncertainty QC returned no assessment."]

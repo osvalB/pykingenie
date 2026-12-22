@@ -284,9 +284,12 @@ class SurfaceResults:
         if outcome is None:
             outcome = calculate_attempt(fit, method, propagate=legacy and method == "rss", **options)
             fit.save_fit_result()
+        error = outcome.pop("_exception", None)
         quality = assess_uncertainty(self._surface_selection([name]), name)
         if submission and submission.key == fit.active_fit_result:
             record_attempt(submission, method, outcome, quality, _settings(self, "posterror"))
+        if error is not None:
+            raise error
         return {**outcome, "posterror": quality}
 
     def calculate_surface_uncertainty(self, method, *, datasets=None):
