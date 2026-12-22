@@ -9,7 +9,7 @@ interruptions in a linked series.
 
    analysis.merge_ligand_conc_df()
    rows = analysis.combined_ligand_conc_df.copy()
-   prepared = analysis.prepare_surface_fittings(rows, trim_time=0)
+   prepared = analysis.prepare_surface_fittings(rows)
    print(prepared["conversions"], prepared["prefit"])
    name = prepared["generated"][0]
 
@@ -88,30 +88,50 @@ Omit the argument for uncorrected traces.
 Export and reimport
 -------------------
 
+Write one raw CSV per fitting dataset. Use the same fitting call on the
+reloaded observations to reproduce a default analysis.
+
 .. code-block:: python
 
-   from pykingenie import surface_csv_tables, write_surface_csv, read_surface_fitter
+   from pykingenie import KineticsAnalyzer, write_surface_csv, read_surface_fitter
 
-   fit = analysis.fittings[name]
-   records = surface_csv_tables(fit, "raw")
-   for index, record in enumerate(records, start=1):
-       print(record["traces"], record["warnings"])
-       path = f"series-{index}.csv"
-       write_surface_csv(record["table"], path)
-       restored = read_surface_fitter(path, restore_options=True)
-       restored.get_steady_state()
+   write_surface_csv(analysis.fittings[name], "sample.csv")
+   repeat = KineticsAnalyzer()
+   repeat.add_fitting(read_surface_fitter("sample.csv"), name)
+   repeat.submit_kinetics_fitting()
 
-For fitted curves, take the fitter from the kinetic results view and choose
-``"fitted"``. Both phases must be present. Independent injections share a
-file. Each uninterrupted linked series has its own file, with one-based
-source trace numbers. The standard ``KinGenieCsv`` reader can load these
-files and ignores the optional ``KineticsFitter_options`` cell.
+To inspect or edit the sample table first, use the standard loader instead.
 
-``read_surface_fitter`` reads exported files in trace order, using
-``Smax_ID`` for capacity groups. With ``restore_options=True`` it also
-validates and restores trimming, phase timing and restart flags. This includes
-single cycles identified by the acquisition clock alone and independent
-injections with a fitted initial state. Restart indices refer to local,
-zero-based positions in each file. A restart allows the next fit to
-estimate the starting occupancy. The CSV contains no discarded injections,
-fitted occupancies, parameter archive or QC history.
+.. code-block:: python
+
+   repeat = KineticsAnalyzer()
+   repeat.load("sample.csv")
+   repeat.merge_ligand_conc_df()
+   repeat.generate_fittings(repeat.combined_ligand_conc_df)
+   repeat.submit_kinetics_fitting()
+
+Both paths keep the original trace order, capacity groups, dose units (µM),
+phase clocks, trimming, restart positions and dissociation references for QC.
+The observations already include any preprocessing applied before export.
+Do not repeat alignment or reference subtraction. A restart tells the fitter
+to estimate the starting occupancy again. No omitted readings, fitted
+parameters or QC history are required to repeat a default fit. If the
+original analysis used a different model, solver options or QC thresholds,
+supply those settings again.
+
+A single CSV can contain independent traces and several linked series that
+share kinetic parameters. ``Trace`` numbers the curves and ``Smax_ID`` identifies
+capacity groups. For one uninterrupted linked series, ``Cycle`` numbers its
+injections. In joint exports, ``Cycle_ID`` identifies each series and is blank
+for independent traces. Keep the first-row ``KineticsFitter_options`` cell
+when transferring the file. The readers validate it automatically.
+
+To ignore optional fit metadata explicitly, use
+``read_surface_fitter(path, restore_options=False)``. With the analyzer,
+``generate_fittings(rows, trim_time=0)`` overrides the saved trim.
+For readers that need one series per file, use
+``surface_csv_tables(fit, split_series=True)`` and write each record's
+``table`` separately. Fitting these pieces independently can change the shared
+parameter estimates. For plots of predictions, use
+``surface_csv_tables(fit, "fitted")``. Both export modes require association
+and dissociation data for every trace.

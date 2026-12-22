@@ -1,4 +1,4 @@
-"""Public exports work with both the existing importer and the opt-in timing reader."""
+"""Public exports work with both the existing importer and the default timing reader."""
 
 from io import StringIO
 import json
@@ -56,7 +56,7 @@ def test_independent_repeated_doses_with_interleaved_capacity_groups():
     fit.association_delays = (.5, .3, 0., 0.)
     fit.time_assoc_lst[0] = np.arange(201, dtype=np.float32) / 7
     record, = surface_csv_tables(fit)
-    restored = reload(record["table"], restore_options=True)
+    restored = reload(record["table"])
     assert restored.cycle_id is None
     assert restored.smax_id == fit.smax_id
     assert restored.lig_conc_lst == fit.lig_conc_lst
@@ -79,13 +79,13 @@ def test_linked_carterra_timing_and_restarts(tmp_path, omit):
         rows.loc[rows.index[omit], "Select"] = False
     panel.generate_fittings(rows, trim_time=.25)
     fit, = panel.fittings.values()
-    files = surface_csv_tables(fit)
+    files = surface_csv_tables(fit, split_series=True)
     assert [r["traces"] for r in files] == {None: [[1, 2, 3]], 0: [[1, 2]], 1: [[1], [2]]}[omit]
     for record in files:
         first = record["traces"][0] - 1
-        plain = reload(record["table"])
+        plain = reload(record["table"], restore_options=False)
         assert not plain.initial_state_traces and not plain.trim_time
-        restored = reload(record["table"], restore_options=True)
+        restored = reload(record["table"])
         assert restored.trim_time == .25
         assert restored.cycle_id == (0,) * len(record["traces"])
         assert restored.lig_conc_lst == [fit.lig_conc_lst[i-1] for i in record["traces"]]
@@ -102,20 +102,21 @@ def test_linked_carterra_timing_and_restarts(tmp_path, omit):
 
 
 @pytest.mark.parametrize("options", [
-    {"smax_id": [1] * 4}, {"initial_state_traces": [4]}, {"trim_time": -1},
+    {"smax_id": [1] * 4}, {"dissociation_baselines": [None]},
+    {"dissociation_baselines": [[0, 1]] * 4}, {"initial_state_traces": [4]}, {"trim_time": -1},
     {"initial_state_traces": [False]}, {"initial_state_traces": [0, 0]},
     {"is_single_cycle": "false"}, {"cycle_id": [1, 1, 1, 1]},
     {"association_delays": [1.]}, {"association_delays": [True] * 4},
     {"phase_switches": [[1, 0]] * 4}, {"cycle_transitions": [None, [0, 1], None, None]},
     {"phase_switches": [[np.nan, 0]] * 4}, "bad JSON",
 ])
-def test_options_are_opt_in_and_validated(options):
+def test_options_are_validated_by_default(options):
     table = surface_csv_tables(sample())[0]["table"]
     table["KineticsFitter_options"] = ""
     table.at[0, "KineticsFitter_options"] = options if isinstance(options, str) else json.dumps(options)
-    assert reload(table).trim_time == 0
+    assert reload(table, restore_options=False).trim_time == 0
     with pytest.raises(ValueError):
-        reload(table, restore_options=True)
+        reload(table)
 
 
 def test_partial_predictions_and_invalid_doses_cannot_be_exported():
@@ -137,11 +138,11 @@ def test_mixed_series_keep_membership_and_recorded_gaps():
     fit.time_assoc_lst[2] = fit.time_assoc_lst[2] + 401
     fit.time_disso_lst[2] = fit.time_disso_lst[2] + 401
     fit.cycle_transitions = (None, None, (.4, .6), None)
-    independent, linked = surface_csv_tables(fit)
+    independent, linked = surface_csv_tables(fit, split_series=True)
     assert independent["traces"] == [1, 4]
     assert linked["traces"] == [2, 3]
     assert "Smax_ID" in linked["warnings"][0]
-    recovered = reload(linked["table"], restore_options=True)
+    recovered = reload(linked["table"])
     assert recovered.smax_id == [0, 1]
     assert recovered.cycle_transitions == (None, (.4, .6))
     assert recovered.cycle_id == (0, 0)
@@ -149,10 +150,10 @@ def test_mixed_series_keep_membership_and_recorded_gaps():
         table = linked["table"].copy()
         table.at[0, "KineticsFitter_options"] = json.dumps({"cycle_transitions": [pair, None]})
         with pytest.raises(ValueError, match="cycle_transitions"):
-            reload(table, restore_options=True)
+            reload(table)
 
 
-def test_legacy_timed_cycle_preserves_prefit_qc_and_association_parameters():
+def test_legacy_timed_cycle_preserves_prefit_qc_and_association_parameters(tmp_path):
     from pykingenie import KineticsFitter
     from .test_association_identifiability import series
 
@@ -160,17 +161,20 @@ def test_legacy_timed_cycle_preserves_prefit_qc_and_association_parameters():
     data = series(doses, linked=True, gap=24.)
     original = KineticsFitter(data.time_assoc_lst, data.assoc_lst, doses, data.time_disso_lst,
                               data.disso_lst, is_single_cycle=True)
-    record, = surface_csv_tables(original)
-    restored = reload(record["table"], restore_options=True)
-    assert restored.is_single_cycle and restored.cycle_id is None
-    for fit in (original, restored):
+    path = tmp_path / "timed.csv"
+    write_surface_csv(original, path)
+    readers = [read_surface_fitter(path), analyzer_reload(path).fittings["simulation"]]
+    for fit in [original, *readers]:
+        assert fit.is_single_cycle and fit.cycle_id is None
         fit.get_steady_state()
         panel = KineticsAnalyzer()
         panel.add_fitting(fit, "cycle")
         assert "steady_state_blocked" in panel.classify_fittings()["cycle"]["flags"]
         fit.fit_one_site_association(shared_smax=True)
-    np.testing.assert_allclose(restored.params, original.params, rtol=1e-6)
-    np.testing.assert_allclose(restored.signal_assoc_fit, original.signal_assoc_fit)
+    for restored in readers:
+        np.testing.assert_array_equal(restored.params, original.params)
+        np.testing.assert_array_equal(restored.signal_assoc_fit, original.signal_assoc_fit)
+    assert not read_surface_fitter(path, restore_options=False).is_single_cycle
 
 
 @pytest.mark.parametrize("starts", [[0], [1], [0, 2]])
@@ -179,7 +183,7 @@ def test_independent_restarts_survive_round_trip(starts):
 
     original = series([.1, .3, .6, 1.2], initial_state_traces=starts)
     record, = surface_csv_tables(original)
-    restored = reload(record["table"], restore_options=True)
+    restored = reload(record["table"])
     assert restored.initial_state_traces == tuple(starts)
     assert restored.cycle_id == original.cycle_id
     assert any("starting occupancy" in warning for warning in record["warnings"])
@@ -190,7 +194,7 @@ def test_explicit_independent_ids_keep_the_recorded_acquisition_mode():
     fit.is_single_cycle = True
     fit.cycle_id = (None,) * len(fit.assoc_lst)
     record, = surface_csv_tables(fit)
-    restored = reload(record["table"], restore_options=True)
+    restored = reload(record["table"])
     assert restored.is_single_cycle
     assert restored.cycle_id == fit.cycle_id
 
@@ -199,18 +203,18 @@ def test_mixed_series_remap_independent_restart_indices():
     fit = sample()
     fit.cycle_id = (None, "same", "same", None)
     fit.initial_state_traces = (3,)
-    independent, linked = surface_csv_tables(fit)
-    assert reload(independent["table"], restore_options=True).initial_state_traces == (1,)
-    assert not reload(linked["table"], restore_options=True).initial_state_traces
+    independent, linked = surface_csv_tables(fit, split_series=True)
+    assert reload(independent["table"]).initial_state_traces == (1,)
+    assert not reload(linked["table"]).initial_state_traces
 
 
 def test_metadata_must_appear_only_on_first_row():
     table = surface_csv_tables(sample())[0]["table"]
     table["KineticsFitter_options"] = ""
-    assert reload(table, restore_options=True).trim_time == 0
+    assert reload(table).trim_time == 0
     table.at[1, "KineticsFitter_options"] = "{}"
     with pytest.raises(ValueError, match="first row"):
-        reload(table, restore_options=True)
+        reload(table)
 
 
 def test_reject_incomplete_or_reordered_traces():
@@ -222,3 +226,164 @@ def test_reject_incomplete_or_reordered_traces():
     table["Cycle"] = 2
     with pytest.raises(ValueError, match="cycle order"):
         reload(table)
+
+
+def analyzer_reload(path):
+    panel = KineticsAnalyzer()
+    panel.load(path)
+    panel.merge_ligand_conc_df()
+    panel.generate_fittings(panel.combined_ligand_conc_df)
+    return panel
+
+
+def assert_same_inputs(before, after):
+    for field in ("lig_conc_lst", "smax_id", "initial_state_traces", "trim_time",
+                  "is_single_cycle", "phase_switches", "association_delays",
+                  "cycle_transitions", "dissociation_baselines"):
+        assert getattr(after, field) == getattr(before, field), field
+    for field in ("time_assoc_lst", "time_disso_lst", "assoc_lst", "disso_lst"):
+        for expected, actual in zip(getattr(before, field), getattr(after, field), strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("omit", [None, 0, 1])
+def test_one_default_file_recovers_joint_fit_and_qc(tmp_path, omit):
+    from .test_joint_sck_replicates import _experiment
+
+    source = _experiment(tmp_path, "one_to_one", sparse=True, late_start=True)
+    rows = source.combined_ligand_conc_df.copy()
+    if omit is not None:
+        rows.at[omit, "Select"] = False
+    source.generate_fittings(rows, trim_time=.25)
+    original = source.fittings["sample"]
+    expected = source.classify_fittings()["sample"]
+    assert source.submit_kinetics_fitting()[0] == [original]
+    path = tmp_path / "joint.csv"
+    write_surface_csv(original, path)
+    record, = surface_csv_tables(original)
+    assert record["traces"] == list(range(1, len(original.assoc_lst) + 1))
+
+    loaded = analyzer_reload(path)
+    direct = KineticsAnalyzer()
+    direct.add_fitting(read_surface_fitter(path), "simulation")
+    for panel in (direct, loaded):
+        fit = panel.fittings["simulation"]
+        assert_same_inputs(original, fit)
+        assert fit.cycle_id == original.cycle_id
+        verdict = panel.classify_fittings()["simulation"]
+        for field in ("flags", "excluded_curves", "reasons"):
+            assert verdict[field] == expected[field]
+        assert panel.submit_kinetics_fitting()[0] == [fit]
+        np.testing.assert_array_equal(fit.params, original.params)
+        assert panel.postfit_qc_results["simulation"]["flag"] == source.postfit_qc_results["sample"]["flag"]
+        for field in ("signal_assoc_fit", "signal_disso_fit"):
+            for actual, reference in zip(getattr(fit, field), getattr(original, field), strict=True):
+                np.testing.assert_array_equal(actual, reference)
+
+    loaded.prepare_surface_fittings(loaded.combined_ligand_conc_df, trim_time=0)
+    assert loaded.fittings["simulation"].trim_time == 0
+
+
+def test_reselection_after_reload_restarts_at_new_gap(tmp_path):
+    from .test_joint_sck_replicates import _experiment
+
+    source = _experiment(tmp_path, "one_to_one", sparse=True)
+    source.generate_fittings(source.combined_ligand_conc_df)
+    path = tmp_path / "joint.csv"
+    write_surface_csv(source.fittings["sample"], path)
+    loaded = analyzer_reload(path)
+    for panel in (source, loaded):
+        rows = panel.combined_ligand_conc_df.copy()
+        rows.at[1, "Select"] = False
+        panel.prepare_surface_fittings(rows)
+    assert_same_inputs(source.fittings["sample"], loaded.fittings["simulation"])
+
+
+def test_default_mixed_series_preserve_order_and_qc_references(tmp_path):
+    fit = sample()
+    fit.smax_id = [0, 1, 0, 1]
+    fit.cycle_id = (None, "series", "series", None)
+    fit.is_single_cycle = True
+    fit.time_assoc_lst[2] = fit.time_assoc_lst[2] + 401
+    fit.time_disso_lst[2] = fit.time_disso_lst[2] + 401
+    fit.cycle_transitions = (None, None, (.4, .6), None)
+    fit.initial_state_traces = (3,)
+    fit.dissociation_baselines = [(0., False), None, (3.2, True), None]
+    path = tmp_path / "mixed.csv"
+    write_surface_csv(fit, path)
+    for result in (read_surface_fitter(path), analyzer_reload(path).fittings["simulation"]):
+        assert_same_inputs(fit, result)
+        assert result.cycle_id == (None, 0, 0, None)
+
+
+def test_combined_cycle_ids_must_be_unambiguous():
+    fit = sample()
+    fit.cycle_id = (1, 1, 2, 2)
+    table = surface_csv_tables(fit)[0]["table"]
+    table["Cycle"] = 1
+    with pytest.raises(ValueError, match="either Cycle or Cycle_ID"):
+        reload(table)
+    del table["Cycle"]
+    table.at[1, "Cycle_ID"] = 2
+    with pytest.raises(ValueError, match="one Cycle_ID"):
+        reload(table)
+
+
+def test_invalid_options_fail_in_both_readers(tmp_path):
+    path = tmp_path / "bad.csv"
+    table = surface_csv_tables(sample())[0]["table"]
+    table["KineticsFitter_options"] = ""
+    table.at[0, "KineticsFitter_options"] = '{"trim_time": -3}'
+    write_surface_csv(table, path)
+    previous = sample()
+    previous.trim_time = .5
+    good = tmp_path / "good.csv"
+    write_surface_csv(previous, good)
+    analyzer = analyzer_reload(good)
+    experiment, = analyzer.experiments.values()
+    for reader in (read_surface_fitter, KineticsAnalyzer().load, experiment.read_csv):
+        with pytest.raises(ValueError, match="trim_time"):
+            reader(path)
+    analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
+    assert analyzer.fittings["simulation"].trim_time == .5
+    assert read_surface_fitter(path, restore_options=False).trim_time == 0
+
+
+def test_default_reanalysis_reproduces_uncertainty_and_steady_state(tmp_path):
+    import pandas as pd
+
+    fit = sample()
+    rng = np.random.default_rng(10)
+    fit.assoc_lst = [a + rng.normal(0., .1, len(a)) for a in fit.assoc_lst]
+    panel = KineticsAnalyzer()
+    panel.add_fitting(fit, "simulation")
+    path = tmp_path / "sample.csv"
+    write_surface_csv(fit, path)
+    restored = analyzer_reload(path)
+    for analysis in (panel, restored):
+        analysis.submit_kinetics_fitting()
+        for method in ("loo", "rss"):
+            result = analysis.calculate_surface_uncertainty(method)["datasets"]["simulation"]
+            assert result["status"] == "completed"
+    other = restored.fittings["simulation"]
+    np.testing.assert_array_equal(other.params, fit.params)
+    for field in ("df_fit_loo", "df_fit_ci95_details"):
+        pd.testing.assert_frame_equal(getattr(other, field), getattr(fit, field), check_exact=True)
+    for analysis in (panel, restored):
+        analysis.submit_steady_state_fitting()
+    assert fit.fit_params_ss is not None
+    np.testing.assert_array_equal(other.params, fit.params)
+    np.testing.assert_array_equal(other.signal_ss_fit, fit.signal_ss_fit)
+
+
+def test_explicit_cycle_edits_override_exported_linkage(tmp_path):
+    from .test_association_identifiability import series
+
+    path = tmp_path / "linked.csv"
+    fit = series([.1, .3, .6], linked=True)
+    write_surface_csv(fit, path)
+    loaded = analyzer_reload(path)
+    rows = loaded.combined_ligand_conc_df.copy()
+    rows["Cycle_ID"] = [1, 2, 2]
+    loaded.generate_fittings(rows)
+    assert loaded.fittings["simulation"].cycle_id == (0, 1, 1)

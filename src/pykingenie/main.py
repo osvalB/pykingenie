@@ -160,6 +160,9 @@ def _rmse_decision(config, scored, flagged, units):
     return 'pass', None
 
 
+_DEFAULT_TRIM = object()
+
+
 class KineticsAnalyzer(SurfaceResults):
     """Coordinate experiment storage, fitting, and result access."""
 
@@ -719,7 +722,7 @@ class KineticsAnalyzer(SurfaceResults):
             if name in retained
         }
 
-    def generate_fittings(self, df, trim_time=0, *, append=False):
+    def generate_fittings(self, df, trim_time=_DEFAULT_TRIM, *, append=False):
         """
         Generate fitting objects for surface-based experiments from a DataFrame.
 
@@ -741,7 +744,8 @@ class KineticsAnalyzer(SurfaceResults):
             second of each step, where SPR curves show the bulk refractive index
             spike. The points are kept and plotted, and the models still start
             at the beginning of each step, so the fitted rates are not shifted.
-            Default is 0 (every point is fitted).
+            Defaults to the saved trim for PyKinGenie exports and 0 otherwise.
+            Pass 0 explicitly to fit every point.
         append : bool, optional
             By default, replace all stored surface fittings with this selection.
             An empty selection clears them. Pass True to keep fittings for other
@@ -761,13 +765,14 @@ class KineticsAnalyzer(SurfaceResults):
             If trim_time is invalid, injection metadata is ambiguous or a cycle combines
             overlapping injections from different sensors.
         """
-        validate_trim_time(trim_time)
+        if trim_time is not _DEFAULT_TRIM:
+            validate_trim_time(trim_time)
         rows = prepare_sample_rows(self, df, allow_empty=True)
         generated, messages = self._build_surface_fittings(rows, trim_time)
         self._set_surface_fittings(generated, append=append)
         return messages
 
-    def prepare_surface_fittings(self, samples, trim_time=0, *, datasets=None, preview=True,
+    def prepare_surface_fittings(self, samples, trim_time=_DEFAULT_TRIM, *, datasets=None, preview=True,
                                  steady_state_model="one_to_one", fit_sigma=False,
                                  require_both_phases=False):
         """Validate records or a DataFrame and publish the new fitters atomically.
@@ -779,7 +784,8 @@ class KineticsAnalyzer(SurfaceResults):
         The returned mapping includes generated and retained names, eligibility
         and per-sample unit conversions. Input rows are never modified.
         """
-        validate_trim_time(trim_time)
+        if trim_time is not _DEFAULT_TRIM:
+            validate_trim_time(trim_time)
         conversions = Counter()
         rows = prepare_sample_rows(self, samples, datasets, conversions=conversions,
                                    require_both_phases=require_both_phases)
@@ -870,6 +876,27 @@ class KineticsAnalyzer(SurfaceResults):
 
         # Build the whole selection before changing the active fittings.
         generated = {}
+
+        def store_fitter(unq, sample_rows, ids, **options):
+            """Build from the current observations, either with saved or inferred timing."""
+            if trim_time is not _DEFAULT_TRIM:
+                options["trim_time"] = trim_time
+            fit = KineticsFitter(
+                time_assoc_lst=[time_assoc_all[i] for i in ids],
+                association_signal_lst=[assoc_all[i] for i in ids],
+                lig_conc_lst=sample_rows.loc[ids, 'Concentration_micromolar'].tolist(),
+                time_diss_lst=[time_diss_all[i] for i in ids],
+                dissociation_signal_lst=[diss_all[i] for i in ids],
+                smax_id=sample_rows.loc[ids, 'Smax_ID'].tolist(),
+                name_lst=[f"{unq}_id_{smax}" for smax in sample_rows.loc[ids, 'Smax_ID'].unique()],
+                **options,
+            )
+
+            fit.get_steady_state()
+            # Validated rows include omitted injections that determine restarts.
+            fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
+            generated[unq] = fit
+
         for unq in unique_sample:
 
             sample_rows = df[df['SampleID'] == unq]
@@ -880,6 +907,17 @@ class KineticsAnalyzer(SurfaceResults):
                 continue
 
             messages.append("Creating a new fitting object for sample: " + unq)
+            # An export already has an acquisition order, including overlapping
+            # clocks and interleaved capacity groups. Do not infer it from time.
+            source = self.experiments[selected.Experiment.iloc[0]]
+            restore = getattr(source, "_export_selection", None)
+            if restore is not None and selected.Experiment.nunique() == 1:
+                restored = restore(selected)
+                if restored is not None:
+                    ids, options = restored
+                    store_fitter(unq, sample_rows, ids, **options)
+                    continue
+
             ids = [row for smax in unq_smax_id
                    for row in selected.index[selected['Smax_ID'] == smax]]
             cycle_indices = {}
@@ -968,17 +1006,10 @@ class KineticsAnalyzer(SurfaceResults):
                 empty = starts_cycle and index not in initial_state_traces
                 association_delays.append(association_delays_all[row] if empty else 0.0)
             phase_switches = [phase_switch_all[i] for i in ids]
-            fit = KineticsFitter(
-                time_assoc_lst=time_assoc_lst,
-                association_signal_lst=[assoc_all[i] for i in ids],
-                lig_conc_lst=selected.loc[ids, 'Concentration_micromolar'].tolist(),
-                time_diss_lst=[time_diss_all[i] for i in ids],
-                dissociation_signal_lst=[diss_all[i] for i in ids],
-                smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
-                name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
+            store_fitter(
+                unq, sample_rows, ids,
                 is_single_cycle=(cycle_id is not None or any(phase_origin(t) > 1 for t in time_assoc_lst)
                                  or len(time_assoc_lst) == 1),
-                trim_time=trim_time,
                 dissociation_baselines=[baseline_all[i] for i in ids],
                 cycle_id=cycle_id,
                 initial_state_traces=initial_state_traces,
@@ -986,11 +1017,6 @@ class KineticsAnalyzer(SurfaceResults):
                 phase_switches=phase_switches if any(phase_switches) else None,
                 association_delays=association_delays if any(association_delays) else None,
             )
-
-            fit.get_steady_state()
-            # Validated rows include omitted injections that determine restarts.
-            fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
-            generated[unq] = fit
 
         return generated, messages
 
