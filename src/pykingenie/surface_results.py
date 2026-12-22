@@ -72,7 +72,10 @@ class SurfaceResults:
                 status, reasons = "blocked", [blocked[name]]
             else:
                 status, reasons = "converged", []
-            key = fit.save_fit_result() if status == "converged" else None
+            # Custom fitting backends may complete without creating a native archive.
+            key = fit.active_fit_result if status == "converged" else None
+            if key is not None:
+                fit.save_fit_result()
             settings = deepcopy(options)
             if kind == "kinetics":
                 settings["trim_time"] = fit.trim_time
