@@ -15,6 +15,79 @@ def validate_trim_time(value):
         raise ValueError("trim_time must be finite and nonnegative (zero or positive seconds).")
 
 
+def available_sample_id(base, used):
+    """Number inferred names without changing any declared sample IDs."""
+    candidate, number = base, 2
+    while candidate in used:
+        candidate = f"{base} ({number})"
+        number += 1
+    return candidate
+
+
+def allocate_sample_ids(pending, reserved):
+    """Assign temporary IDs in load order, keeping all declared names free."""
+    used = set(reserved)
+    assigned = {}
+    for key, base in pending.items():
+        assigned[key] = available_sample_id(base, used)
+        used.add(assigned[key])
+    return assigned
+
+
+def inferred_sample_ids(experiments):
+    """Return (assigned ID, original base) by experiment for unnamed CSVs."""
+    pending = {}
+    for name, exp in experiments.items():
+        default = getattr(exp, "_implicit_sample", None)
+        if default and exp.ligand_conc_df["SampleID"].eq(default[0]).all():
+            pending[name] = default[0] if len(experiments) == 1 else default[1]
+    if not pending:
+        return {}
+    used = {sample for name, exp in experiments.items()
+            if name not in pending and getattr(exp, "ligand_conc_df", None) is not None
+            for sample in exp.ligand_conc_df["SampleID"].unique()}
+    assigned = allocate_sample_ids(pending, used)
+    return {name: (assigned[name], base) for name, base in pending.items()}
+
+
+def combine_surface_selections(sample, parts, *, use_saved_trim):
+    """Join restored trace blocks without linking injections across files."""
+    ids, starts, cycles = [], [], []
+    options = {}
+    trims = {part["trim_time"] for _, part in parts if "trim_time" in part}
+    if use_saved_trim and trims:
+        if len(trims) > 1:
+            raise ValueError(
+                f"Sample {sample!r} has conflicting saved trim_time values {sorted(trims)}. "
+                "Specify a shared trim_time or assign separate SampleIDs."
+            )
+        options["trim_time"] = trims.pop()
+
+    next_cycle = 0
+    for rows, part in parts:
+        offset = len(ids)
+        starts.extend(offset + i for i in part["initial_state_traces"])
+        ids.extend(rows)
+        local = part.get("cycle_id")
+        if local is None:
+            cycles.extend([None] * len(rows))
+        else:
+            distinct = dict.fromkeys(c for c in local if c is not None)
+            numbers = {c: i for i, c in enumerate(distinct, next_cycle)}
+            cycles.extend(numbers.get(c) for c in local)
+            next_cycle += len(numbers)
+    if any(part.get("cycle_id") is not None for _, part in parts):
+        options["cycle_id"] = cycles
+    options["is_single_cycle"] = any(part["is_single_cycle"] for _, part in parts)
+    options["initial_state_traces"] = starts
+    for field, default in (("cycle_transitions", None), ("association_delays", 0.0),
+                           ("phase_switches", None), ("dissociation_baselines", None)):
+        if any(part.get(field) is not None for _, part in parts):
+            options[field] = [value for rows, part in parts
+                              for value in (part.get(field) or [default] * len(rows))]
+    return ids, options
+
+
 _DOSE_COLUMN = "[Analyte] (μM)"
 _TO_MICROMOLAR = {
     "M": 1_000_000,

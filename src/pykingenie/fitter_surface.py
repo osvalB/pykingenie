@@ -656,6 +656,13 @@ class KineticsFitter(KineticsFitterGeneral):
     _fit_context_attributes = KineticsFitterGeneral._fit_context_attributes + (
         '_kd_ss_at_bound', '_seed_fingerprint', '_steady_state_seed', '_manual_smax_factor',
     )
+    #: Sample identifier for the whole dataset, independent of the group
+    #: labels in ``names``. Set by the analyzer or the surface CSV reader.
+    sample_id = None
+    # A filename or legacy placeholder is local to this import.
+    _inferred_sample_id = None
+    # Keep the original stem when a later explicit ID requires renumbering.
+    _sample_id_base = None
     cycle_id = None
     initial_state_traces = ()
     cycle_transitions = None

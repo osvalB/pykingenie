@@ -8,7 +8,7 @@ from .fitter_surface    import KineticsFitter
 from .octet             import OctetExperiment
 from .gator             import GatorExperiment
 from .kingenie_solution import KinGenieCsvSolution
-from .kingenie_surface  import KinGenieCsv
+from .kingenie_surface  import KinGenieCsv, surface_csv_tables, write_surface_csv, read_surface_fitter
 from .surface_csv       import SurfaceCsvExperiment
 from .biacore           import BiacoreExperiment
 from .spr_text          import SprTextExperiment
