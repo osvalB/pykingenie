@@ -130,7 +130,10 @@ def test_fit_recovers_parameters():
     _assert_recovered(fitter)
     assert np.isclose(fitter.Smax[0], TRUTH['Rmax'], rtol=0.02)
     assert fitter.low_bounds[4] == pytest.approx(fitter.p0[4] / 10)
-    assert fitter.Kd_app == pytest.approx(0.2, rel=0.05)
+    assert fitter.Kd_app == fitter.get_apparent_Kd() == fitter.Kd1 / 2
+    assert fitter.Kd_app == pytest.approx(1.0, rel=0.02)
+    assert isinstance(fitter.Kd_app_surface, float)
+    assert fitter.Kd_app_surface == pytest.approx(0.2, rel=0.05)
 
     df = fitter.fit_params_kinetics
     for col in ['Kd1 [µM]', 'k_off1 [1/s]', 'k_a2 [1/(signal·s)]', 'k_d2 [1/s]', 'Rmax',
@@ -147,14 +150,20 @@ def test_fit_recovers_parameters():
     assert 'bivalent_analyte_association_and_dissociation' in fitter.fit_results
 
 
-def test_restore_and_clear_second_arm_rates_across_models():
+def test_restore_and_clear_bivalent_outputs_across_models():
     fitter = _fitter(noise=0.05, rmax_values=[32.0, 38.0, 42.0, 48.0])
     fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=True, **COARSE_GRID)
     model = fitter.active_fit_result
     shared = fitter.params[2:4].copy()
+    shared_kd = fitter.Kd1 / 2
+    shared_surface = fitter.Kd_app_surface
+    fitter.save_fit_result('shared')
     fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, **COARSE_GRID)
     local = fitter.params[2:4].copy()
     assert not np.allclose(shared, local)
+    assert fitter.get_apparent_Kd('shared') == shared_kd
+    assert fitter.get_apparent_Kd(model) == fitter.Kd1 / 2
+    assert fitter.compare_saved_fits('shared').iloc[0]['Kd_app_surface'] == shared_surface
 
     def check_restored_rates(shared_smax, expected):
         fitter.restore_fit_result(model, shared_smax=shared_smax)
@@ -164,11 +173,21 @@ def test_restore_and_clear_second_arm_rates_across_models():
         assert (fitter.fit_params_kinetics['k_d2 [1/s]'] == fitter.k_d2).all()
 
     check_restored_rates(True, shared)
+    assert fitter.Kd_app == shared_kd
+    assert fitter.Kd_app_surface == shared_surface
     fitter.fit_one_site_assoc_and_disso()
     assert not hasattr(fitter, 'k_a2') and not hasattr(fitter, 'k_d2')
+    assert fitter.Kd_app == fitter.Kd
+    assert fitter.Kd_app_surface is None
+    comparison = fitter.compare_saved_fits(['shared', fitter.active_fit_result], sort_by='BIC')
+    assert comparison.loc['shared', 'Kd_app'] == shared_kd
+    assert comparison.loc['shared', 'Kd_app_surface'] == shared_surface
+    assert pd.isna(comparison.loc[fitter.active_fit_result, 'Kd_app_surface'])
     check_restored_rates(False, local)
+    np.testing.assert_allclose(fitter.Kd_app_surface, fitter.Kd1 / (2 + fitter.Smax * local[0] / local[1]))
     fitter.clear_fittings()
     assert not hasattr(fitter, 'k_a2') and not hasattr(fitter, 'k_d2')
+    assert fitter.Kd_app is fitter.Kd_app_surface is None
 
 
 def test_fit_strong_avidity():
@@ -185,21 +204,25 @@ def test_fit_rmax_per_curve_and_t0():
     fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, fixed_t0=False, **COARSE_GRID)
     _assert_recovered(fitter)
     np.testing.assert_allclose(fitter.Smax, rmax_values, rtol=0.02)
+    assert isinstance(fitter.Kd_app, float)
+    assert fitter.Kd_app == fitter.get_apparent_Kd(midpoint='proteins') == fitter.Kd1 / 2
     # At each midpoint AL + 2 AL2 occupies half the surface at equilibrium.
-    for conc, rmax in zip(fitter.Kd_app, fitter.Smax, strict=True):
+    for conc, rmax in zip(fitter.Kd_app_surface, fitter.Smax, strict=True):
         al = conc * rmax / fitter.Kd1
         al2 = (rmax / 2 - al) / 2
         rates = ode_bivalent_analyte(0, [al, al2], fitter.k_off1 / fitter.Kd1,
                                      fitter.k_off1, fitter.k_a2, fitter.k_d2, conc, rmax)
         np.testing.assert_allclose(rates, 0, atol=1e-12)
-    saved = fitter.Kd_app.copy()
-    compared = fitter.compare_saved_fits()['Kd_app'].iloc[0]
+    saved = fitter.Kd_app_surface.copy()
+    comparison = fitter.compare_saved_fits()
+    assert comparison['Kd_app'].iloc[0] == fitter.Kd_app
+    compared = comparison['Kd_app_surface'].iloc[0]
     np.testing.assert_array_equal(compared, saved)
     compared[0] = -1
-    np.testing.assert_array_equal(fitter.compare_saved_fits()['Kd_app'].iloc[0], saved)
-    fitter.Kd_app[0] = -1
+    np.testing.assert_array_equal(fitter.compare_saved_fits()['Kd_app_surface'].iloc[0], saved)
+    fitter.Kd_app_surface[0] = -1
     fitter.restore_fit_result(fitter.active_fit_result)
-    np.testing.assert_array_equal(fitter.Kd_app, saved)
+    np.testing.assert_array_equal(fitter.Kd_app_surface, saved)
     assert any(col.startswith('t0') for col in fitter.fit_params_kinetics.columns)
 
 

@@ -36,7 +36,7 @@ def fitter():
 
 
 def test_apparent_kd_follows_the_selected_fit(fitter):
-    assert fitter.Kd_app is None
+    assert fitter.Kd_app is fitter.Kd_app_surface is None
     with pytest.raises(ValueError, match='No active fit'):
         fitter.get_apparent_Kd()
     fitter.fit_one_site_assoc_and_disso()
@@ -46,7 +46,7 @@ def test_apparent_kd_follows_the_selected_fit(fitter):
     assert fitter.fit_result_history[ONE_SITE][0]['Kd_app'] == kd
 
     fitter.fit_one_site_dissociation()
-    assert fitter.Kd_app is None
+    assert fitter.Kd_app is fitter.Kd_app_surface is None
     with pytest.raises(ValueError, match='dissociation-only'):
         fitter.get_apparent_Kd()
     assert fitter.get_apparent_Kd(ONE_SITE) == kd
@@ -756,7 +756,7 @@ def test_empty_comparison_has_expected_columns(fitter):
     comparison = fitter.compare_saved_fits()
     assert comparison.empty
     assert comparison.columns.tolist() == [
-        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC', 'Kd_app',
+        'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC', 'Kd_app', 'Kd_app_surface',
     ]
 
 
@@ -775,6 +775,7 @@ def test_solution_comparison_counts_offsets_amplitudes_and_rates(method, kwargs,
     getattr(solution, method)(**kwargs)
     comparison = solution.compare_saved_fits()
     assert 'Kd_app' not in comparison
+    assert 'Kd_app_surface' not in comparison
     assert comparison['Parameter count'].iloc[0] == parameter_count
     rss = sum(np.sum((observed - predicted) ** 2)
               for observed, predicted in zip(solution.assoc_lst, solution.signal_assoc_fit))

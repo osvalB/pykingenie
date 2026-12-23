@@ -49,3 +49,31 @@ Quickstart
 
    fig = plot_association_dissociation(pyKinetics)
    fig.write_image('test_bli_fitted.png')
+
+Interpreting bivalent analyte fits
+----------------------------------
+
+For a bivalent analyte, fit both binding steps and read the two affinities
+from each successful fit.
+
+.. code-block:: python
+
+   fitted, failed = pyKinetics.submit_kinetics_fitting(fitting_model="bivalent_analyte")
+   for fit in fitted:
+       print(fit.Kd_app)          # First binding event, µM
+       print(fit.Kd_app_surface)  # Half surface-site occupancy, µM
+
+Either of the two equivalent arms can bind first, so the first association
+rate constant is ``2 * k_on1``. Both ``fit.Kd_app`` and ``fit.get_apparent_Kd()``
+return ``Kd1 / 2`` for the intact analyte. This estimate excludes surface
+avidity. Extrapolating it to solution assumes that the first-arm rates
+also apply in solution.
+
+For the previous bivalent ``Kd_app`` calculation, use ``fit.Kd_app_surface``.
+It counts two occupied surface sites for each doubly bound analyte and
+equals ``Kd1 / (2 + Rmax / Kd2)``. It returns a float for a single fitted
+Rmax or an array in fit table order for multiple Rmax values.
+
+For example, with ``Kd1 = 2 µM``, ``Kd2 = 5 RU`` and ``Rmax = 40 RU``,
+the first binding event has ``Kd_app = 1 µM`` and half the surface sites
+are occupied at ``Kd_app_surface = 0.2 µM``.
