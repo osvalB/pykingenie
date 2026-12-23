@@ -108,7 +108,7 @@ class PreFitQCConfig:
         Default is ``0.5``.
     steady_state_min_concentrations : int
         Minimum distinct concentrations that pass equilibrium when any curve
-        is excluded for failing to level off. Default is ``3``.
+        is excluded by the equilibrium check. Default is ``3``.
     steady_state_saturation_ratio : float
         Minimum ratio of lowest- to highest-dose plateaus for a group to be
         saturated. Default is ``0.95`` (95%).

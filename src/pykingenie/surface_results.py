@@ -26,12 +26,15 @@ class Submission:
                 and self.state["_submission_id"] == getattr(fit, "_submission_id", None))
 
 
-def _exclusions(fit, region):
+def _exclusions(fit, region, eligibility):
     """Report which traces supplied observations, independently of QC flags."""
     for i, (time, signal) in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst, strict=True)):
         if region == "steady_state":
             if i + 1 in fit.steady_state_excluded:
-                yield i + 1, "Association did not reach equilibrium"
+                flag = eligibility["curves"]["Equilibrium flag"].iloc[i]
+                reason = ("Equilibrium could not be evaluated" if flag == "not_evaluated"
+                          else "Association did not reach equilibrium")
+                yield i + 1, reason
             elif not observed_mask(time, signal).any():
                 yield i + 1, "No finite association observations"
         elif region == "dissociation":
@@ -122,9 +125,9 @@ class SurfaceResults:
             settings = deepcopy(options)
             if kind == "kinetics":
                 settings["trim_time"] = fit.trim_time
-            excluded = list(_exclusions(fit, options.get("fitting_region", kind))) if key else []
-            selected = len(fit.lig_conc_lst)
             eligibility = preview.get(name, {})
+            excluded = list(_exclusions(fit, options.get("fitting_region", kind), eligibility)) if key else []
+            selected = len(fit.lig_conc_lst)
             unavailable = _unavailable(self.postfit_qc, reasons[0] if reasons else "No current fit.")
             report = {
                 "kind": kind, "model": model, "settings": settings, "force": force,

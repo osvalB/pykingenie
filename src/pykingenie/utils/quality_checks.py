@@ -1230,8 +1230,8 @@ def plateau_saturation(curves, smax_id, limit):
     an upper limit. A curve with more than one binding site still passes if one of its sites
     saturates within the concentrations.
 
-    The curves used are those of the steady-state fit: all but the ones that did not reach
-    equilibrium. The plateau of a curve is its association end. With replicates of a
+    Only curves passing the equilibrium check contribute to the saturation ratio.
+    The plateau of a curve is its association end. With replicates of a
     concentration, their median plateau is used.
 
     Parameters
@@ -1239,8 +1239,8 @@ def plateau_saturation(curves, smax_id, limit):
     curves : pandas.DataFrame
         One row per curve, in the order of the fitting, with the columns Concentration [µM],
         Association end (median of the last 5 association points) and Equilibrium flag, as
-        returned by association_equilibria. Curves whose Equilibrium flag is 'warn', or whose
-        concentration is not positive, are not used.
+        returned by association_equilibria. Only positive concentrations with equilibrium
+        flag 'pass' are used.
     smax_id : array-like
         Smax group of each curve, in the same order.
     limit : float
@@ -1261,7 +1261,7 @@ def plateau_saturation(curves, smax_id, limit):
           highest one is not positive.
     """
     smax_id = np.asarray(smax_id)
-    used = ((curves['Equilibrium flag'] != 'warn') & (curves['Concentration [µM]'] > 0)).to_numpy()
+    used = ((curves['Equilibrium flag'] == 'pass') & (curves['Concentration [µM]'] > 0)).to_numpy()
 
     rows = []
     for group in pd.unique(smax_id):

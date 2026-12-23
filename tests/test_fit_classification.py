@@ -111,10 +111,12 @@ def test_slow_phase_left_after_a_fast_one(k_off, flag):
 # Added with AI assistance.
 @pytest.mark.parametrize("smax, flags, reason", [
     (8.0, ["steady_state_blocked", "kinetics_blocked"], "the highest concentration has too little association signal"),
-    (9.0, ["steady_state_possible", "kinetics_blocked"], WEAK_ASSOCIATION_REASON),
-    (12.0, ["steady_state_possible", "kinetics_possible"], None),
+    (9.0, ["steady_state_blocked", "kinetics_blocked"], WEAK_ASSOCIATION_REASON),
+    (12.0, ["steady_state_blocked", "kinetics_possible"], None),
+    (18.0, ["steady_state_possible", "kinetics_possible"], None),
 ])
 def test_association_signal_threshold(smax, flags, reason):
+    # Only one and two doses pass equilibrium at Smax 9 and 12, respectively.
     # The end signal at smax 9 clears the 30x gate, while its rise misses the 25x gate.
     fit = simulate(k_off=0.01, k_on=0.02, concentrations=MEDIUM["concentrations"], smax=smax)
     result = analyzer(x=fit).classify_fittings()["x"]
@@ -747,6 +749,35 @@ def test_curves_that_do_not_level_off_are_left_out():
     assert np.isfinite(fit.signal_ss_fit[0]).all()
 
 
+def test_unevaluated_and_rising_curves_have_distinct_steady_state_exclusions():
+    fit = simulate(0.005, [0.001, 0.04, 0.4, 1.2, 4.0])
+    panel = analyzer(x=fit)
+    qc = panel.classify_fittings()["x"]
+    assert qc["curves"]["Equilibrium flag"].tolist() == ["not_evaluated", "warn", "pass", "pass", "pass"]
+    assert qc["excluded_curves"] == [1, 2]
+    assert qc["saturation"]["Lowest concentration [µM]"].item() == 0.4
+
+    with pytest.warns(UserWarning, match="equilibrium was not confirmed: 1, 2"):
+        row = panel.submit_steady_state_fitting(return_report=True)["datasets"]["x"]
+    assert row["fit_status"] == "converged" and row["fitted_curves"] == 3
+    assert row["exclusion_details"] == [
+        {"trace": 1, "reason": "Equilibrium could not be evaluated"},
+        {"trace": 2, "reason": "Association did not reach equilibrium"},
+    ]
+    assert np.isnan(fit.signal_ss_fit[0]).tolist() == [True, True, False, False, False]
+    assert panel.check_steady_state_fit_rmse()["x"]["groups"]["Fitted points"].item() == 3
+    assert panel.submit_kinetics_fitting(return_report=True)["datasets"]["x"]["fitted_curves"] == 5
+    assert panel.get_surface_submissions("steady_state")["x"]["exclusion_details"] == row["exclusion_details"]
+
+
+def test_unevaluated_low_dose_cannot_hide_saturation():
+    panel = analyzer(x=simulate(0.05, [0.001, 0.01, 10, 20, 40, 80, 160]))
+    qc = panel.classify_fittings()["x"]
+    assert qc["excluded_curves"] == [1, 2]
+    assert qc["saturation"]["Flag"].item() == "saturated"
+    assert "upper limit" in qc["reasons"]["steady_state"]
+
+
 def test_each_smax_group_needs_a_curve_that_levels_off():
     def grouped(smax_id):
         fit = simulate(**MIXED)
@@ -775,7 +806,7 @@ def test_steady_state_plots_with_curves_left_out():
     signals = fit.signal_ss[0]
     figure = plot_steady_state(kinetics, plot_fit=True)
     included, excluded = [trace for trace in figure.data if trace.mode == "markers"]
-    assert excluded.name == "Excluded (not at equilibrium)"
+    assert excluded.name == "Excluded (equilibrium unconfirmed)"
     assert excluded.marker.symbol == "x"
     np.testing.assert_equal(np.asarray(excluded.x), concentrations[:2])
     np.testing.assert_equal(np.asarray(excluded.y), signals[:2])
@@ -783,12 +814,12 @@ def test_steady_state_plots_with_curves_left_out():
 
     grid = plotting_xy.plot_steady_state(kinetics)
     included, excluded = grid.figures[0].traces
-    assert excluded.name == "Excluded (not at equilibrium)"
+    assert excluded.name == "Excluded (equilibrium unconfirmed)"
     assert excluded.style["symbol"] == "x"
     np.testing.assert_equal(excluded.x.values, concentrations[:2])
     np.testing.assert_equal(excluded.y.values, signals[:2])
     np.testing.assert_equal(included.x.values, concentrations[2:])
-    assert "Excluded (not at equilibrium)" in grid.to_svg()
+    assert "Excluded (equilibrium unconfirmed)" in grid.to_svg()
     plotting_xy.plot_steady_state_residuals(kinetics).to_html()
 
 
@@ -828,7 +859,7 @@ def test_plotly_steady_state_draws_the_model_across_alternating_exclusions(model
         np.testing.assert_allclose(line.y, evaluate(x, *fitted_parameters))
 
     excluded = next(trace for trace in figure.data if trace.marker.symbol == "x")
-    assert excluded.name == "Excluded (not at equilibrium)"
+    assert excluded.name == "Excluded (equilibrium unconfirmed)"
     assert excluded.marker.color == "#666666"
     np.testing.assert_allclose(excluded.x, np.concatenate([group[mask] for group, mask in zip(groups, omitted)]))
     np.testing.assert_allclose(excluded.y, np.concatenate([group[mask] for group, mask in zip(responses, omitted)]))
@@ -857,7 +888,7 @@ def test_plotly_steady_state_connects_finite_saved_predictions_without_model_par
     np.testing.assert_array_equal(line.y, [1.1, 3.9])
     hidden = plot_steady_state(kinetics)
     assert all(trace.mode == "markers" for trace in hidden.data)
-    assert any(trace.name == "Excluded (not at equilibrium)" for trace in hidden.data)
+    assert any(trace.name == "Excluded (equilibrium unconfirmed)" for trace in hidden.data)
 
 
 @pytest.mark.parametrize(("fit_model", "sigma", "saved_sigma"), [
@@ -1045,7 +1076,7 @@ def test_saturation_per_smax_group():
     fits[1].assoc_lst = [0 * curve for curve in fits[1].assoc_lst]
     result = combined(fits[1])
     assert list(result["saturation"]["Flag"]) == ["saturated", "not_evaluated"]
-    assert "upper limit" in result["reasons"]["steady_state"]
+    assert "Smax group" in result["reasons"]["steady_state"]
 
 
 def fitted(**changes):

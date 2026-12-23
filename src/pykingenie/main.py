@@ -1372,9 +1372,9 @@ class KineticsAnalyzer(SurfaceResults):
             - 'flags': one steady-state flag ('steady_state_possible' or
               'steady_state_blocked') followed by one kinetic flag
               ('kinetics_possible' or 'kinetics_blocked').
-            - 'excluded_curves': one-based curve numbers flagged 'warn' by
-              the equilibrium check. The steady-state submission leaves
-              these out of an allowed fit.
+            - 'excluded_curves': one-based curve numbers with equilibrium flag
+              'warn' or 'not_evaluated'. Only steady-state fitting excludes
+              these curves based on equilibrium.
             - 'reasons': the first reason for each blocked fit type, keyed by
               'steady_state' or 'kinetics'.
             - 'saturation': the low-to-high association-end ratio and flag
@@ -1404,8 +1404,8 @@ class KineticsAnalyzer(SurfaceResults):
             df['Decay flag'] = decay['curves']['Flag'] if len(decay['curves']) else 'not_evaluated'
             df['Below-baseline flag'] = dissociation_baseline_flags(fit, config)
             top = df[df['Concentration [µM]'] == df['Concentration [µM]'].max()]
-            excluded = df['Equilibrium flag'] == 'warn'
-            levelled = df.loc[df['Equilibrium flag'] == 'pass', 'Concentration [µM]'].nunique()
+            excluded = df['Equilibrium flag'] != 'pass'
+            levelled = df.loc[~excluded, 'Concentration [µM]'].nunique()
             smax_id = np.asarray(fit.smax_id)
             saturation = plateau_saturation(df, smax_id, limit=config.steady_state_saturation_ratio)
 
@@ -1416,9 +1416,10 @@ class KineticsAnalyzer(SurfaceResults):
             else:
                 if fit.is_single_cycle:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
-                elif excluded.any() and (levelled < config.steady_state_min_concentrations
-                                         or set(smax_id) != set(smax_id[~excluded])):
-                    reasons['steady_state'] = 'too few curves level off in the association'
+                elif excluded.any() and levelled < config.steady_state_min_concentrations:
+                    reasons['steady_state'] = 'too few distinct concentrations passed the equilibrium check'
+                elif set(smax_id) != set(smax_id[~excluded]):
+                    reasons['steady_state'] = 'an Smax group has no curves that passed the equilibrium check'
                 elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
                     reasons['steady_state'] = ('all the curves are close to saturation, '
                                                'so the Kd can only be an upper limit')
@@ -1523,8 +1524,8 @@ class KineticsAnalyzer(SurfaceResults):
 
         Fittings that classify_fittings flags as 'steady_state_blocked' are skipped with a
         warning. If they allow kinetics, the starting Kd of the kinetic fit is still
-        estimated, but no steady-state results are kept. In the other fittings, the curves
-        that did not reach equilibrium are left out of the fit, with a warning.
+        estimated, but no steady-state results are kept. In eligible datasets, a warning lists
+        curves excluded because equilibrium failed or could not be assessed.
 
         A skipped or failed submission deactivates the previous steady-state
         result for that sample. Saved fits remain available through
@@ -1586,8 +1587,8 @@ class KineticsAnalyzer(SurfaceResults):
                     excluded = classification[name]['excluded_curves'] if name in classification else []
                     if excluded:
                         kf.steady_state_excluded = excluded
-                        warning = ("curves left out of the steady-state fit because they did not "
-                                   f"reach equilibrium: {', '.join(map(str, excluded))}.")
+                        warning = ("curves left out of the steady-state fit because equilibrium "
+                                   f"was not confirmed: {', '.join(map(str, excluded))}.")
                         notes[name] = [warning]
                         warnings.warn(f"{name}: {warning}", stacklevel=2)
                     if fitting_model == 'one_to_one':
