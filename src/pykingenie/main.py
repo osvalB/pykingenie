@@ -1,6 +1,8 @@
 """Manage experiments and kinetic analyses through the analyzer API."""
 
+from collections import Counter
 from copy import copy
+from .surface_selection import prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN
 from dataclasses import replace
 from fractions import Fraction
 from typing import Literal
@@ -701,13 +703,54 @@ class KineticsAnalyzer:
         Raises
         ------
         ValueError
-            If trim_time is negative or an explicit cycle ID combines
+            If trim_time is invalid, injection metadata is ambiguous or a cycle combines
             overlapping injections from different sensors.
         """
-        # Edited with AI assistance: trim_time.
-        if trim_time < 0:
-            raise ValueError("trim_time must be zero or positive.")
+        validate_trim_time(trim_time)
+        rows = prepare_sample_rows(self, df, allow_empty=True)
+        generated, messages = self._build_surface_fittings(rows, trim_time)
+        self._set_surface_fittings(generated, append=append)
+        return messages
 
+    def prepare_surface_fittings(self, samples, trim_time=0, *, datasets=None, preview=True,
+                                 steady_state_model="one_to_one", fit_sigma=False,
+                                 require_both_phases=False):
+        """Validate records or a DataFrame and publish the new fitters atomically.
+
+        Supply exact sample names in datasets to replace only those samples.
+        A failed validation or requested preview leaves all old results intact.
+        Excluded rows in linked acquisitions are needed to determine restarts.
+        The optional paired-phase check is stricter than association-only fitting.
+        The returned mapping includes generated and retained names, eligibility
+        and per-sample unit conversions. Input rows are never modified.
+        """
+        validate_trim_time(trim_time)
+        conversions = Counter()
+        rows = prepare_sample_rows(self, samples, datasets, conversions=conversions,
+                                   require_both_phases=require_both_phases)
+        generated, messages = self._build_surface_fittings(rows, trim_time)
+        staged = copy(self)
+        staged.fittings = generated
+        staged.fittings_names = list(generated)
+        eligibility = {}
+        if preview and self.prefit_qc is not False:
+            eligibility = staged.classify_fittings(steady_state_model=steady_state_model, fit_sigma=fit_sigma)
+        self._set_surface_fittings(generated, append=datasets is not None)
+        return {
+            "generated": list(generated),
+            "retained": [name for name in self.fittings_names if name not in generated],
+            "messages": messages, "prefit": eligibility, "prefit_enabled": self.prefit_qc is not False,
+            "conversions": [
+                {"sample": sample, "unit": unit, "factor": float(_TO_MICROMOLAR[unit]), "rows": count}
+                for (sample, unit), count in conversions.items() if sample in generated
+            ],
+        }
+
+    def _build_surface_fittings(self, rows, trim_time):
+        """Build all requested datasets without publishing a partial batch."""
+        if not rows:
+            return {}, []
+        df = pd.DataFrame(rows).rename(columns={_DOSE_COLUMN: "Concentration_micromolar"})
         # List of messages to be shown in the console
         messages = []
 
@@ -721,56 +764,11 @@ class KineticsAnalyzer:
         phase_switch_all = []
         association_delays_all = []
 
-        # Reset dataframe index
-        df = df.reset_index(drop=True)
-
-        # Find if 'Experiment' is in the data frame column names
-        df_colnames    = df.columns
-        have_exp_column = 'Experiment'        in df_colnames
-        have_rep_column = 'Replicate'         in df_colnames
-        have_analyte_loc = 'Analyte_location' in df_colnames
-        have_loading_loc = 'Loading_location' in df_colnames
-
-        if not have_exp_column:
-            if len(self.experiments) > 1:
-                raise ValueError(
-                    "The Experiment column is required for multiple surface experiments. "
-                    "Rebuild the table with merge_ligand_conc_df().")
-            exp = self.experiment_names[0]
-        if not have_rep_column:
-            replicate = 1
-        if not have_analyte_loc:
-            analyte_loc = 0
-        if not have_loading_loc:
-            loading_loc = 0
-
-        # Find which column has the analyte concentration, with the word '[Analyte]' and rename it to 'Concentration_micromolar'
-        for column in df.columns:
-            if '[Analyte]' in column:
-                df = df.rename(columns={column: 'Concentration_micromolar'})
-
-        # An excluded injection can still determine the initial state of a selected
-        # one. Keep its sensor history and any explicitly linked cross-sensor cycle.
-        eligible = df['Select'] & (df['Concentration_micromolar'] > 0)
-        keys = [df['SampleID']]
-        if have_exp_column:
-            keys.append(df['Experiment'])
-        keep = eligible.groupby(keys + [df['Sensor']], sort=False, dropna=False).transform('any')
-        if 'Cycle_ID' in df:
-            linked = eligible.groupby(keys + [df['Cycle_ID']], sort=False, dropna=False).transform('any')
-            keep |= df['Cycle_ID'].notna() & linked
-        df = df.loc[keep].reset_index(drop=True)
-
         for row in range(len(df)):
-            if have_exp_column:
-                exp = df.loc[row, 'Experiment']
-            if have_rep_column:
-                replicate = int(df.loc[row, 'Replicate'])
-            if have_analyte_loc:
-                analyte_loc = int(df.loc[row, 'Analyte_location'])
-            if have_loading_loc:
-                loading_loc = int(df.loc[row, 'Loading_location'])
-
+            exp = df.at[row, 'Experiment']
+            replicate = df.at[row, 'Replicate']
+            analyte_loc = df.at[row, 'Analyte_location']
+            loading_loc = df.at[row, 'Loading_location']
             sensor = df.loc[row, 'Sensor']
 
             experiment = self.experiments[exp]
@@ -937,8 +935,7 @@ class KineticsAnalyzer:
             fit.get_steady_state()
             generated[unq] = fit
 
-        self._set_surface_fittings(generated, append=append)
-        return messages
+        return generated, messages
 
     def generate_fittings_solution(self, df):
         """
