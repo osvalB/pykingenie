@@ -2,6 +2,7 @@
 """Fit steady-state and kinetic models to surface-based experimental data."""
 
 import itertools
+from numbers import Real
 import copy
 from collections import Counter
 from functools import partial, wraps
@@ -172,6 +173,17 @@ def _has_distinct_dissociation_times(times, signals):
         if observed.size >= 2 and np.ptp(observed) > 0:
             return True
     return False
+
+
+def _kd_values(name, values):
+    """Validate supplied candidates without silently coercing strings or booleans."""
+    data = np.asarray(values, dtype=object)
+    if data.ndim != 1 or not data.size or any(
+        isinstance(v, (bool, np.bool_)) or not isinstance(v, Real)
+        or not np.isfinite(float(v)) or v <= 0 for v in data
+    ):
+        raise ValueError(f"{name} must be a nonempty sequence of finite positive numbers.")
+    return data.astype(float)
 
 
 def _positive_doses(concentrations):
@@ -3128,6 +3140,62 @@ class KineticsFitter(KineticsFitterGeneral):
 
         refits.store()
 
+    def _heterogeneous_seed(self, shared_smax):
+        """Initialize both validation and fitting from the same nested 1:1 fit."""
+        self.clear_fittings()
+
+        if self.Kd_ss is None and not self.is_single_cycle:
+            self._seed_steady_state_kd()
+
+        if self.smax_guesses_unq is None or self.smax_guesses_shared is None:
+            self.get_steady_state()
+
+        self.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=True, fit_ktr=False)
+
+    def _heterogeneous_grid(self, Kd1_values, Kd2_values, Kd_init):
+        """Return exactly the ordered pairs inside the final fit bounds."""
+        if Kd1_values is None:
+            Kd1_values = Kd_init * np.array([1e-2, 5e-2, 1e-1, 5e-1, 1.0])
+        if Kd2_values is None:
+            Kd2_values = Kd_init * np.array([1e-1, 5e-1,1.0, 3.0, 1e1, 5e1, 1e2])
+
+        Kd1_values = _kd_values("Kd1_values", Kd1_values)
+        Kd2_values = _kd_values("Kd2_values", Kd2_values)
+
+        candidate_pairs = [(Kd1, Kd2) for Kd1, Kd2 in itertools.product(Kd1_values, Kd2_values) if Kd1 > 0 and Kd2 > 0 and Kd1 < Kd2]
+
+        if len(candidate_pairs) == 0:
+            raise ValueError("Grid search requires at least one Kd pair with Kd1 < Kd2.")
+
+        # Edited with AI assistance: keep only the pairs whose Kd2 is within the lower
+        # bound of the final fit (10 * min_kd, computed below in the same way). Otherwise
+        # the best pair could start the final fit outside its bounds, and the fit failed.
+        positive = _positive_doses(self.lig_conc_lst)
+        if not positive.size:
+            raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
+        min_conc = np.min(positive)
+        candidate_pairs = [(Kd1, Kd2) for Kd1, Kd2 in candidate_pairs
+                           if Kd2 >= np.min([Kd1, Kd2, min_conc/10])*10]
+
+        if len(candidate_pairs) == 0:
+            raise ValueError("Grid search requires at least one Kd pair with Kd2 >= 10 * min(Kd1, lowest concentration / 10).")
+
+        return candidate_pairs, positive
+
+    def validate_heterogeneous_grid(self, Kd1_values=None, Kd2_values=None, *, shared_smax=True):
+        """Check an explicit or mixed grid without activating or modifying a fit."""
+        if Kd1_values is None and Kd2_values is None:
+            return
+        seed = None
+        if Kd1_values is None or Kd2_values is None:
+            probe = copy.deepcopy(self)
+            probe._fit_in_progress = True
+            probe._clear_active_fit_state()
+            probe.fit_model = "two_site_heterogeneous_ligand_association_and_dissociation"
+            probe._heterogeneous_seed(shared_smax)
+            seed = float(probe.Kd)
+        self._heterogeneous_grid(Kd1_values, Kd2_values, seed)
+
     @store_fit_result('two_site_heterogeneous_ligand_association_and_dissociation')
     def fit_two_site_heterogeneous_ligand_assoc_and_disso(
         self,
@@ -3172,46 +3240,15 @@ class KineticsFitter(KineticsFitterGeneral):
         """
         # This function contains AI-generated changes (PR #19).
 
-        self.clear_fittings()
-
-        if self.Kd_ss is None and not self.is_single_cycle:
-            self._seed_steady_state_kd()
-
-        if self.smax_guesses_unq is None or self.smax_guesses_shared is None:
-            self.get_steady_state()
-
-        self.fit_one_site_assoc_and_disso(shared_smax=shared_smax, fixed_t0=True, fit_ktr=False)
+        self._heterogeneous_seed(shared_smax)
         self.model = "two_site_heterogeneous_ligand_association_and_dissociation"
 
         Kd_init = float(self.Kd)
         koff_init = float(self.k_off)
         smax_init = np.array(self.Smax, dtype=float).tolist()
 
-        if Kd1_values is None:
-            Kd1_values = Kd_init * np.array([1e-2, 5e-2, 1e-1, 5e-1, 1.0])
-        if Kd2_values is None:
-            Kd2_values = Kd_init * np.array([1e-1, 5e-1,1.0, 3.0, 1e1, 5e1, 1e2])
-
-        Kd1_values = np.array(Kd1_values, dtype=float)
-        Kd2_values = np.array(Kd2_values, dtype=float)
-
-        candidate_pairs = [(Kd1, Kd2) for Kd1, Kd2 in itertools.product(Kd1_values, Kd2_values) if Kd1 > 0 and Kd2 > 0 and Kd1 < Kd2]
-
-        if len(candidate_pairs) == 0:
-            raise ValueError("Grid search requires at least one Kd pair with Kd1 < Kd2.")
-
-        # Edited with AI assistance: keep only the pairs whose Kd2 is within the lower
-        # bound of the final fit (10 * min_kd, computed below in the same way). Otherwise
-        # the best pair could start the final fit outside its bounds, and the fit failed.
-        positive = _positive_doses(self.lig_conc_lst)
-        if not positive.size:
-            raise ValueError("Kinetic Kd initialization requires a finite, positive concentration.")
+        candidate_pairs, positive = self._heterogeneous_grid(Kd1_values, Kd2_values, Kd_init)
         min_conc = np.min(positive)
-        candidate_pairs = [(Kd1, Kd2) for Kd1, Kd2 in candidate_pairs
-                           if Kd2 >= np.min([Kd1, Kd2, min_conc/10])*10]
-
-        if len(candidate_pairs) == 0:
-            raise ValueError("Grid search requires at least one Kd pair with Kd2 >= 10 * min(Kd1, lowest concentration / 10).")
 
         (time_assoc_lst_subsampled, time_disso_lst_subsampled,
          assoc_lst_subsampled, disso_lst_subsampled) = self._grid_search_data()
