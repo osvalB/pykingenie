@@ -661,9 +661,10 @@ class KineticsFitter(KineticsFitterGeneral):
     cycle_transitions = None
     phase_switches = None
     association_delays = None
-    #: Free analyte concentration in µM at half site occupancy, excluding
-    #: surface avidity for bivalent analytes. None before fitting or for
-    #: dissociation alone. See :meth:`get_C50` and the :doc:`/c50` guide.
+    #: Equilibrium analyte concentration in µM for half site occupancy,
+    #: assuming negligible analyte depletion and no surface avidity.
+    #: None before fitting or for dissociation alone. See :meth:`get_C50`
+    #: and the :doc:`/c50` guide.
     C50 = None
     #: Bivalent analyte concentration in µM at half surface-site occupancy.
     #: A float for one Rmax or an array in fit table order for multiple
@@ -816,9 +817,10 @@ class KineticsFitter(KineticsFitterGeneral):
         Returns
         -------
         float
-            Free analyte concentration at the chosen midpoint. Bivalent
-            analytes give ``Kd1 / 2`` for the first binding event without
-            surface avidity. Use ``C50_surface`` for the midpoint including
+            Free analyte concentration at the chosen midpoint. With negligible
+            depletion this approximates the total concentration to add.
+            Bivalent analytes give ``Kd1 / 2`` for the first binding event
+            without surface avidity. Use ``C50_surface`` for the midpoint including
             second-arm binding. Heterogeneous ligands assume equal response
             per occupied site. See :doc:`/c50` for examples and assumptions.
 

@@ -1,14 +1,21 @@
 Understanding C50
 =================
 
-**How much analyte does it take to occupy half the available binding sites?**
-PyKinGenie estimates this concentration in micromolar (µM) from a surface
-fit. A lower C50 means less analyte is needed to reach half occupancy.
+**C50 is the analyte concentration at which half the ligand binding sites
+are occupied at equilibrium, assuming negligible analyte depletion and
+no surface-mediated avidity.** PyKinGenie estimates C50 in micromolar
+(µM) from a surface fit.
 
 The **ligand** is attached to the sensor. The **analyte** is the molecule
-you add in solution. C50 refers to **free analyte at equilibrium**.
-Free means available to bind. At equilibrium, molecules still bind and
-release, but the average number of occupied sites stays constant.
+you add in solution. At **equilibrium**, molecules still bind and release,
+but the average number of occupied sites stays constant.
+
+**Free analyte** consists of molecules with no target bound. **Total
+analyte** includes both free and bound molecules. The surface model
+assumes the bulk concentration of free analyte stays constant during
+association. In a solution experiment, binding can lower the free
+concentration enough that you need to add more than C50 to reach half
+occupancy. This is called **analyte depletion**.
 
 Which value should I use?
 -------------------------
@@ -22,6 +29,10 @@ Which value should I use?
 * **Kd** is a dissociation constant. In a 1:1 interaction, C50 equals Kd.
   More complex models can give different C50 values even if the individual
   binding affinities stay the same.
+
+For a **heterogeneous ligand**, interpreting C50 as half the sites occupied
+also requires the same signal per occupied site in both populations.
+Otherwise, C50 marks half the maximum equilibrium signal.
 
 Why half occupancy can give 30% signal
 --------------------------------------
@@ -68,27 +79,71 @@ Either arm can detach, giving a total rate of ``2 * k_d2``, but
 ``Kd2 = k_d2 / k_a2`` uses the per-arm rate.
 
 Can I use C50 to predict binding in solution?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+---------------------------------------------
 
-In this example, **1 µM** estimates how much intact antibody would bind
-half of the soluble targets. Three assumptions matter.
+Suppose you add analyte to a solution of targets and want to bind half
+of them. For 1:1 binding and bivalent analytes, C50 estimates the
+**total analyte concentration to add** under three assumptions.
 
-1. **Independent arms.** Each target has one binding site for the antibody.
-   The arms are equivalent and can bind separate targets independently.
-   Clustering or binding twice to one target could add avidity.
-2. **Comparable conditions.** The first-arm rates measured on the sensor
-   also apply in solution. Immobilization can change how accessible a
-   site is, so a surface fit alone cannot establish this.
-3. **Dilute targets.** Binding consumes a negligible fraction of the
-   antibody you add. The free and total antibody concentrations are
-   then approximately equal.
+1. **Comparable binding conditions.** The affinity measured on the sensor
+   also applies in solution. For an antibody, this is the affinity of
+   one arm (Kd1). Immobilization can change how accessible a site is,
+   so a surface fit alone cannot establish this.
+2. **One site per target.** Each soluble target binds one analyte at a
+   time. A bivalent antibody has two equivalent arms that can bind
+   separate targets independently. Binding the first target leaves the
+   other arm's affinity unchanged. Clustering or binding twice to one
+   target could add avidity.
+3. **Dilute targets.** Binding takes up a negligible fraction of the
+   analyte you add. The free and total analyte concentrations are then
+   approximately equal.
 
-If the targets are abundant, account for the antibody they bind.
-At half occupancy, 4 µM of targets occupy 2 µM of antibody arms.
-Each antibody supplies two arms, so you need an extra 1 µM of antibody.
-With Kd1 of 2 µM, that brings the **total** to 2 µM. In general, the
-required total is ``Kd1 / 2 + total target concentration / 4`` under the
-first two assumptions. PyKinGenie reports C50 without this correction.
+How much extra analyte does depletion require?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If only the dilute-target assumption fails, you can still calculate how
+much to add. Let **T** be the total concentration of soluble targets
+(free plus bound) in the final mixture, in the same units as C50.
+At half occupancy, free and bound targets each have concentration **T / 2**.
+Depletion changes the total amount you need to add. The reported C50
+stays the same.
+
+**1:1 binding.** Each bound target takes one analyte molecule out of the
+free pool. At equilibrium, ``Kd = free analyte × free target / bound target``.
+At half occupancy the target concentrations cancel, so the free analyte
+concentration is Kd. The bound analyte concentration is T / 2.
+
+   **Total analyte at half occupancy = Kd + T / 2 = C50 + T / 2**
+
+**Bivalent analyte.** Apply the same reasoning to individual arms.
+An antibody with one target bound still has one free arm. At half
+occupancy, the concentration of free arms equals Kd1 and the concentration
+of bound arms is T / 2. Each antibody supplies two arms, so divide the sum
+by two to get the concentration of intact antibody molecules.
+
+   **Total antibody at half occupancy = (Kd1 + T / 2) / 2 = C50 + T / 4**
+
+For example, compare a 1:1 analyte with **Kd = 1 µM** and the antibody
+above with **Kd1 = 2 µM**. Both have **C50 = 1 µM**. The table shows the
+total concentration to add for 50% target occupancy.
+
+================  ==================  ========================
+Total target (T)  1:1 analyte         Bivalent antibody
+================  ==================  ========================
+0.02 µM           1.01 µM             1.005 µM
+0.2 µM            1.10 µM             1.05 µM
+4 µM              3 µM                2 µM
+================  ==================  ========================
+
+At **4 µM** target, half occupancy uses 2 µM of analyte molecules in the
+1:1 case or 2 µM of arms in the antibody case. The extra 1 µM of
+antibody supplies those 2 µM of arms. This calculation uses the soluble
+target concentration. The sensor's Rmax and Kd2 play no role.
+
+**How dilute is dilute enough?** Compare the extra amount with C50.
+At **0.2 µM** target, the 1:1 analyte needs 10% more than C50 and the
+antibody needs 5% more. Whether you can ignore that difference depends
+on the precision you need.
 
 **Which molecule are you titrating?** If you add soluble target and ask
 when half of the antibody **arms** are occupied, the free target
@@ -100,8 +155,7 @@ How other models calculate C50
 
 These definitions apply to both steady-state and kinetic fits wherever
 the model is available. They use the **free** analyte concentration at
-equilibrium. The surface model assumes the bulk concentration is
-maintained during association.
+equilibrium.
 
 1:1 binding and mass transport
   **C50 = Kd**. For kinetic fits, Kd is the ratio of the off-rate to the

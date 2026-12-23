@@ -60,8 +60,12 @@ print(fit.C50)  # Free analyte concentration in µM at half site occupancy
 plot_association_dissociation(analysis).show()
 ```
 
-The [C50 guide](docs/c50.rst) explains what half occupancy means for each model,
-when it differs from half the measured signal, and which assumptions apply in solution.
+`C50` is the analyte concentration at which half the ligand sites are occupied at
+equilibrium, assuming negligible analyte depletion and no surface avidity.
+The [C50 guide](docs/c50.rst) explains when half occupancy differs from half
+the signal and how depletion changes the total concentration to add in solution
+for 1:1 and bivalent analytes.
+
 Surface fits save one `C50` in µM. Dissociation alone leaves it as `None`.
 For two-site proteins, `fit.get_C50(midpoint="proteins")` counts proteins with at
 least one occupied site.

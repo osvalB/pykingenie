@@ -53,8 +53,9 @@ Quickstart
 Reading the half-occupancy concentration
 ----------------------------------------
 
-After fitting, read ``C50`` in µM for each successful surface fit.
-For bivalent analytes, ``C50`` describes the first binding event and
+After a successful surface fit, ``C50`` gives the equilibrium analyte
+concentration in µM for half site occupancy. It assumes negligible
+analyte depletion and excludes surface avidity. For bivalent analytes,
 ``C50_surface`` includes the effect of both arms binding to the surface.
 
 .. code-block:: python
@@ -65,4 +66,5 @@ For bivalent analytes, ``C50`` describes the first binding event and
        if fit.C50_surface is not None:
            print(fit.C50_surface)
 
-See :doc:`c50` for the assumptions, worked examples and how to compare saved fits.
+See :doc:`c50` for model assumptions, examples of analyte depletion in
+solution and how to compare saved fits.
