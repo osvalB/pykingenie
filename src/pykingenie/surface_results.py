@@ -1,12 +1,13 @@
 """Surface batch outcomes are separate from the archive of successful models."""
 
 from copy import copy, deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from uuid import uuid4
 
 from .fitter_surface import KineticsFitter
 from .qc import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
 from .utils.observations import observed_mask
+from .surface_uncertainty import assess_uncertainty, calculate_attempt, loo_applicable, record_attempt
 
 
 @dataclass
@@ -16,6 +17,13 @@ class Submission:
     # Native archives replace their entries on save. Pin the exact entry so
     # restoring an older configuration at the same model key cannot change it.
     state: dict | None
+    calculations: dict = field(default_factory=dict)
+    snapshots: list = field(default_factory=list)
+
+    def is_active(self, fit):
+        """A restored model key alone does not identify a submission."""
+        return (self.state is not None and self.key == fit.active_fit_result
+                and self.state["_submission_id"] == getattr(fit, "_submission_id", None))
 
 
 def _exclusions(fit, region):
@@ -131,8 +139,13 @@ class SurfaceResults:
                 "native_postfit": deepcopy(self.postfit_qc_results.get(name)),
                 "postfit": deepcopy(assessments.get(name) or unavailable),
             }
-            vars(fit).setdefault("_surface_submissions", {})[kind] = Submission(key, report, fit.fit_results.get(key))
+            submission = Submission(key, report, fit.fit_results.get(key))
+            vars(fit).setdefault("_surface_submissions", {})[kind] = submission
             reports[name] = deepcopy(report)
+            if kind == "steady_state" and key and getattr(fit, "df_fit_ci95_details", None) is not None:
+                quality = assess_uncertainty(self._surface_selection([name]), name)
+                record_attempt(submission, "rss", {"status": "recorded_during_fit"}, quality, config["posterror"])
+                reports[name]["posterror"] = quality
         return {"datasets": reports, "warnings": self._refresh_after_batch()}
 
     def get_surface_submissions(self, kind="kinetics", *, datasets=None):
@@ -255,6 +268,78 @@ class SurfaceResults:
                 row["postfit"] = (single._current_postfit(name, kind, diagnostics)
                                   if available else _unavailable(self.postfit_qc, reason))
             if stage in ("posterror", "all"):
-                row["posterror"] = (_assess(name, "Uncertainty QC", single.classify_posterror_qc)
-                                    if available and self.posterror_qc else _unavailable(self.posterror_qc, reason))
+                quality = assess_uncertainty(single, name) if available else _unavailable(self.posterror_qc, reason)
+                if available:
+                    saved = single.fittings[name]._surface_submissions[kind]
+                    quality.update(calculations=saved.calculations, snapshots=saved.snapshots)
+                row["posterror"] = quality
         return reports
+
+    def _surface_attempt(self, name, fit, method, *, legacy=False, **options):
+        submission = getattr(fit, "_surface_submissions", {}).get("kinetics")
+        if not legacy:
+            if not submission or not submission.key:
+                return {"status": "skipped", "reason": "No current kinetic fit."}
+            if not submission.is_active(fit):
+                fit._activate_snapshot(submission.key, submission.state, replace=True)
+        fit.validate_fit_result()
+        outcome = None
+        if method == "loo" and not legacy:
+            try:
+                if not loo_applicable(fit):
+                    outcome = {"status": "not_applicable", "reason": "LOO needs two fitted curves. Use RSS."}
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+                outcome = {"status": "skipped", "reason": f"LOO eligibility could not be evaluated ({reason})."}
+        if outcome is None:
+            outcome = calculate_attempt(fit, method, propagate=legacy and method == "rss", **options)
+            fit.save_fit_result()
+        error = outcome.pop("_exception", None)
+        quality = assess_uncertainty(self._surface_selection([name]), name)
+        if submission and submission.is_active(fit):
+            submission.state = fit.fit_results[submission.key]
+            record_attempt(submission, method, outcome, quality, _settings(self, "posterror"))
+        if error is not None:
+            raise error
+        return {**outcome, "posterror": quality}
+
+    def calculate_surface_uncertainty(self, method, *, datasets=None):
+        """Calculate LOO or RSS on the latest submitted kinetic fit of each dataset.
+
+        Return independent per-dataset outcomes and combined QC. Only this
+        explicit calculation activates a saved kinetic fit. Call separately
+        for each method, including after a failed or inapplicable LOO attempt.
+        """
+        if method not in ("loo", "rss"):
+            raise ValueError("Expected loo or rss.")
+        view = self._surface_selection(datasets)
+        if not view.fittings:
+            raise ValueError("No fitting datasets are available.")
+        results = {}
+        for name, fit in view.fittings.items():
+            try:
+                result = self._surface_attempt(name, fit, method)
+            except Exception as exc:
+                result = {"status": "failed", "reason": str(exc) or type(exc).__name__}
+            result.setdefault("posterror", _unavailable(self.posterror_qc, result.get("reason")))
+            results[name] = result
+        return {"datasets": results, "warnings": self._refresh_after_batch()}
+
+    def get_surface_uncertainty(self, method, *, kind="kinetics", datasets=None):
+        """Read saved evidence and ordered method snapshots without running a solver."""
+        if method not in ("loo", "rss") or (method == "loo" and kind != "kinetics"):
+            raise ValueError("Expected kinetic loo, kinetic rss or steady_state rss.")
+        records = {}
+        for name, fit in self.surface_results(kind, datasets=datasets).fittings.items():
+            submission = fit._surface_submissions[kind]
+            attempt = submission.calculations.get(method)
+            details = getattr(fit, "df_fit_loo_details" if method == "loo" else "df_fit_ci95_details", None)
+            if not attempt and details is None:
+                continue
+            record = {"calculation": attempt, "snapshots": [s for s in submission.snapshots if s["method"] == method]}
+            if method == "loo":
+                record.update(summary=getattr(fit, "df_fit_loo", None), omissions=details)
+            else:
+                record["intervals"] = details
+            records[name] = record
+        return records

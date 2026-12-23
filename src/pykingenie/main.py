@@ -1829,18 +1829,18 @@ class KineticsAnalyzer(SurfaceResults):
         successful_fits = []
         failed_fits = []
         
-        for kf in self.fittings.values():
-
+        for name, kf in self.fittings.items():
             try:
-
-                kf.calc_leave_one_out_errors()
-                if kf.df_fit_loo.isna().all(axis=None):
-                    failed_fits.append(kf)
-                    continue
-                successful_fits.append(kf)
-
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    result = self._surface_attempt(name, kf, "loo", legacy=True)
+                    success = result["status"] == "completed"
+                else:
+                    kf.calc_leave_one_out_errors()
+                    success = not kf.df_fit_loo.isna().all(axis=None)
             except Exception:
-                failed_fits.append(kf)
+                success = False
+            (successful_fits if success else failed_fits).append(kf)
+        self._refresh_after_batch()
 
         return successful_fits, failed_fits
 
@@ -1956,14 +1956,15 @@ class KineticsAnalyzer(SurfaceResults):
         ``df_fit_ci95_details`` on the fitter for per-endpoint status,
         reasons and the bound factors attempted during profiling.
         """
-        for kf in self.fittings.values():
-
-            kf.calculate_ci95(
-                shared_smax=shared_smax,
-                fixed_t0=fixed_t0,
-                fit_ktr=fit_ktr
-            )
-
+        options = dict(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=fit_ktr)
+        try:
+            for name, kf in self.fittings.items():
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    self._surface_attempt(name, kf, "rss", legacy=True, **options)
+                else:
+                    kf.calculate_ci95(**options)
+        finally:
+            self._refresh_after_batch()
         return None
 
     def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):
