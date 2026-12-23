@@ -527,10 +527,7 @@ class SensorgramTextExperiment(SurfaceBasedExperiment):
         self.create_unique_sensor_names()
         self.traces_loaded = True
 
-    def _append_sensor_clock(self, sensor):
-        """Keep the imported phase boundaries through renames and successive copies."""
-        super()._append_sensor_clock(sensor)
-        self._clock_labels.append(self._clock_labels[sensor])
+    _sensor_metadata = ("_clock_labels",)
 
     def _phase_start_time(self, sensor, step):
         """Look up the sensor-specific phase boundary before falling back to the shared step time."""

@@ -30,6 +30,7 @@ from .utils.quality_checks import (
 )
 
 from .solution_exp import SolutionBasedExp
+from .surface_exp import SurfaceBasedExperiment
 
 
 # Per-group amplitudes and shared parameters, before optional cooperativity.
@@ -203,6 +204,7 @@ class KineticsAnalyzer:
         self.fittings         = {}
         self.fittings_names   = []
         self._postfit_qc_results = {}
+        self.last_invalidation = {"removed": [], "warnings": []}
         self.set_prefit_qc(prefit_qc)
         self.set_postfit_qc(postfit_qc)
         self.set_posterror_qc(posterror_qc)
@@ -312,6 +314,48 @@ class KineticsAnalyzer:
         self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
         return self._posterror_qc
 
+    def __setstate__(self, state):
+        """Reconnect source tracking when restoring an analyzer."""
+        vars(self).update(state)
+        for experiment in self.experiments.values():
+            if isinstance(experiment, SurfaceBasedExperiment):
+                experiment._register_analyzer(self)
+
+    def _sensors_changed(self, experiment, sensors):
+        names = {name for name, run in self.experiments.items() if run is experiment}
+        if names:
+            self._invalidate_surface_results(names, sensors)
+
+    def _invalidate_surface_results(self, experiments, sensors=None):
+        """Only generated fits depending on the modified inputs become obsolete."""
+        removed = [
+            name for name, fit in self.fittings.items()
+            if any(run in experiments and (sensors is None or sensor in sensors)
+                   for run, sensor in getattr(fit, "surface_sources", ()))
+        ]
+        self.last_invalidation = {"removed": removed, "warnings": []}
+        if removed:
+            for name in removed:
+                del self.fittings[name]
+                self.postfit_qc_results.pop(name, None)
+            self.fittings_names = list(self.fittings)
+            self.last_invalidation["warnings"] = self._refresh_after_batch(invalidated=True)
+
+    def _refresh_after_batch(self, *, invalidated=False):
+        """Report a stale neighbor without undoing completed operations."""
+        try:
+            self._refresh_kinetic_table()
+        except ValueError as exc:
+            if invalidated:
+                self.fit_params_kinetics_all = self.fit_params_kinetics_all.iloc[:0].copy()
+                outcome = "Cleared the combined kinetic table"
+            else:
+                outcome = "Previous combined kinetic table retained"
+            message = f"{outcome} because refresh failed. {exc}"
+            warnings.warn(message, stacklevel=3)
+            return [message]
+        return []
+
     def delete_experiment(self, experiment_names):
         """
         Delete experiment(s) from the analyzer.
@@ -332,6 +376,8 @@ class KineticsAnalyzer:
                 del self.experiments[experiment_name]
                 self.experiment_names.remove(experiment_name)
 
+        self._invalidate_surface_results(set(experiment_names))
+
         return None
 
     def add_experiment(self, experiment, experiment_name):
@@ -348,6 +394,8 @@ class KineticsAnalyzer:
         self.delete_experiment(experiment_name)
         self.experiments[experiment_name] = experiment
         self.experiment_names.append(experiment_name)
+        if isinstance(experiment, SurfaceBasedExperiment):
+            experiment._register_analyzer(self)
 
         return None
 
@@ -933,6 +981,8 @@ class KineticsAnalyzer:
             )
 
             fit.get_steady_state()
+            # Validated rows include omitted injections that determine restarts.
+            fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
             generated[unq] = fit
 
         return generated, messages
