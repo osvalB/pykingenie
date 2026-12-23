@@ -31,7 +31,7 @@ from .utils.quality_checks import (
 
 from .solution_exp import SolutionBasedExp
 from .surface_exp import SurfaceBasedExperiment
-from .surface_results import SurfaceResults
+from .surface_results import SurfaceResults, _unavailable
 
 
 # Per-group amplitudes and shared parameters, before optional cooperativity.
@@ -789,7 +789,7 @@ class KineticsAnalyzer(SurfaceResults):
         staged.fittings_names = list(generated)
         eligibility = {}
         if preview and self.prefit_qc is not False:
-            eligibility = staged.classify_fittings(steady_state_model=steady_state_model, fit_sigma=fit_sigma)
+            eligibility = staged._preview_surface(steady_state_model, fit_sigma)
         self._set_surface_fittings(generated, append=datasets is not None)
         return {
             "generated": list(generated),
@@ -1421,11 +1421,17 @@ class KineticsAnalyzer(SurfaceResults):
         try:
             verdict = classify(fitting_names=(name,)).get(name)
         except Exception as error:
+            reason = str(error) or type(error).__name__
+            assessment = _unavailable(True, f"Post-fit QC could not be evaluated ({reason}).")
             verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+        else:
+            assessment = verdict
         if verdict is None:
             kind = 'steady-state' if steady_state else 'kinetic'
+            assessment = _unavailable(True, f"Post-fit QC could not be evaluated (missing {kind} bounds).")
             verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated without {kind} bounds']}
         self._postfit_qc_results[name] = verdict
+        return assessment
 
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False,
                                     *, datasets=None, return_report=False):
@@ -1475,11 +1481,11 @@ class KineticsAnalyzer(SurfaceResults):
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
         view = self._surface_selection(datasets)
-        preview = {} if force or self.prefit_qc is False else view.classify_fittings(
-            steady_state_model=fitting_model, fit_sigma=fit_sigma)
+        preview = {} if self.prefit_qc is False else view._preview_surface(
+            fitting_model, fit_sigma, strict=not force)
         classification = {} if force else preview
         self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
-        failures, notes = {}, {}
+        failures, notes, assessments = {}, {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         blocked = {name: classification[name]["reasons"]["steady_state"] for name in not_allowed}
         for name, kf in view.fittings.items():
@@ -1516,13 +1522,13 @@ class KineticsAnalyzer(SurfaceResults):
                         kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
                 else:
-                    self._record_postfit_qc(name, steady_state=True)
+                    assessments[name] = self._record_postfit_qc(name, steady_state=True)
             else:
                 blocked[name] = "Single-cycle data support kinetics only."
                 kf._set_default_smax_factor()
         settings = {"fit_sigma": fit_sigma} if fitting_model == "two_to_one" else {}
         report = self._record_batch(view, "steady_state", fitting_model, settings, force,
-                                    preview, blocked, failures, notes)
+                                    preview, blocked, failures, notes, assessments)
         return report if return_report else None
 
     def submit_fitting_solution(self, fitting_model='single', **kwargs):
@@ -1685,7 +1691,7 @@ class KineticsAnalyzer(SurfaceResults):
         successful_fits = []
         failed_fits = []
         view = self._surface_selection(datasets)
-        preview = {} if force or self.prefit_qc is False else view.classify_fittings()
+        preview = {} if self.prefit_qc is False else view._preview_surface(strict=not force)
         classification = {} if force else preview
         if fitting_model in heterogeneous_ligand_models:
             for key, grid in (("Kd1_values", Kd1_values), ("Kd2_values", Kd2_values)):
@@ -1702,7 +1708,7 @@ class KineticsAnalyzer(SurfaceResults):
                     except Exception as exc:
                         raise ValueError(f"{name}: cannot initialize Kd grid ({exc}).") from exc
         self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
-        failures, notes = {}, {}
+        failures, notes, assessments = {}, {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         blocked = {name: classification[name]["reasons"]["kinetics"] for name in not_allowed}
         for name, kf in view.fittings.items():
@@ -1770,7 +1776,7 @@ class KineticsAnalyzer(SurfaceResults):
                 continue
             else:
                 successful_fits.append(kf)
-                self._record_postfit_qc(name)
+                assessments[name] = self._record_postfit_qc(name)
 
             if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
                 try:
@@ -1801,7 +1807,7 @@ class KineticsAnalyzer(SurfaceResults):
         if fitting_model in heterogeneous_ligand_models:
             settings.update(Kd1_values=Kd1_values, Kd2_values=Kd2_values)
         report = self._record_batch(view, "kinetics", fitting_model, settings, force,
-                                    preview, blocked, failures, notes)
+                                    preview, blocked, failures, notes, assessments)
         return report if return_report else (successful_fits, failed_fits)
 
     def calculate_leave_one_out_errors(self):
