@@ -1,13 +1,14 @@
 """Public API for surface- and solution-based kinetic analysis."""
 
 from .main              import KineticsAnalyzer
+from .surface_uncertainty import loo_applicable
 from .qc                import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
 from .fitter_solution   import KineticsFitterSolution
 from .fitter_surface    import KineticsFitter
 from .octet             import OctetExperiment
 from .gator             import GatorExperiment
 from .kingenie_solution import KinGenieCsvSolution
-from .kingenie_surface  import KinGenieCsv
+from .kingenie_surface  import KinGenieCsv, surface_csv_tables, write_surface_csv, read_surface_fitter
 from .surface_csv       import SurfaceCsvExperiment
 from .biacore           import BiacoreExperiment
 from .spr_text          import SprTextExperiment

@@ -60,6 +60,20 @@ print(fit.C50)  # Free analyte concentration in µM at half site occupancy
 plot_association_dissociation(analysis).show()
 ```
 
+To reanalyse a prepared surface dataset, write the fitter directly. The raw CSV keeps all cycles in one file and restores the sample ID, timing, capacity groups, restart positions and QC baselines by default.
+
+```python
+from pykingenie import read_surface_fitter, write_surface_csv
+
+write_surface_csv(fit, "sample.csv")
+repeat = KineticsAnalyzer()
+restored = read_surface_fitter("sample.csv")
+repeat.add_fitting(restored, restored.sample_id)
+repeat.submit_kinetics_fitting(shared_smax=True)
+```
+
+Use the same model and fit settings as the original analysis. To analyse several exports together, call `analysis.load()` once per file in a fresh analyzer before merging the sample table. Matching declared sample IDs give a joint fit. Files without IDs get separate names based on their filenames. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
+
 `C50` is the analyte concentration at which half the ligand sites are occupied at
 equilibrium, assuming negligible analyte depletion and no surface avidity.
 The [C50 guide](docs/c50.rst) explains when half occupancy differs from half

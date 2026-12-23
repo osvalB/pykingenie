@@ -487,7 +487,24 @@ def _noise_residuals(time, signal, boundary, window):
     return signal - np.polyval(np.polyfit(offsets, signal, 1), offsets)
 
 
-def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20):
+def _corrected_residuals(time, signal, boundary, window, count):
+    """Estimate endpoint deviations from local averages outside the correction."""
+    offsets = np.asarray(time[count:], dtype=float) - boundary
+    values = np.asarray(signal[count:], dtype=float)
+    valid = np.isfinite(offsets) & (np.abs(offsets) <= window) & np.isfinite(values)
+    indices = np.flatnonzero(valid)
+    if indices.size < count:
+        return np.array([])
+    # Restrict the span without closing gaps between valid time-response pairs.
+    span = slice(indices[0], indices[-1] + 1)
+    values = np.where(valid[span], values[span], np.nan)
+    windows = np.lib.stride_tricks.sliding_window_view(values, count)
+    residuals = windows[:, 0] - windows.mean(axis=1)
+    residuals = residuals[np.isfinite(residuals)]
+    return residuals - np.median(residuals) if residuals.size else residuals
+
+
+def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20, correction_npoints=None):
     """
     Estimate the noise of the jump between association and dissociation.
 
@@ -510,16 +527,27 @@ def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20):
     window : float, optional
         Seconds of each step, counted from the transition, used to estimate the
         noise. Default is 20.
+    correction_npoints : int or None, optional
+        When given, exclude the correction samples and use deviations of
+        endpoints from local means of this width. A one-point correction
+        eliminates the gap.
 
     Returns
     -------
     float
         Noise of the jump, in signal units. NaN if either step has fewer than 5
-        usable points in the window.
+        usable residuals in the window.
     """
+    if not len(time_disso) or not np.isfinite(time_disso[0]):
+        return np.nan
+    if correction_npoints == 1:
+        return 0.0
     boundary = time_disso[0]
-    residuals = [_noise_residuals(time_assoc[::-1], assoc[::-1], boundary, window),
-                 _noise_residuals(time_disso, disso, boundary, window)]
+    phases = [(time_assoc[::-1], assoc[::-1]), (time_disso, disso)]
+    if correction_npoints is None:
+        residuals = [_noise_residuals(t, y, boundary, window) for t, y in phases]
+    else:
+        residuals = [_corrected_residuals(t, y, boundary, window, correction_npoints) for t, y in phases]
     if min(map(len, residuals)) < 5:
         return np.nan
 
@@ -529,7 +557,7 @@ def inter_step_noise(time_assoc, assoc, time_disso, disso, window=20):
     return float(median_abs_deviation(np.subtract.outer(after, before), axis=None, scale='normal'))
 
 
-def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
+def inter_step_jumps(fit, threshold, noise_multiplier, noise_window, correction_npoints=None):
     """
     Measure and flag the jump between association and dissociation of each trace.
 
@@ -548,6 +576,8 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
         only the relative cutoff is used and the noise is not estimated.
     noise_window : float
         Seconds on each side of the transition used to estimate the noise.
+    correction_npoints : int or None, optional
+        Width of the applied inter-step correction, if any.
 
     Returns
     -------
@@ -578,7 +608,7 @@ def inter_step_jumps(fit, threshold, noise_multiplier, noise_window):
 
         noise = np.nan
         if noise_multiplier is not None and np.isfinite(jump):
-            noise = inter_step_noise(time_assoc, assoc, time_disso, disso, noise_window)
+            noise = inter_step_noise(time_assoc, assoc, time_disso, disso, noise_window, correction_npoints)
 
         if not np.isfinite(jump):
             flag = 'not_evaluated'

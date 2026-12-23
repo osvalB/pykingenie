@@ -2,9 +2,13 @@
 
 from collections import Counter
 from copy import copy
-from .surface_selection import prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN
+from .surface_selection import (
+    allocate_sample_ids, available_sample_id, combine_surface_selections, inferred_sample_ids,
+    prepare_sample_rows, validate_trim_time, _TO_MICROMOLAR, _DOSE_COLUMN,
+)
 from dataclasses import replace
 from fractions import Fraction
+from functools import partial
 from typing import Literal
 import warnings
 
@@ -31,7 +35,7 @@ from .utils.quality_checks import (
 
 from .solution_exp import SolutionBasedExp
 from .surface_exp import SurfaceBasedExperiment
-from .surface_results import SurfaceResults
+from .surface_results import SurfaceResults, _unavailable
 
 
 # Per-group amplitudes and shared parameters, before optional cooperativity.
@@ -41,6 +45,14 @@ _STEADY_STATE_COUNTS = {
     'two_to_one_heterogeneous_ligand': (1, 3),
     'heterogeneous_ligand': (1, 3),
 }
+
+
+def _inferred_filename(name, fit):
+    """Only an unedited filename used as the registration key may move."""
+    if (isinstance(fit, KineticsFitter) and name is not None
+            and name == fit.sample_id == fit._inferred_sample_id):
+        return fit._sample_id_base or name
+    return None
 
 
 def _validate_explicit_cycles(data, cycles, assoc_times, disso_times):
@@ -158,6 +170,9 @@ def _rmse_decision(config, scored, flagged, units):
         warn = config.rmse_warn_threshold_percent
         return 'warn', f'fit error of at least {warn:g}% in at least {amount} of the {units}'
     return 'pass', None
+
+
+_DEFAULT_TRIM = object()
 
 
 class KineticsAnalyzer(SurfaceResults):
@@ -520,7 +535,10 @@ class KineticsAnalyzer(SurfaceResults):
         fitting : object
             Fitting object to add.
         fitting_name : str
-            Name of the fitting.
+            Name of the fitting. Provides the sample ID for a surface fitter
+            that does not already have one. Declared IDs take precedence over
+            CSV filenames regardless of load order. On a collision, earlier
+            filename-based fits and their results move to numbered names.
 
         Returns
         -------
@@ -534,25 +552,46 @@ class KineticsAnalyzer(SurfaceResults):
             If an existing results table cannot be refreshed because a fit
             is stale. The registered fits, table and QC verdicts stay intact.
         """
-        table = None
-        if hasattr(self, 'fit_params_kinetics_all'):
-            # Validate the proposed registry once, without copying the fit data
-            # or discarding the previous result if table construction fails.
-            proposed = copy(self)
-            proposed.fittings = self.fittings.copy()
-            proposed.fittings[fitting_name] = fitting
-            proposed.fittings_names = [n for n in self.fittings_names if n != fitting_name]
-            proposed.fittings_names.append(fitting_name)
-            table = proposed.get_fitting_results()
+        base = _inferred_filename(fitting_name, fitting)
+        existing = self.fittings.get(fitting_name)
+        renamed = {}
+        if existing is not fitting and base is not None:
+            fitting_name = available_sample_id(base, self.fittings)
+        elif existing is not fitting and _inferred_filename(fitting_name, existing) is not None:
+            # A late declaration can displace several numbered filenames.
+            # Use the same allocation order as merge_ligand_conc_df.
+            pending = {name: stem for name, fit in self.fittings.items()
+                       if (stem := _inferred_filename(name, fit)) is not None}
+            reserved = set(self.fittings).difference(pending) | {fitting_name}
+            renamed = allocate_sample_ids(pending, reserved)
 
-        if fitting_name in self.fittings_names:
-            del self.fittings[fitting_name]
-            self.fittings_names.remove(fitting_name)
-            self.postfit_qc_results.pop(fitting_name, None)
-        self.fittings[fitting_name] = fitting
-        self.fittings_names.append(fitting_name)
-        if table is not None:
-            self.fit_params_kinetics_all = table
+        # Resolve all keys together so moving A to A (2) cannot overwrite
+        # another fit that is moving from A (2) to A (3).
+        registry = {renamed.get(name, name): fit for name, fit in self.fittings.items()}
+        registry.pop(fitting_name, None)
+        registry[fitting_name] = fitting
+        if hasattr(self, 'fit_params_kinetics_all'):
+            # Validate before changing any IDs, verdicts or cached results.
+            proposed = copy(self)
+            proposed.fittings = registry
+            proposed.fittings_names = list(registry)
+            self.fit_params_kinetics_all = proposed.get_fitting_results()
+
+        self._postfit_qc_results = {
+            renamed.get(name, name): verdict for name, verdict in self.postfit_qc_results.items()
+            if renamed.get(name, name) != fitting_name
+        }
+        for old, new in renamed.items():
+            moved = self.fittings[old]
+            moved._sample_id_base = moved._sample_id_base or old
+            moved.sample_id = moved._inferred_sample_id = new
+        if base is not None:
+            fitting._sample_id_base = base
+            fitting.sample_id = fitting._inferred_sample_id = fitting_name
+        elif isinstance(fitting, KineticsFitter) and fitting.sample_id is None:
+            fitting.sample_id = fitting_name
+        self.fittings = registry
+        self.fittings_names = list(registry)
         return None
 
     def get_experiment_properties(self, variable, fittings=False):
@@ -582,7 +621,8 @@ class KineticsAnalyzer(SurfaceResults):
 
         The combined table keeps an Experiment column when multiple runs
         are registered, even if only one contributes rows. The source
-        tables retain their original names. Keep the injection identifiers
+        tables retain their original names. Unnamed CSVs get distinct
+        filename-based IDs after reserving declared IDs. Keep the injection identifiers
         needed to find the same steps after filtering a source table.
 
         Returns
@@ -590,8 +630,13 @@ class KineticsAnalyzer(SurfaceResults):
         None
         """
         # Imported names can repeat. Use the same keys as generate_fittings.
-        dfs = [exp.ligand_conc_df.assign(Experiment=name)
-               for name, exp in self.experiments.items()]
+        defaults = inferred_sample_ids(self.experiments)
+        dfs = []
+        for name, exp in self.experiments.items():
+            table = exp.ligand_conc_df.assign(Experiment=name)
+            if name in defaults:
+                table["SampleID"] = defaults[name][0]
+            dfs.append(table)
         df = pd.concat(dfs, ignore_index=True)
 
         # Select every curve, unless an import already marked some (for
@@ -719,7 +764,7 @@ class KineticsAnalyzer(SurfaceResults):
             if name in retained
         }
 
-    def generate_fittings(self, df, trim_time=0, *, append=False):
+    def generate_fittings(self, df, trim_time=_DEFAULT_TRIM, *, append=False):
         """
         Generate fitting objects for surface-based experiments from a DataFrame.
 
@@ -741,7 +786,9 @@ class KineticsAnalyzer(SurfaceResults):
             second of each step, where SPR curves show the bulk refractive index
             spike. The points are kept and plotted, and the models still start
             at the beginning of each step, so the fitted rates are not shifted.
-            Default is 0 (every point is fitted).
+            Defaults to the saved trim for PyKinGenie exports and 0 otherwise.
+            Pass 0 explicitly to fit every point. If exports of the same
+            sample have different trims, supply one common value to join them.
         append : bool, optional
             By default, replace all stored surface fittings with this selection.
             An empty selection clears them. Pass True to keep fittings for other
@@ -761,13 +808,14 @@ class KineticsAnalyzer(SurfaceResults):
             If trim_time is invalid, injection metadata is ambiguous or a cycle combines
             overlapping injections from different sensors.
         """
-        validate_trim_time(trim_time)
+        if trim_time is not _DEFAULT_TRIM:
+            validate_trim_time(trim_time)
         rows = prepare_sample_rows(self, df, allow_empty=True)
         generated, messages = self._build_surface_fittings(rows, trim_time)
         self._set_surface_fittings(generated, append=append)
         return messages
 
-    def prepare_surface_fittings(self, samples, trim_time=0, *, datasets=None, preview=True,
+    def prepare_surface_fittings(self, samples, trim_time=_DEFAULT_TRIM, *, datasets=None, preview=True,
                                  steady_state_model="one_to_one", fit_sigma=False,
                                  require_both_phases=False):
         """Validate records or a DataFrame and publish the new fitters atomically.
@@ -779,7 +827,8 @@ class KineticsAnalyzer(SurfaceResults):
         The returned mapping includes generated and retained names, eligibility
         and per-sample unit conversions. Input rows are never modified.
         """
-        validate_trim_time(trim_time)
+        if trim_time is not _DEFAULT_TRIM:
+            validate_trim_time(trim_time)
         conversions = Counter()
         rows = prepare_sample_rows(self, samples, datasets, conversions=conversions,
                                    require_both_phases=require_both_phases)
@@ -789,7 +838,7 @@ class KineticsAnalyzer(SurfaceResults):
         staged.fittings_names = list(generated)
         eligibility = {}
         if preview and self.prefit_qc is not False:
-            eligibility = staged.classify_fittings(steady_state_model=steady_state_model, fit_sigma=fit_sigma)
+            eligibility = staged._preview_surface(steady_state_model, fit_sigma)
         self._set_surface_fittings(generated, append=datasets is not None)
         return {
             "generated": list(generated),
@@ -865,21 +914,40 @@ class KineticsAnalyzer(SurfaceResults):
         if 'Cycle_ID' in df.columns:
             _validate_explicit_cycles(df, cycles_all, time_assoc_all, time_diss_all)
 
-        # Find same samples with different experiment IDs
-        unique_sample = df['SampleID'].unique()
-
         # Build the whole selection before changing the active fittings.
         generated = {}
-        for unq in unique_sample:
+        defaults = inferred_sample_ids(self.experiments)
 
-            sample_rows = df[df['SampleID'] == unq]
-            sample = sample_rows[sample_rows['Select']]
-            unq_smax_id = sample['Smax_ID'].unique()
-            selected = sample[sample['Concentration_micromolar'] > 0]
-            if selected.empty:
-                continue
+        def store_fitter(unq, sample_rows, ids, **options):
+            """Build from the current observations, either with saved or inferred timing."""
+            if trim_time is not _DEFAULT_TRIM:
+                options["trim_time"] = trim_time
+            fit = KineticsFitter(
+                time_assoc_lst=[time_assoc_all[i] for i in ids],
+                association_signal_lst=[assoc_all[i] for i in ids],
+                lig_conc_lst=sample_rows.loc[ids, 'Concentration_micromolar'].tolist(),
+                time_diss_lst=[time_diss_all[i] for i in ids],
+                dissociation_signal_lst=[diss_all[i] for i in ids],
+                smax_id=sample_rows.loc[ids, 'Smax_ID'].tolist(),
+                name_lst=[f"{unq}_id_{smax}" for smax in sample_rows.loc[ids, 'Smax_ID'].unique()],
+                **options,
+            )
 
-            messages.append("Creating a new fitting object for sample: " + unq)
+            fit.sample_id = unq
+            sources = sample_rows.Experiment.unique()
+            if len(sources) == 1 and sources[0] in defaults:
+                assigned, base = defaults[sources[0]]
+                if assigned == unq:
+                    fit._inferred_sample_id = assigned
+                    fit._sample_id_base = base
+            fit.get_steady_state()
+            # Validated rows include omitted injections that determine restarts.
+            fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
+            generated[unq] = fit
+
+        def infer_selection(sample_rows, selected):
+            """Infer timing from acquisition steps for sources without saved linkage."""
+            unq_smax_id = selected["Smax_ID"].unique()
             ids = [row for smax in unq_smax_id
                    for row in selected.index[selected['Smax_ID'] == smax]]
             cycle_indices = {}
@@ -968,17 +1036,9 @@ class KineticsAnalyzer(SurfaceResults):
                 empty = starts_cycle and index not in initial_state_traces
                 association_delays.append(association_delays_all[row] if empty else 0.0)
             phase_switches = [phase_switch_all[i] for i in ids]
-            fit = KineticsFitter(
-                time_assoc_lst=time_assoc_lst,
-                association_signal_lst=[assoc_all[i] for i in ids],
-                lig_conc_lst=selected.loc[ids, 'Concentration_micromolar'].tolist(),
-                time_diss_lst=[time_diss_all[i] for i in ids],
-                dissociation_signal_lst=[diss_all[i] for i in ids],
-                smax_id=selected.loc[ids, 'Smax_ID'].tolist(),
-                name_lst=[f"{unq}_id_{smax}" for smax in selected.loc[ids, 'Smax_ID'].unique()],
+            return ids, dict(
                 is_single_cycle=(cycle_id is not None or any(phase_origin(t) > 1 for t in time_assoc_lst)
                                  or len(time_assoc_lst) == 1),
-                trim_time=trim_time,
                 dissociation_baselines=[baseline_all[i] for i in ids],
                 cycle_id=cycle_id,
                 initial_state_traces=initial_state_traces,
@@ -987,10 +1047,33 @@ class KineticsAnalyzer(SurfaceResults):
                 association_delays=association_delays if any(association_delays) else None,
             )
 
-            fit.get_steady_state()
-            # Validated rows include omitted injections that determine restarts.
-            fit.surface_sources = frozenset(zip(sample_rows.Experiment, sample_rows.Sensor))
-            generated[unq] = fit
+        # Preparation retains only positive selections and their linked history.
+        for unq, sample_rows in df.groupby("SampleID", sort=False):
+            selected = sample_rows[sample_rows["Select"]]
+            messages.append("Creating a new fitting object for sample: " + unq)
+            names = selected.Experiment.unique()
+            if not any(getattr(self.experiments[name], "_export_indices", None) is not None for name in names):
+                ids, options = infer_selection(sample_rows, selected)
+            else:
+                # Keep each file's acquisition order and independent clock.
+                # Native runs in a mixed selection still use their own steps.
+                parts = []
+                for name, source in self.experiments.items():
+                    if name not in names:
+                        continue
+                    block = selected[selected.Experiment == name]
+                    restore = getattr(source, "_export_selection", None)
+                    if restore is None:
+                        parts.append(infer_selection(sample_rows, block))
+                    else:
+                        parts.append(restore(block, joint=len(names) > 1,
+                                             infer=partial(infer_selection, sample_rows, block)))
+                if len(parts) == 1:
+                    ids, options = parts[0]
+                else:
+                    ids, options = combine_surface_selections(
+                        unq, parts, use_saved_trim=trim_time is _DEFAULT_TRIM)
+            store_fitter(unq, sample_rows, ids, **options)
 
         return generated, messages
 
@@ -1421,11 +1504,17 @@ class KineticsAnalyzer(SurfaceResults):
         try:
             verdict = classify(fitting_names=(name,)).get(name)
         except Exception as error:
+            reason = str(error) or type(error).__name__
+            assessment = _unavailable(True, f"Post-fit QC could not be evaluated ({reason}).")
             verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated: {error}']}
+        else:
+            assessment = verdict
         if verdict is None:
             kind = 'steady-state' if steady_state else 'kinetic'
+            assessment = _unavailable(True, f"Post-fit QC could not be evaluated (missing {kind} bounds).")
             verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated without {kind} bounds']}
         self._postfit_qc_results[name] = verdict
+        return assessment
 
     def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False,
                                     *, datasets=None, return_report=False):
@@ -1475,11 +1564,11 @@ class KineticsAnalyzer(SurfaceResults):
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
         view = self._surface_selection(datasets)
-        preview = {} if force or self.prefit_qc is False else view.classify_fittings(
-            steady_state_model=fitting_model, fit_sigma=fit_sigma)
+        preview = {} if self.prefit_qc is False else view._preview_surface(
+            fitting_model, fit_sigma, strict=not force)
         classification = {} if force else preview
         self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
-        failures, notes = {}, {}
+        failures, notes, assessments = {}, {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
         blocked = {name: classification[name]["reasons"]["steady_state"] for name in not_allowed}
         for name, kf in view.fittings.items():
@@ -1516,13 +1605,13 @@ class KineticsAnalyzer(SurfaceResults):
                         kf.clear_fittings()
                     warnings.warn(f"{name}: steady-state fit failed, {error}", stacklevel=2)
                 else:
-                    self._record_postfit_qc(name, steady_state=True)
+                    assessments[name] = self._record_postfit_qc(name, steady_state=True)
             else:
                 blocked[name] = "Single-cycle data support kinetics only."
                 kf._set_default_smax_factor()
         settings = {"fit_sigma": fit_sigma} if fitting_model == "two_to_one" else {}
         report = self._record_batch(view, "steady_state", fitting_model, settings, force,
-                                    preview, blocked, failures, notes)
+                                    preview, blocked, failures, notes, assessments)
         return report if return_report else None
 
     def submit_fitting_solution(self, fitting_model='single', **kwargs):
@@ -1685,7 +1774,7 @@ class KineticsAnalyzer(SurfaceResults):
         successful_fits = []
         failed_fits = []
         view = self._surface_selection(datasets)
-        preview = {} if force or self.prefit_qc is False else view.classify_fittings()
+        preview = {} if self.prefit_qc is False else view._preview_surface(strict=not force)
         classification = {} if force else preview
         if fitting_model in heterogeneous_ligand_models:
             for key, grid in (("Kd1_values", Kd1_values), ("Kd2_values", Kd2_values)):
@@ -1702,7 +1791,7 @@ class KineticsAnalyzer(SurfaceResults):
                     except Exception as exc:
                         raise ValueError(f"{name}: cannot initialize Kd grid ({exc}).") from exc
         self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
-        failures, notes = {}, {}
+        failures, notes, assessments = {}, {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
         blocked = {name: classification[name]["reasons"]["kinetics"] for name in not_allowed}
         for name, kf in view.fittings.items():
@@ -1770,7 +1859,7 @@ class KineticsAnalyzer(SurfaceResults):
                 continue
             else:
                 successful_fits.append(kf)
-                self._record_postfit_qc(name)
+                assessments[name] = self._record_postfit_qc(name)
 
             if compute_k_obs and fitting_model == 'one_to_one' and fitting_region != 'dissociation':
                 try:
@@ -1801,7 +1890,7 @@ class KineticsAnalyzer(SurfaceResults):
         if fitting_model in heterogeneous_ligand_models:
             settings.update(Kd1_values=Kd1_values, Kd2_values=Kd2_values)
         report = self._record_batch(view, "kinetics", fitting_model, settings, force,
-                                    preview, blocked, failures, notes)
+                                    preview, blocked, failures, notes, assessments)
         return report if return_report else (successful_fits, failed_fits)
 
     def calculate_leave_one_out_errors(self):
@@ -1823,18 +1912,18 @@ class KineticsAnalyzer(SurfaceResults):
         successful_fits = []
         failed_fits = []
         
-        for kf in self.fittings.values():
-
+        for name, kf in self.fittings.items():
             try:
-
-                kf.calc_leave_one_out_errors()
-                if kf.df_fit_loo.isna().all(axis=None):
-                    failed_fits.append(kf)
-                    continue
-                successful_fits.append(kf)
-
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    result = self._surface_attempt(name, kf, "loo", legacy=True)
+                    success = result["status"] == "completed"
+                else:
+                    kf.calc_leave_one_out_errors()
+                    success = not kf.df_fit_loo.isna().all(axis=None)
             except Exception:
-                failed_fits.append(kf)
+                success = False
+            (successful_fits if success else failed_fits).append(kf)
+        self._refresh_after_batch()
 
         return successful_fits, failed_fits
 
@@ -1950,14 +2039,15 @@ class KineticsAnalyzer(SurfaceResults):
         ``df_fit_ci95_details`` on the fitter for per-endpoint status,
         reasons and the bound factors attempted during profiling.
         """
-        for kf in self.fittings.values():
-
-            kf.calculate_ci95(
-                shared_smax=shared_smax,
-                fixed_t0=fixed_t0,
-                fit_ktr=fit_ktr
-            )
-
+        options = dict(shared_smax=shared_smax, fixed_t0=fixed_t0, fit_ktr=fit_ktr)
+        try:
+            for name, kf in self.fittings.items():
+                if isinstance(kf, KineticsFitter) and kf.active_fit_result is not None:
+                    self._surface_attempt(name, kf, "rss", legacy=True, **options)
+                else:
+                    kf.calculate_ci95(**options)
+        finally:
+            self._refresh_after_batch()
         return None
 
     def check_rss_precision(self, *, rss_width_warn=None, rss_width_fail=None):
@@ -2192,7 +2282,7 @@ class KineticsAnalyzer(SurfaceResults):
         return get_plotting_df(labels)
 
     def check_inter_step_correction(self, threshold=0.05, noise_multiplier=3.0,
-                                    noise_window_seconds=20.0):
+                                    noise_window_seconds=20.0, *, correction_npoints=None):
         """
         Check for signal jumps between association and dissociation in surface fittings.
 
@@ -2210,6 +2300,10 @@ class KineticsAnalyzer(SurfaceResults):
             With None, only the relative cutoff is used.
         noise_window_seconds : float, optional
             Seconds on each side of the transition used to estimate the noise. Default is 20.
+        correction_npoints : int or None, optional
+            For traces corrected by assoc_inter_step_correction, pass the
+            number of points used on each side. Leave None for uncorrected
+            or association-aligned traces. One point cancels the endpoint gap.
 
         Returns
         -------
@@ -2229,6 +2323,12 @@ class KineticsAnalyzer(SurfaceResults):
             If threshold is negative, if noise_multiplier or noise_window_seconds is not
             positive, or if any of them is not finite.
         """
+        if correction_npoints is not None and (
+            isinstance(correction_npoints, (bool, np.bool_))
+            or not isinstance(correction_npoints, (int, np.integer))
+            or correction_npoints < 1
+        ):
+            raise ValueError("correction_npoints must be a positive integer or None.")
         if not 0 <= threshold < np.inf:
             raise ValueError("threshold must be a finite, nonnegative fraction, got " + repr(threshold))
         if noise_multiplier is not None and not 0 < noise_multiplier < np.inf:
@@ -2242,7 +2342,7 @@ class KineticsAnalyzer(SurfaceResults):
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             traces = inter_step_jumps(
-                self.fittings[name], threshold, noise_multiplier, noise_window_seconds)
+                self.fittings[name], threshold, noise_multiplier, noise_window_seconds, correction_npoints)
             flags = set(traces['Flag'])
             flag = 'warn' if 'warn' in flags else 'pass' if flags == {'pass'} else 'not_evaluated'
             results[name] = {'flag': flag, 'traces': traces}
