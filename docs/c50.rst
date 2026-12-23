@@ -211,6 +211,73 @@ Use ``fit.get_C50(midpoint="proteins")`` to find the concentration where
 This option only changes the answer for the two-site protein models.
 It leaves the stored ``fit.C50`` unchanged.
 
+Comparing C50 across models
+---------------------------
+
+**How much does the predicted midpoint depend on the model?** Fit the
+same observations over the same time range. Check that the models
+count the same sites under the same conditions. If they do, report the
+range of C50 values across plausible models. A narrow range suggests
+that the midpoint is insensitive to the choice of model. Agreement
+alone cannot identify the binding mechanism.
+
+**A lower C50 does not mean a better fit.** Check the residuals for
+systematic errors and look at parameter uncertainty. The Bayesian
+information criterion (BIC) balances fit quality against the number
+of fitted parameters. Use ``fit.compare_saved_fits(sort_by="BIC")``
+to see the lowest BIC first.
+
+The same midpoint can hide different binding curves
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Compare a 1:1 interaction with Kd = 3 µM to the heterogeneous ligand
+example above with Kd1 = 1 µM and Kd2 = 9 µM. Assume equal numbers of
+sites in each population and equal signal per occupied site.
+
+================  =============  =======================
+Free analyte      1:1 occupancy  Heterogeneous occupancy
+================  =============  =======================
+1 µM              25%            30%
+3 µM              50%            50%
+9 µM              75%            70%
+================  =============  =======================
+
+Both models give **C50 = 3 µM**. If you need to predict binding at
+another concentration, compare the full equilibrium curves.
+
+How unequal signals affect the heterogeneous ligand model
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Keep the same affinities and numbers of sites. Now suppose each occupied
+site in population 1 gives three times the signal of one in population 2.
+Population 1 now contributes 75% of the maximum response. The reported
+**C50 falls to 1.61 µM**. At that concentration the signal reaches 50%
+of its maximum, but only **38% of sites** are occupied. The concentration
+for half site occupancy remains **3 µM**.
+
+Immobilization can also change the proportions of accessible sites.
+Before comparing sensors or extrapolating to solution, check whether
+the fitted response fractions represent the site populations you
+expect in each setting. If you cannot establish this, describe the
+result as the concentration for half the maximum signal.
+
+How surface avidity affects a bivalent analyte
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A 1:1 fit to antibody data can absorb the effect of surface avidity
+into its fitted Kd. The bivalent model separates the two binding steps.
+In the antibody example above, the choice depends on your question.
+
+* **Binding in solution.** Use ``C50 = 1 µM`` for the first binding
+  event under the dilute-target assumptions above. A lower C50 from
+  a 1:1 fit to the same sensor data could reflect surface avidity
+  even if the affinity of each arm stays the same.
+* **Site occupancy on this sensor.** Use ``C50_surface = 0.2 µM`` for
+  the fitted Rmax of 40 RU. At this concentration the bivalent model
+  predicts 50% site occupancy but only 30% of Rmax. If you care about
+  the measured response, compare the signals each model predicts at
+  the same analyte concentrations.
+
 Reading results in Python
 -------------------------
 
