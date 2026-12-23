@@ -31,6 +31,7 @@ from .utils.quality_checks import (
 
 from .solution_exp import SolutionBasedExp
 from .surface_exp import SurfaceBasedExperiment
+from .surface_results import SurfaceResults
 
 
 # Per-group amplitudes and shared parameters, before optional cooperativity.
@@ -159,7 +160,7 @@ def _rmse_decision(config, scored, flagged, units):
     return 'pass', None
 
 
-class KineticsAnalyzer:
+class KineticsAnalyzer(SurfaceResults):
     """Coordinate experiment storage, fitting, and result access."""
 
     # Class defaults also cover analyzers saved before QC settings were introduced.
@@ -313,6 +314,12 @@ class KineticsAnalyzer:
         """
         self._posterror_qc = _updated_qc_config(self.posterror_qc, config, _DEFAULT_POSTERROR_QC, changes)
         return self._posterror_qc
+
+    def __copy__(self):
+        """Transient analysis views share experiments without owning them."""
+        view = type(self).__new__(type(self))
+        vars(view).update(vars(self))
+        return view
 
     def __setstate__(self, state):
         """Reconnect source tracking when restoring an analyzer."""
@@ -1420,7 +1427,8 @@ class KineticsAnalyzer:
             verdict = {'flag': 'warn', 'reasons': [f'post-fit QC could not be evaluated without {kind} bounds']}
         self._postfit_qc_results[name] = verdict
 
-    def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False):
+    def submit_steady_state_fitting(self, fitting_model='one_to_one', fit_sigma=False, force=False,
+                                    *, datasets=None, return_report=False):
         """
         Submit steady-state fitting for all fitting objects whose data allow it.
 
@@ -1453,6 +1461,12 @@ class KineticsAnalyzer:
             shared parameters from each group's response amplitudes.
             Single-cycle fittings are always skipped. Default is False.
 
+        datasets : sequence of str, optional
+            Submit only the named fitting datasets.
+        return_report : bool, optional
+            Return a dictionary with per-dataset outcomes and table warnings
+            instead of the default return value.
+
         Returns
         -------
         None
@@ -1460,11 +1474,15 @@ class KineticsAnalyzer:
         if fitting_model not in _STEADY_STATE_COUNTS:
             raise ValueError("Unknown steady-state fitting model: " + fitting_model)
 
-        self._postfit_qc_results = {}
-        classification = {} if force or self.prefit_qc is False else self.classify_fittings(
+        view = self._surface_selection(datasets)
+        preview = {} if force or self.prefit_qc is False else view.classify_fittings(
             steady_state_model=fitting_model, fit_sigma=fit_sigma)
+        classification = {} if force else preview
+        self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
+        failures, notes = {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'steady_state')
-        for name, kf in self.fittings.items():
+        blocked = {name: classification[name]["reasons"]["steady_state"] for name in not_allowed}
+        for name, kf in view.fittings.items():
             # Archive the previous steady-state result before this batch can
             # skip the sample or restore stale predictions on solver failure.
             if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
@@ -1479,8 +1497,10 @@ class KineticsAnalyzer:
                     excluded = classification[name]['excluded_curves'] if name in classification else []
                     if excluded:
                         kf.steady_state_excluded = excluded
-                        warnings.warn(f"{name}: curves left out of the steady-state fit because they did not "
-                                      f"reach equilibrium: {', '.join(map(str, excluded))}.", stacklevel=2)
+                        warning = ("curves left out of the steady-state fit because they did not "
+                                   f"reach equilibrium: {', '.join(map(str, excluded))}.")
+                        notes[name] = [warning]
+                        warnings.warn(f"{name}: {warning}", stacklevel=2)
                     if fitting_model == 'one_to_one':
                         kf.fit_steady_state_one_site()
                     elif fitting_model == 'two_to_one':
@@ -1490,6 +1510,7 @@ class KineticsAnalyzer:
 
                     kf.create_fitting_bounds_table()
                 except Exception as error:
+                    failures[name] = str(error) or type(error).__name__
                     # The fit may have completed before bounds reporting failed.
                     if isinstance(kf, KineticsFitter) and kf.fit_params_ss is not None:
                         kf.clear_fittings()
@@ -1497,9 +1518,12 @@ class KineticsAnalyzer:
                 else:
                     self._record_postfit_qc(name, steady_state=True)
             else:
+                blocked[name] = "Single-cycle data support kinetics only."
                 kf._set_default_smax_factor()
-        self._refresh_kinetic_table()
-        return None
+        settings = {"fit_sigma": fit_sigma} if fitting_model == "two_to_one" else {}
+        report = self._record_batch(view, "steady_state", fitting_model, settings, force,
+                                    preview, blocked, failures, notes)
+        return report if return_report else None
 
     def submit_fitting_solution(self, fitting_model='single', **kwargs):
         """
@@ -1551,7 +1575,7 @@ class KineticsAnalyzer:
                                 Kd2_values=None,
                                 fit_signal_ratio=False,
                                 compute_k_obs=True,
-                                force=False):
+                                force=False, *, datasets=None, return_report=False):
         """
         Fit models to surface-based kinetics data.
 
@@ -1624,6 +1648,12 @@ class KineticsAnalyzer:
             Bypass pre-fit QC for this submission. Post-fit QC still runs when
             enabled. Default is False.
 
+        datasets : sequence of str, optional
+            Submit only the named fitting datasets.
+        return_report : bool, optional
+            Return a dictionary with per-dataset outcomes and table warnings
+            instead of the default return value.
+
         Returns
         -------
         tuple of list
@@ -1654,7 +1684,9 @@ class KineticsAnalyzer:
 
         successful_fits = []
         failed_fits = []
-        classification = {} if force or self.prefit_qc is False else self.classify_fittings()
+        view = self._surface_selection(datasets)
+        preview = {} if force or self.prefit_qc is False else view.classify_fittings()
+        classification = {} if force else preview
         if fitting_model in heterogeneous_ligand_models:
             for key, grid in (("Kd1_values", Kd1_values), ("Kd2_values", Kd2_values)):
                 if grid is not None:
@@ -1662,16 +1694,18 @@ class KineticsAnalyzer:
             if Kd1_values is not None and Kd2_values is not None and min(Kd1_values) >= max(Kd2_values):
                 raise ValueError("Grid search requires at least one Kd pair with Kd1 < Kd2.")
             if Kd1_values is not None or Kd2_values is not None:
-                for name, fit in self.fittings.items():
+                for name, fit in view.fittings.items():
                     if "kinetics" in classification.get(name, {}).get("reasons", {}):
                         continue
                     try:
                         fit.validate_heterogeneous_grid(Kd1_values, Kd2_values, shared_smax=shared_smax)
                     except Exception as exc:
                         raise ValueError(f"{name}: cannot initialize Kd grid ({exc}).") from exc
-        self._postfit_qc_results = {}
+        self._postfit_qc_results = {n: v for n, v in self.postfit_qc_results.items() if n not in view.fittings}
+        failures, notes = {}, {}
         not_allowed = self._fittings_not_allowed(classification, 'kinetics')
-        for name, kf in self.fittings.items():
+        blocked = {name: classification[name]["reasons"]["kinetics"] for name in not_allowed}
+        for name, kf in view.fittings.items():
 
             # Standalone rates can coexist with an active steady-state result.
             if isinstance(kf, KineticsFitter) and kf.fit_params_kinetics is None and hasattr(kf, 'k_obs'):
@@ -1716,6 +1750,7 @@ class KineticsAnalyzer:
 
                 kf.create_fitting_bounds_table()
             except _UnidentifiableAssociation as error:
+                failures[name] = str(error) or type(error).__name__
                 # The failed fit restored the previous model. Keep a valid
                 # steady-state result while reporting standalone observed rates.
                 if kf.fit_params_ss is None:
@@ -1728,6 +1763,7 @@ class KineticsAnalyzer:
                 failed_fits.append(kf)
                 warnings.warn(f"{name}: {error}", stacklevel=2)
             except Exception as error:
+                failures[name] = str(error) or type(error).__name__
                 failed_fits.append(kf)
                 kind = 'dissociation-only' if fitting_region == 'dissociation' else 'kinetics'
                 warnings.warn(f"{name}: {kind} fit failed, {error}", stacklevel=2)
@@ -1740,6 +1776,7 @@ class KineticsAnalyzer:
                 try:
                     kf.fit_single_exponentials()
                 except Exception as error:
+                    notes[name] = [f"k_obs could not be evaluated, {error}"]
                     warnings.warn(f"{name}: k_obs could not be evaluated, {error}", stacklevel=2)
 
         # A skipped fit leaves the old result active, and a failed optimizer
@@ -1751,9 +1788,21 @@ class KineticsAnalyzer:
             ):
                 kf.clear_fittings()
 
-        self._refresh_kinetic_table()
-
-        return successful_fits, failed_fits
+        settings = {"fit_sigma": fit_sigma} if fitting_model == "two_to_one" else {}
+        settings["fitting_region"] = fitting_region
+        if fitting_region != "dissociation":
+            settings["shared_smax"] = shared_smax
+            if fitting_region == "association_dissociation" and fitting_model != "one_to_one_if":
+                settings["fixed_t0"] = fixed_t0
+            if fitting_model == "one_to_one":
+                settings["compute_k_obs"] = compute_k_obs
+        if fitting_model == "one_to_one_if":
+            settings["fit_signal_ratio"] = fit_signal_ratio
+        if fitting_model in heterogeneous_ligand_models:
+            settings.update(Kd1_values=Kd1_values, Kd2_values=Kd2_values)
+        report = self._record_batch(view, "kinetics", fitting_model, settings, force,
+                                    preview, blocked, failures, notes)
+        return report if return_report else (successful_fits, failed_fits)
 
     def calculate_leave_one_out_errors(self):
         """Estimate uncertainty after fitting by leaving out one curve at a time.
