@@ -517,6 +517,12 @@ def test_submit_kinetics_fitting_bivalent_analyte_routing():
     assert fitter.model == 'bivalent_analyte_association_and_dissociation'
     _assert_recovered(fitter)
 
+    # A submitted result keeps both midpoints after the active fit is cleared.
+    fitter.clear_fittings()
+    saved = ka.surface_results('kinetics').fittings['bivalent']
+    assert saved.C50 == saved.get_C50() == saved.Kd1 / 2
+    assert saved.C50_surface == pytest.approx(0.2, rel=0.05)
+    assert fitter.C50 is fitter.C50_surface is None
 
 
 def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():

@@ -669,7 +669,9 @@ class KineticsFitter(KineticsFitterGeneral):
     #: A float for one Rmax or an array in fit table order for multiple
     #: Rmax values. None before fitting and for all other models.
     C50_surface = None
-    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('C50', 'C50_surface')
+    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + (
+        'C50', 'C50_surface', 'dissociation_fit_indices', '_submission_id',
+    )
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
@@ -2372,6 +2374,7 @@ class KineticsFitter(KineticsFitterGeneral):
             predictions = [one_site_dissociation_analytical(t - phase_origin(t), s0, fit[0])
                            for t, s0 in zip(full_times, fit[1:])]
 
+        self.dissociation_fit_indices = tuple(indices)
         predicted_by_trace = dict(zip(indices, predictions))
         self.signal_disso_fit = [
             predicted_by_trace[i] if i in predicted_by_trace else np.full(len(time), np.nan)
