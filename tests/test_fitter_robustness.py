@@ -182,11 +182,6 @@ def _fit_rss(fitter):
                                                     fitter.signal_assoc_fit + fitter.signal_disso_fit))
 
 
-def _kd_app(kon, koff, kc, krev):
-    """Equilibrium dissociation constant of the induced-fit model."""
-    return koff / kon * krev / (kc + krev)
-
-
 # With a conformational step faster than dissociation the curves only fix kon
 # and an apparent koff, and many (kc, krev) fit equally well. With this noise
 # the fit used to stop at the evaluation limit and raise; it now ends as close
@@ -197,8 +192,8 @@ def test_induced_fit_fast_conformational_step_converges(shared_smax):
     fitter, rss_true = _induced_fit_data(*rates, [0.01, 0.03, 0.09, 0.27, 0.81], seed=0)
     fitter.fit_one_site_if_assoc_and_disso(shared_smax=shared_smax)
     assert _fit_rss(fitter) < 1.01 * rss_true
-    np.testing.assert_allclose(_kd_app(fitter.k_on, fitter.k_off, fitter.k_c, fitter.k_rev),
-                               _kd_app(*rates), rtol=0.02)
+    kon, koff, kc, krev = rates
+    np.testing.assert_allclose(fitter.C50, koff / kon * krev / (kc + krev), rtol=0.02)
 
 
 def _final_fit_calls(monkeypatch, n_failures):

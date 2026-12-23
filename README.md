@@ -56,7 +56,7 @@ if failed:
     raise RuntimeError("A surface fit failed.")
 fit = fitted[0]
 print(fit.fit_params_kinetics)
-print(fit.Kd_app)  # µM at half occupancy of the surface sites
+print(fit.C50)  # Free analyte concentration in µM at half site occupancy
 plot_association_dissociation(analysis).show()
 ```
 
@@ -74,14 +74,18 @@ repeat.submit_kinetics_fitting(shared_smax=True)
 
 Use the same model and fit settings as the original analysis. To analyse several exports together, call `analysis.load()` once per file in a fresh analyzer before merging the sample table. Matching declared sample IDs give a joint fit. Files without IDs get separate names based on their filenames. [Surface export and reimport](docs/surface_workflows.rst#export-and-reimport)
 
-Surface fits save `Kd_app` automatically. Use `fit.get_apparent_Kd()` for the active fit.
-For 1:1 binding and identical independent sites, this equals the fitted Kd. To count proteins
-with at least one occupied site, use `fit.get_apparent_Kd(midpoint="proteins")`.
-For heterogeneous ligands the calculation assumes equal response per occupied site.
-Bivalent analytes give one value per fitted Rmax. Dissociation alone leaves `Kd_app` as `None`.
+`C50` is the analyte concentration at which half the ligand sites are occupied at
+equilibrium, assuming negligible analyte depletion and no surface avidity.
+The [C50 guide](docs/c50.rst) explains when half occupancy differs from half
+the signal and how depletion changes the total concentration to add in solution
+for 1:1 and bivalent analytes.
 
-When comparing fits on the same observations, read `Kd_app` (µM) directly from the
-row for the settings you want. A model name passed to `get_apparent_Kd` selects the latest
+Surface fits save one `C50` in µM. Dissociation alone leaves it as `None`.
+For two-site proteins, `fit.get_C50(midpoint="proteins")` counts proteins with at
+least one occupied site.
+
+When comparing fits on the same observations, read `C50` (µM) directly from the
+row for the settings you want. A model name passed to `get_C50` selects the latest
 saved fit for that model. Numbered comparison labels such as `model [1]` are for display.
 Give a fit its own name before fitting again to retrieve it later.
 
@@ -89,16 +93,22 @@ Give a fit its own name before fitting again to retrieve it later.
 fit.save_fit_result("shared")  # save the fit above before changing settings
 fit.fit_one_site_assoc_and_disso(shared_smax=False)
 ranked = fit.compare_saved_fits(sort_by="BIC")
-print(ranked[["Model", "Fit settings", "BIC", "Kd_app"]])
-best_kd = ranked.iloc[0]["Kd_app"]
-shared_kd = fit.get_apparent_Kd("shared")
+print(ranked[["Model", "Fit settings", "BIC", "C50", "C50_surface"]])
+best_c50 = ranked.iloc[0]["C50"]
+shared_c50 = fit.get_C50("shared")
 ```
 
 Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_steady_state_fits()` or `analysis.classify_kinetics_fits()` to reassess active fits. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
-For bivalent analytes, `Kd1` is in µM. The reported `Kd2 = k_d2 / k_a2` and its 95% confidence interval are in signal units (RU for SPR or nm for BLI). Either arm can detach from a doubly bound analyte, so the model uses `2 * k_d2` for that transition. The reported ratio uses the per-arm rate `k_d2`.
+### Bivalent analytes
+
+Either arm can bind first, so `fit.C50` is `Kd1 / 2` for the intact analyte without
+surface avidity. For the previous bivalent half-occupancy calculation, read
+`fit.C50_surface`. It includes second-arm binding and gives one value per fitted Rmax.
+Both fields appear in `compare_saved_fits()` for surface experiments.
+[Worked example and migration notes](docs/c50.rst)
 
 ### Configure surface QC
 

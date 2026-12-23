@@ -668,11 +668,18 @@ class KineticsFitter(KineticsFitterGeneral):
     cycle_transitions = None
     phase_switches = None
     association_delays = None
-    #: Free analyte concentration in µM at half surface-site occupancy.
-    #: One value per fitted Rmax for bivalent analytes. None before
-    #: fitting or for dissociation alone. See :meth:`get_apparent_Kd`.
-    Kd_app = None
-    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + ('Kd_app', 'dissociation_fit_indices', '_submission_id')
+    #: Equilibrium analyte concentration in µM for half site occupancy,
+    #: assuming negligible analyte depletion and no surface avidity.
+    #: None before fitting or for dissociation alone. See :meth:`get_C50`
+    #: and the :doc:`/c50` guide.
+    C50 = None
+    #: Bivalent analyte concentration in µM at half surface-site occupancy.
+    #: A float for one Rmax or an array in fit table order for multiple
+    #: Rmax values. None before fitting and for all other models.
+    C50_surface = None
+    _fit_output_attributes = KineticsFitterGeneral._fit_output_attributes + (
+        'C50', 'C50_surface', 'dissociation_fit_indices', '_submission_id',
+    )
 
     def __init__(self,time_assoc_lst,association_signal_lst,lig_conc_lst,
                  time_diss_lst=None,dissociation_signal_lst=None,
@@ -794,32 +801,35 @@ class KineticsFitter(KineticsFitterGeneral):
 
     def _finalize_fit(self):
         super()._finalize_fit()
-        self.Kd_app = None if self.fit_model == 'one_site_dissociation' else self.get_apparent_Kd()
+        self.C50 = None if self.fit_model == 'one_site_dissociation' else self.get_C50()
 
-    def get_apparent_Kd(self, name=None, *, midpoint='sites'):
-        """Return the equilibrium binding midpoint in µM for a surface fit.
+    def get_C50(self, name=None, *, midpoint='sites'):
+        """Return the equilibrium half-occupancy concentration in µM.
 
         Parameters
         ----------
         name : str, optional
             Defaults to the active fit. A model name selects its latest saved
             result. To retrieve a particular configuration, pass the alias
-            given to ``save_fit_result`` or read the ``Kd_app`` column directly
-            from ``compare_saved_fits()`` for the site midpoint. Numbered row
+            given to ``save_fit_result`` or read the ``C50`` column directly
+            from ``compare_saved_fits()`` for the default value. Numbered row
             labels are for display only. The active fit stays unchanged.
         midpoint : {'sites', 'proteins'}, optional
-            'sites' gives the free analyte concentration at half occupancy of
-            the immobilized sites, as stored in Kd_app. 'proteins' counts each
-            immobilized protein with at least one bound analyte once. These
-            differ only for proteins with two binding sites.
+            'sites' counts individual occupied sites and gives the stored
+            ``C50``. For immobilized proteins with two sites, 'proteins'
+            gives the concentration at which half the proteins have at
+            least one occupied site. Both settings give the same result
+            for other models.
 
         Returns
         -------
-        float or numpy.ndarray
-            The fitted Kd for 1:1 binding, including mass transport. Bivalent
-            analytes give one value per fitted Rmax, in fit table order.
-            Heterogeneous ligands use response fractions as site fractions,
-            assuming equal response per occupied site.
+        float
+            Free analyte concentration at the chosen midpoint. With negligible
+            depletion this approximates the total concentration to add.
+            Bivalent analytes give ``Kd1 / 2`` for the first binding event
+            without surface avidity. Use ``C50_surface`` for the midpoint including
+            second-arm binding. Heterogeneous ligands assume equal response
+            per occupied site. See :doc:`/c50` for examples and assumptions.
 
         Raises
         ------
@@ -842,7 +852,7 @@ class KineticsFitter(KineticsFitterGeneral):
         model = state['fit_model']
         params = state['params']
         if model == 'one_site_dissociation':
-            raise ValueError('A dissociation-only fit cannot determine Kd.')
+            raise ValueError('A dissociation-only fit cannot determine C50.')
         if model in ('steady_state_one_site', 'one_site_association',
                      'one_site_association_and_dissociation', 'one_site_mass_transport'):
             return float(params[0])
@@ -850,10 +860,8 @@ class KineticsFitter(KineticsFitterGeneral):
             kon, koff, kc, krev = params[:4]
             return float((koff / kon) * krev / (kc + krev))
         if model == 'bivalent_analyte_association_and_dissociation':
-            # At half occupancy free = AL + 2 AL2 = Rmax / 2.
-            kd1, _, ka2, kd2 = params[:4]
-            values = kd1 / (2 + state['Smax'] * ka2 / kd2)
-            return values.item() if values.size == 1 else values
+            # Either arm can bind first, giving an association rate of 2 * k_on1.
+            return float(params[0] / 2)
         if model in ('steady_state_two_site_heterogeneous_ligand',
                      'two_site_heterogeneous_ligand_association_and_dissociation'):
             if model.startswith('steady_state'):
@@ -875,7 +883,7 @@ class KineticsFitter(KineticsFitterGeneral):
             if midpoint == 'proteins':
                 return float(kd / (1 + np.sqrt(1 + sigma)))
             return float(kd / np.sqrt(sigma))
-        raise ValueError(f'Cannot determine apparent Kd for {model!r}.')
+        raise ValueError(f'Cannot determine C50 for {model!r}.')
 
     @property
     def Smax_upper_bound_factor(self):
@@ -3551,6 +3559,12 @@ class KineticsFitter(KineticsFitterGeneral):
         (RU for SPR or nm for BLI). Both depend on the signal scale.
         Consider ligand density and calibration when comparing surfaces.
 
+        The fit reports two equilibrium midpoints in µM.
+        ``C50 = Kd1 / 2`` describes the first binding event without
+        surface avidity. ``C50_surface = Kd1 / (2 + Rmax / Kd2)`` gives
+        the free analyte concentration at half occupancy of the surface
+        sites for each fitted Rmax.
+
         The model uses the per-arm dissociation rate k_d2. Either arm can
         detach from AL2, so the rate constant for AL2 to AL is ``2 * k_d2``.
         At equilibrium for this step, ``AL * free_ligand / AL2 = 2 * Kd2``,
@@ -3744,6 +3758,10 @@ class KineticsFitter(KineticsFitterGeneral):
             t0_vals = fit[idx:idx + n_unq_smax]
             idx += n_unq_smax
         self.Smax = fit[idx:base_count]
+
+        # At half surface occupancy free ligand = AL + 2 AL2 = Rmax / 2.
+        midpoints = self.Kd1 / (2 + self.Smax * self.k_a2 / self.k_d2)
+        self.C50_surface = midpoints.item() if midpoints.size == 1 else midpoints
 
         rows = len(self.Smax)
         df_fit = pd.DataFrame({

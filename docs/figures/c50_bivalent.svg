@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="680" height="220" viewBox="0 0 680 220" role="img" aria-labelledby="title desc">
+  <title id="title">Three antibodies occupy five of ten surface sites</title>
+  <desc id="desc">Two antibodies each bind two sites. The middle antibody binds one.
+    The five occupied sites are filled and the five free sites are open circles.</desc>
+  <defs>
+    <style>
+      text { font-family: "Helvetica Neue", Arial, sans-serif; text-anchor: middle;
+             font-size: 18px; fill: #193854; font-weight: 600; }
+      .arms { fill: none; stroke: #244e83; stroke-width: 14; stroke-linejoin: round; stroke-linecap: round; }
+      .key { font-size: 17px; font-weight: 400; }
+    </style>
+    <g id="free">
+      <path d="M0 0 V30" stroke="#8699a9" stroke-width="5"/>
+      <circle r="9" fill="white" stroke="#637d91" stroke-width="3"/>
+    </g>
+    <g id="bound">
+      <path d="M0 0 V30" stroke="#116f70" stroke-width="5"/>
+      <circle r="10" fill="#116f70" stroke="white" stroke-width="2"/>
+    </g>
+    <path id="antibody" d="M0 0 V38 M-32 77 L0 38 L32 77" class="arms"/>
+  </defs>
+  <rect width="680" height="220" fill="white"/>
+  <text x="148" y="25">Two arms bound</text>
+  <text x="372" y="25">One arm bound</text>
+  <text x="532" y="25">Two arms bound</text>
+  <use xlink:href="#antibody" x="148" y="48"/>
+  <use xlink:href="#antibody" transform="translate(372 79) rotate(39) translate(0 -38)"/>
+  <use xlink:href="#antibody" x="532" y="48"/>
+  <g transform="translate(0 135)">
+    <use xlink:href="#free" x="52"/>
+    <use xlink:href="#bound" x="116"/>
+    <use xlink:href="#bound" x="180"/>
+    <use xlink:href="#free" x="244"/>
+    <use xlink:href="#free" x="308"/>
+    <use xlink:href="#bound" x="372"/>
+    <use xlink:href="#free" x="436"/>
+    <use xlink:href="#bound" x="500"/>
+    <use xlink:href="#bound" x="564"/>
+    <use xlink:href="#free" x="628"/>
+  </g>
+  <rect x="24" y="163" width="632" height="7" rx="3.5" fill="#b8cad5"/>
+  <circle cx="211" cy="197" r="8" fill="#116f70"/>
+  <text class="key" x="282" y="203">Occupied site</text>
+  <circle cx="384" cy="197" r="7.5" fill="white" stroke="#637d91" stroke-width="3"/>
+  <text class="key" x="434" y="203">Free site</text>
+</svg>

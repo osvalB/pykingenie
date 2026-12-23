@@ -49,3 +49,22 @@ Quickstart
 
    fig = plot_association_dissociation(pyKinetics)
    fig.write_image('test_bli_fitted.png')
+
+Reading the half-occupancy concentration
+----------------------------------------
+
+After a successful surface fit, ``C50`` gives the equilibrium analyte
+concentration in µM for half site occupancy. It assumes negligible
+analyte depletion and excludes surface avidity. For bivalent analytes,
+``C50_surface`` includes the effect of both arms binding to the surface.
+
+.. code-block:: python
+
+   for fit in pyKinetics.fittings.values():
+       if fit.C50 is not None:
+           print(fit.C50)
+       if fit.C50_surface is not None:
+           print(fit.C50_surface)
+
+See :doc:`c50` for model assumptions, examples of analyte depletion in
+solution and how to compare saved fits.
