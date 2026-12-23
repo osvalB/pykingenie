@@ -2199,7 +2199,7 @@ class KineticsAnalyzer(SurfaceResults):
         return get_plotting_df(labels)
 
     def check_inter_step_correction(self, threshold=0.05, noise_multiplier=3.0,
-                                    noise_window_seconds=20.0):
+                                    noise_window_seconds=20.0, *, correction_npoints=None):
         """
         Check for signal jumps between association and dissociation in surface fittings.
 
@@ -2217,6 +2217,10 @@ class KineticsAnalyzer(SurfaceResults):
             With None, only the relative cutoff is used.
         noise_window_seconds : float, optional
             Seconds on each side of the transition used to estimate the noise. Default is 20.
+        correction_npoints : int or None, optional
+            For traces corrected by assoc_inter_step_correction, pass the
+            number of points used on each side. Leave None for uncorrected
+            or association-aligned traces. One point cancels the endpoint gap.
 
         Returns
         -------
@@ -2236,6 +2240,12 @@ class KineticsAnalyzer(SurfaceResults):
             If threshold is negative, if noise_multiplier or noise_window_seconds is not
             positive, or if any of them is not finite.
         """
+        if correction_npoints is not None and (
+            isinstance(correction_npoints, (bool, np.bool_))
+            or not isinstance(correction_npoints, (int, np.integer))
+            or correction_npoints < 1
+        ):
+            raise ValueError("correction_npoints must be a positive integer or None.")
         if not 0 <= threshold < np.inf:
             raise ValueError("threshold must be a finite, nonnegative fraction, got " + repr(threshold))
         if noise_multiplier is not None and not 0 < noise_multiplier < np.inf:
@@ -2249,7 +2259,7 @@ class KineticsAnalyzer(SurfaceResults):
             if not isinstance(self.fittings[name], KineticsFitter):
                 continue
             traces = inter_step_jumps(
-                self.fittings[name], threshold, noise_multiplier, noise_window_seconds)
+                self.fittings[name], threshold, noise_multiplier, noise_window_seconds, correction_npoints)
             flags = set(traces['Flag'])
             flag = 'warn' if 'warn' in flags else 'pass' if flags == {'pass'} else 'not_evaluated'
             results[name] = {'flag': flag, 'traces': traces}
