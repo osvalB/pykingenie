@@ -92,7 +92,7 @@ def test_generate_fittings_a():
     assert len(pyKinetics.fittings) == 0, "No fittings should be generated when all sensors are deselected."
 
 
-def test_generate_fittings():
+def test_generate_fittings_and_submit_steady_state_fitting():
 
     bli.align_association(bli.sensor_names)
     bli.align_dissociation(bli.sensor_names)
@@ -111,15 +111,16 @@ def test_generate_fittings():
 
     assert len(pyKinetics.fittings_names) > 0
 
-def test_submit_steady_state_fitting():
-
-    pyKinetics.submit_steady_state_fitting()
-
-    Kd_ss = pyKinetics.get_experiment_properties('Kd_ss', fittings=True)
-
-    expected = [0.019602607912092396]
-
-    assert np.allclose(Kd_ss, expected), f"Expected {expected}, got {Kd_ss}"
+    # Only the four highest Octet concentrations pass the equilibrium check.
+    with pytest.warns(UserWarning, match="equilibrium was not confirmed: 5, 6, 7"):
+        result = pyKinetics.submit_steady_state_fitting(return_report=True)
+    row = result["datasets"]["wt - imd"]
+    assert row["excluded_curves"] == [5, 6, 7]
+    assert row["fitted_curves"] == 4 and row["selected_curves"] == 7
+    fit = pyKinetics.fittings["wt - imd"]
+    assert fit.Kd_ss == pytest.approx(0.01902910, rel=1e-5)
+    np.testing.assert_allclose(fit.fit_params_ss[["Kd_min95", "Kd_max95"]].iloc[0],
+                               [0.01272484, 0.02774446], rtol=1e-4)
 
 
 def test_steady_state_fitting_continues_after_a_failed_fit(monkeypatch):
