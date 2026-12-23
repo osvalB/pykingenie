@@ -387,10 +387,10 @@ class KineticsFitterGeneral:
         pandas.DataFrame
             Model, Fit settings, Parameter count, Reduced χ² and BIC columns,
             indexed by Result. Lower BIC is preferred. Surface fits also include
-            ``Kd_app`` in µM, with a missing value for dissociation alone.
-            For bivalent analytes, ``Kd_app`` is Kd1 / 2 and ``Kd_app_surface``
+            ``C50`` in µM, with a missing value for dissociation alone.
+            For bivalent analytes, ``C50`` is Kd1 / 2 and ``C50_surface``
             gives the half-occupancy concentration in µM for each fitted Rmax.
-            Other surface models leave ``Kd_app_surface`` empty.
+            Other surface models leave ``C50_surface`` empty.
             Empty archives return an empty table with the same columns.
 
         Notes
@@ -435,7 +435,7 @@ class KineticsFitterGeneral:
             })
         columns = ['Result', 'Model', 'Fit settings', 'Parameter count', 'Reduced χ²', 'BIC']
         comparison = pd.DataFrame(rows, columns=columns).set_index('Result')
-        for column in ('Kd_app', 'Kd_app_surface'):
+        for column in ('C50', 'C50_surface'):
             if column in self._fit_output_attributes:
                 comparison[column] = [copy.deepcopy(state.get(column)) for _, state in selected]
         return comparison if sort_by is None else comparison.sort_values('BIC', kind='stable')

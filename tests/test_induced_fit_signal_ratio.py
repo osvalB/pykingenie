@@ -117,6 +117,9 @@ def test_fitter_recovers_signal_ratio(ratio):
                                RATES, rtol=0.05)
     assert fitter.signal_ratio == pytest.approx(ratio, rel=0.02)
     assert fitter.Smax[0] == pytest.approx(SMAX, rel=0.02)
+    # Each bound conformation occupies one site, even when their signals differ.
+    kon, koff, kc, krev = RATES
+    assert fitter.C50 == pytest.approx((koff / kon) * krev / (kc + krev), rel=0.05)
 
     assert 'Signal ratio (AL/ALint)' in fitter.fit_params_kinetics.columns
     assert 'Signal ratio (AL/ALint)' in fitter.fit_params_kinetics_error.columns

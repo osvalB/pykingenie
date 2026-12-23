@@ -56,20 +56,18 @@ if failed:
     raise RuntimeError("A surface fit failed.")
 fit = fitted[0]
 print(fit.fit_params_kinetics)
-print(fit.Kd_app)  # µM at half occupancy of the surface sites
+print(fit.C50)  # Free analyte concentration in µM at half site occupancy
 plot_association_dissociation(analysis).show()
 ```
 
-Surface fits save a single `Kd_app` in µM. Use `fit.get_apparent_Kd()` for the active fit.
-For bivalent analytes this is `Kd1 / 2` for the first binding event. Other models use the
-free analyte concentration at half site occupancy. For 1:1 binding and identical independent
-sites, this equals the fitted Kd. Dissociation alone leaves `Kd_app` as `None`.
-For two-site proteins, use `fit.get_apparent_Kd(midpoint="proteins")` to count proteins
-with at least one occupied site. For heterogeneous ligands the calculation assumes equal
-response per occupied site.
+The [C50 guide](docs/c50.rst) explains what half occupancy means for each model,
+when it differs from half the measured signal, and which assumptions apply in solution.
+Surface fits save one `C50` in µM. Dissociation alone leaves it as `None`.
+For two-site proteins, `fit.get_C50(midpoint="proteins")` counts proteins with at
+least one occupied site.
 
-When comparing fits on the same observations, read `Kd_app` (µM) directly from the
-row for the settings you want. A model name passed to `get_apparent_Kd` selects the latest
+When comparing fits on the same observations, read `C50` (µM) directly from the
+row for the settings you want. A model name passed to `get_C50` selects the latest
 saved fit for that model. Numbered comparison labels such as `model [1]` are for display.
 Give a fit its own name before fitting again to retrieve it later.
 
@@ -77,30 +75,22 @@ Give a fit its own name before fitting again to retrieve it later.
 fit.save_fit_result("shared")  # save the fit above before changing settings
 fit.fit_one_site_assoc_and_disso(shared_smax=False)
 ranked = fit.compare_saved_fits(sort_by="BIC")
-print(ranked[["Model", "Fit settings", "BIC", "Kd_app", "Kd_app_surface"]])
-best_kd = ranked.iloc[0]["Kd_app"]
-shared_kd = fit.get_apparent_Kd("shared")
+print(ranked[["Model", "Fit settings", "BIC", "C50", "C50_surface"]])
+best_c50 = ranked.iloc[0]["C50"]
+shared_c50 = fit.get_C50("shared")
 ```
 
 Use `analysis.classify_fittings()` to check steady-state and kinetic eligibility before fitting. Use `analysis.classify_steady_state_fits()` or `analysis.classify_kinetics_fits()` to reassess active fits. The [surface QC reference](docs/surface_qc.rst) gives the exact thresholds and decisions for multi-cycle and single-cycle data, including single-curve datasets.
 
 The default fit is 1:1. Use `fitting_model` to select mass transport, induced fit, two-site binding with optional cooperativity, heterogeneous ligand, or bivalent analyte. Use `trim_time` in `generate_fittings()` to leave the first seconds of each phase out of the fit. [Analyzer API source](src/pykingenie/main.py) · [Model examples](docs/examples.rst) · [Benchmarks](benchmark/README.md)
 
-### Bivalent analyte affinities
+### Bivalent analytes
 
-Either arm can bind first. The fit uses both binding steps and reports two values in µM.
-
-| Attribute | Formula | Interpretation |
-| --- | --- | --- |
-| `fit.Kd_app` | `Kd1 / 2` | First binding event for the intact analyte, independent of Rmax |
-| `fit.Kd_app_surface` | `Kd1 / (2 + Rmax / Kd2)` | Free analyte concentration at half occupancy of the surface sites, including second-arm binding |
-
-**Migrating existing code** — Use `Kd_app_surface` wherever you previously used the bivalent
-`Kd_app` for surface occupancy. It is a float for one fitted Rmax and an array in fit table
-order for multiple Rmax values. Other models leave it as `None`. Both attributes are also
-available as columns in `compare_saved_fits()` for surface experiments.
-
-`Kd1 = k_off1 / k_on1` is the per-arm affinity in µM. The reported `Kd2 = k_d2 / k_a2` and its 95% confidence interval are in signal units (RU for SPR or nm for BLI). Either arm can detach from a doubly bound analyte, so the model uses `2 * k_d2` for that transition. The reported ratio uses the per-arm rate `k_d2`.
+Either arm can bind first, so `fit.C50` is `Kd1 / 2` for the intact analyte without
+surface avidity. For the previous bivalent half-occupancy calculation, read
+`fit.C50_surface`. It includes second-arm binding and gives one value per fitted Rmax.
+Both fields appear in `compare_saved_fits()` for surface experiments.
+[Worked example and migration notes](docs/c50.rst)
 
 ### Configure surface QC
 

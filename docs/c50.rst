@@ -1,0 +1,200 @@
+Understanding C50
+=================
+
+**How much analyte does it take to occupy half the available binding sites?**
+PyKinGenie estimates this concentration in micromolar (µM) from a surface
+fit. A lower C50 means less analyte is needed to reach half occupancy.
+
+The **ligand** is attached to the sensor. The **analyte** is the molecule
+you add in solution. C50 refers to **free analyte at equilibrium**.
+Free means available to bind. At equilibrium, molecules still bind and
+release, but the average number of occupied sites stays constant.
+
+Which value should I use?
+-------------------------
+
+* **C50** gives one midpoint per fit. For a bivalent analyte, it
+  describes the first binding event, excluding the extra stability
+  gained by attaching both arms to the surface.
+* **C50_surface** gives the midpoint on **this sensor**, where both
+  arms can bind. Each fitted surface capacity has its own answer.
+  Only the bivalent analyte model reports this value.
+* **Kd** is a dissociation constant. In a 1:1 interaction, C50 equals Kd.
+  More complex models can give different C50 values even if the individual
+  binding affinities stay the same.
+
+Why half occupancy can give 30% signal
+--------------------------------------
+
+A bivalent analyte, such as an antibody, can attach to one or two surface
+sites. In this model, each bound molecule contributes the same signal
+whether it uses one arm or both.
+
+.. figure:: figures/c50_bivalent.svg
+   :align: center
+   :width: 680px
+   :alt: Three antibodies occupy five of ten sites. Two antibodies each
+         bind two sites and the third binds one.
+
+   Five occupied sites out of ten give **50% occupancy**. Three bound
+   molecules out of a possible ten give **30% of Rmax**.
+
+Here **Rmax** is the signal if each site holds a separate molecule.
+Half the maximum signal corresponds to half occupancy only when the
+signal is proportional to the number of occupied sites.
+
+A worked example with two arms
+------------------------------
+
+Suppose a fit gives a per-arm dissociation constant **Kd1 = 2 µM**, a
+second-arm constant **Kd2 = 5 RU** and a capacity **Rmax = 40 RU**.
+
+* **First binding event.** Either of two equivalent arms can bind first.
+  The association rate constant for the intact molecule is twice the
+  per-arm rate, while the singly bound molecule has one bond to break.
+  This gives ``C50 = Kd1 / 2 = 1 µM``.
+* **On the sensor.** Once the first arm binds, the second arm can
+  attach to a nearby free ligand. This extra stability is called
+  **avidity**. The midpoint is
+  ``C50_surface = Kd1 / (2 + Rmax / Kd2) = 0.2 µM``.
+  At this concentration the model predicts 12 RU of signal, or 30%
+  of Rmax, as illustrated above.
+
+The fit uses both steps. **Kd1** is the ratio of the first arm's off-rate
+to its on-rate. **Kd2** and its confidence limits use the same signal
+units as Rmax (RU for SPR or nm for BLI). The model assumes the second
+arm's binding rate is proportional to the available surface sites.
+Either arm can detach, giving a total rate of ``2 * k_d2``, but
+``Kd2 = k_d2 / k_a2`` uses the per-arm rate.
+
+Can I use C50 to predict binding in solution?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In this example, **1 µM** estimates how much intact antibody would bind
+half of the soluble targets. Three assumptions matter.
+
+1. **Independent arms.** Each target has one binding site for the antibody.
+   The arms are equivalent and can bind separate targets independently.
+   Clustering or binding twice to one target could add avidity.
+2. **Comparable conditions.** The first-arm rates measured on the sensor
+   also apply in solution. Immobilization can change how accessible a
+   site is, so a surface fit alone cannot establish this.
+3. **Dilute targets.** Binding consumes a negligible fraction of the
+   antibody you add. The free and total antibody concentrations are
+   then approximately equal.
+
+If the targets are abundant, account for the antibody they bind.
+At half occupancy, 4 µM of targets occupy 2 µM of antibody arms.
+Each antibody supplies two arms, so you need an extra 1 µM of antibody.
+With Kd1 of 2 µM, that brings the **total** to 2 µM. In general, the
+required total is ``Kd1 / 2 + total target concentration / 4`` under the
+first two assumptions. PyKinGenie reports C50 without this correction.
+
+**Which molecule are you titrating?** If you add soluble target and ask
+when half of the antibody **arms** are occupied, the free target
+concentration is Kd1. C50 above counts intact antibody molecules added
+to the targets.
+
+How other models calculate C50
+------------------------------
+
+These definitions apply to both steady-state and kinetic fits wherever
+the model is available. They use the **free** analyte concentration at
+equilibrium. The surface model assumes the bulk concentration is
+maintained during association.
+
+1:1 binding and mass transport
+  **C50 = Kd**. For kinetic fits, Kd is the ratio of the off-rate to the
+  on-rate. In the mass transport model, delivery to the surface changes
+  how quickly equilibrium is reached. The equilibrium occupancy is the
+  same once the local and bulk concentrations agree.
+
+Induced fit
+  **Both bound conformations count as occupied.** A bound complex can
+  change conformation at rate ``k_c`` and return at rate ``k_rev``.
+  The midpoint is ``(k_off / k_on) × k_rev / (k_c + k_rev)``.
+  The two states can contribute different signals. Each still occupies
+  one site.
+
+Two identical sites on an immobilized protein
+  **C50 = Kd** for independent sites. With cooperativity,
+  **C50 = Kd / √σ**, where σ is the fitted cooperativity factor.
+  When binding the first analyte makes the second bind more tightly
+  (σ greater than 1), C50 decreases. With weaker second binding
+  (σ less than 1), C50 increases. A doubly bound protein counts twice.
+
+Two populations of immobilized ligand
+  In the **heterogeneous ligand** model, each population binds independently
+  with its own Kd. The fitted ``fraction_site1``, written as *f*, is the
+  fraction of the maximum response from population 1. C50 is the value
+  of *C* that satisfies
+
+  .. math::
+
+     f\frac{C}{K_{D1}+C} + (1-f)\frac{C}{K_{D2}+C} = \frac{1}{2}
+
+  This gives half occupancy if each occupied site produces the same
+  response in both populations. Otherwise it gives half the maximum
+  equilibrium signal. The fit alone cannot distinguish a larger
+  population from a stronger signal per site.
+
+  For example, with Kd1 of 1 µM and Kd2 of 9 µM, a 50% contribution
+  from population 1 gives 3 µM. A 75% contribution gives about 1.61 µM.
+  The geometric mean stored in ``Kd_ss`` for initialization remains
+  3 µM in both cases.
+
+Half the sites or half the proteins?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a protein with two identical independent sites, at C50 each site
+has a 50% chance of being occupied. Only one in four proteins has both
+sites empty. That means **75% of proteins already have at least one
+bound analyte**.
+
+Use ``fit.get_C50(midpoint="proteins")`` to find the concentration where
+50% of proteins have at least one bound analyte. It is
+``Kd / (1 + √(1 + σ))``, about 0.414 × Kd for independent sites (σ = 1).
+This option only changes the answer for the two-site protein models.
+It leaves the stored ``fit.C50`` unchanged.
+
+Reading results in Python
+-------------------------
+
+For a successful surface fit called ``fit``, you can read the stored
+values or look up a saved fit without switching the active model.
+
+.. code-block:: python
+
+   print(fit.C50)                  # One value in µM
+   print(fit.C50_surface)          # Bivalent surface midpoint(s), otherwise None
+   fit.save_fit_result("example")
+   print(fit.get_C50("example"))   # Same result as fit.get_C50() for this fit
+   rows = fit.compare_saved_fits(["example"])
+   print(rows[["Model", "C50", "C50_surface"]])
+
+* For bivalent fits, ``C50_surface`` is a float for one Rmax or an array
+  in fit table order for multiple Rmax values.
+* When comparing repeated fits on the same observations, read the row
+  for the settings you want. A model name selects the latest saved fit
+  for that model. Use a saved name to select a specific fit.
+* Before fitting and after a dissociation-only fit, both attributes are
+  ``None``. An off-rate alone cannot establish an equilibrium midpoint.
+  ``get_C50()`` raises a ``ValueError`` if the fit is missing, stale or
+  dissociation-only. Solution fitters do not report these fields.
+
+**Check the evidence behind the number.** A kinetic fit can predict an
+equilibrium that the recorded curve never reached. Steady-state fits
+assume the measured endpoints represent equilibrium. Check the fit
+quality, parameter uncertainty and whether the tested concentrations
+span the predicted midpoint. A poorly constrained population or
+capacity can make C50 an uncertain extrapolation.
+
+Updating existing code
+~~~~~~~~~~~~~~~~~~~~~~
+
+Replace ``get_apparent_Kd()`` with ``get_C50()``. The result names
+``Kd_app`` and ``Kd_app_surface`` become ``C50`` and ``C50_surface``
+in attributes, saved fits and comparison columns. If an older bivalent
+fit reported **one Kd_app per Rmax**, use ``C50_surface`` to reproduce
+that calculation. The new ``C50`` is always a single value for a
+successful bivalent fit.
