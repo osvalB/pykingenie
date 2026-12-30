@@ -501,6 +501,56 @@ def test_dissociation_dose_order_uses_median_margin():
     assert result['window_end_seconds'] == 5.0
 
 
+def test_dose_order_excludes_the_first_loss_crossing_and_every_later_point():
+    """The five-point medians are 100 and 20 despite endpoint outliers."""
+    high = [200, 101, 100, 100, 99, 60, 58, 47, 45, 44, 85, 84, 21, 20, 20, 19, -200]
+    low = np.full(len(high), 100)
+    fit = fitter([low, low + 1], [low, high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    # The point at exactly 44 and the rebound would turn this pass into a warning.
+    assert result['window_end_seconds'] == 8
+    assert result['median_response_difference'] == -1
+    assert result['flag'] == 'pass'
+
+
+@pytest.mark.parametrize('index', [0, 1])
+def test_dose_order_skips_too_few_points_before_loss(index):
+    """Do not extend the window beyond an early crossing to obtain more points."""
+    high = np.r_[np.full(5, 100), np.zeros(5)]
+    high[index] = 0
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.ones(10), high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert result['flag'] == 'not_evaluated'
+    assert result['window_end_seconds'] is None
+    assert result['median_response_difference'] is None
+
+
+def test_dose_order_uses_the_full_high_dose_when_the_lower_wash_is_shorter():
+    """A shorter comparison trace limits the scored time without redefining the drop."""
+    high = np.r_[np.full(5, 100), [90, 80, 70, 60, 50], np.zeros(5)]
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.full(8, 90), high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert result['window_end_seconds'] == 7
+    assert result['flag'] == 'pass'
+
+
+def test_dose_order_loss_uses_replicate_medians_within_each_smax_group():
+    """The outlier replicate must not shorten the first group's comparison."""
+    slow = np.r_[np.full(9, 88), np.zeros(6)]
+    fast = np.r_[np.full(5, 87), np.zeros(10)]
+    low = np.full(15, 100)
+    fit = fitter([np.full(10, x) for x in [110, 110, 110, 100, 110, 100]],
+                 [fast, slow, slow, low, fast, low])
+    fit.lig_conc_lst = [5, 5, 5, 2, 5, 2]
+    fit.smax_id = [0, 0, 0, 0, 1, 1]
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    first, second = result['groups']
+    assert (first['window_end_seconds'], first['flag']) == (8, 'pass')  # Exactly 12% below.
+    assert (second['window_end_seconds'], second['flag']) == (4, 'warn')
+    assert result['flag'] == 'warn'
+
+
 def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
     fit = fitter([np.ones(10), np.full(10, 2.0)], [np.full(3, 2.0), [1.0, np.nan, 1.0]])
     fit.lig_conc_lst = [0.5, 1.0]

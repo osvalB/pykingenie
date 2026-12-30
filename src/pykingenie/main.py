@@ -1320,11 +1320,19 @@ class KineticsAnalyzer(SurfaceResults):
         median across replicates of that dose within the group. No fit is
         needed, only generate_fittings.
 
-        The concentration ratio, duration fraction and response tolerance come
-        from ``prefit_qc``. By default, the comparison concentration is at most
-        half the highest concentration. The check compares the first half of
-        the shared dissociation time and tolerates a 12% lower response at the
-        highest dose.
+        By default, the comparison dose is at most half the highest dose.
+        Stop before the highest dose first loses 70% of its observed
+        dissociation drop. Use the median of its first five and last five
+        dissociation points for the two endpoints, or fewer for short
+        traces to keep the windows separate. With replicates, use the
+        median response at each time. If there is no positive drop, use
+        the first half of the shared time. Change the drop fraction with
+        ``set_prefit_qc(dose_order_loss_fraction=0.7)``.
+
+        At each compared time, add 12% of the absolute lower-dose response
+        to the high-minus-low difference. A negative median of these
+        adjusted differences warns and blocks kinetic fitting. Zero passes.
+        Dose spacing, the fallback window and tolerance also use ``prefit_qc``.
 
         Returns
         -------
@@ -1340,8 +1348,8 @@ class KineticsAnalyzer(SurfaceResults):
               The remaining fields describe that group's comparison.
             - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
             - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
-            - 'window_end_seconds': end of the compared time, in seconds from the first
-              dissociation point.
+            - 'window_end_seconds': last included time in seconds from the first
+              dissociation point. The point reaching the loss threshold is excluded.
             - 'median_response_difference': median over that time of the signal of the highest
               concentration minus the signal of the other one, before applying the tolerance.
 

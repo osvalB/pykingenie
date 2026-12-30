@@ -148,7 +148,14 @@ rising dissociation must end by the start of the late window.
        ``dose_order_min_concentration_ratio``
      - ``2``
      - > 1
-   * - Fraction of the shortest wash to compare (MCK)
+   * - Stop before the highest dose first loses this fraction of its observed
+       dissociation drop (MCK)
+
+       ``dose_order_loss_fraction``
+     - ``0.70``
+     - 0 < x ≤ 1
+   * - Fallback fraction of the shortest wash when the highest dose has
+       no net drop (MCK)
 
        ``dose_order_window_fraction``
      - ``0.50``
@@ -853,15 +860,38 @@ or are skipped, the result is ``kinetics_possible``.
    has at least two finite time and response samples, matching array
    shapes, and strictly increasing 1-D times.
 
-   Rebase every usable dissociation at each of the two doses to its first
-   sample. The window ends at half the shortest usable dissociation duration
-   across the two doses within the group. Use a uniform grid including both ends with
-   ``max(2, smallest in-window sample count across the usable curves)``
-   points. Linearly interpolate each curve onto the grid and take the
-   median across replicates at each grid time for each dose. With those
-   two median responses ``high(t)`` and ``low(t)``, the group warns if
+   Rebase each usable dissociation to its first sample. Determine the
+   cutoff from the highest dose's full dissociation. For one trace, use
+   its observed times and responses. For replicates, linearly interpolate
+   onto a uniform grid spanning their common duration and take the median
+   response at each time. Use the smallest sample count in that duration
+   across replicates, with a minimum of two grid points.
+
+   Let ``start`` and ``end`` be the medians of the first and last five
+   high-dose dissociation points. With fewer than ten points, use
+   ``floor(n / 2)`` at each end to keep them separate. When ``start > end``,
+   stop **before** the first point at or below
+   ``start - 0.70 * (start - end)``. Exclude that point and all later
+   points, even if the signal rebounds. For example, a drop from 100 to
+   20 sets the cutoff at 44. Change the fraction with
+   ``analysis.set_prefit_qc(dose_order_loss_fraction=0.7)``.
+
+   If fewer than two points precede the cutoff, the group is
+   ``not_evaluated``. Otherwise, compare through the last point before
+   the cutoff, limited to the duration shared by both doses. If
+   ``start <= end``, use ``dose_order_window_fraction`` of the shared duration
+   instead (50% by default). ``window_end_seconds`` gives the last included
+   time. The cutoff affects this QC check only. Fitting uses the original
+   dissociation traces.
+
+   Linearly interpolate both doses onto a uniform grid including both ends
+   of the comparison window, using the smallest in-window sample count
+   across all usable curves with a minimum of two points. Take the median
+   across replicates at each grid time for each dose. With those two
+   median responses ``high(t)`` and ``low(t)``, the group warns if
    ``median(high(t) - (low(t) - 0.12 * abs(low(t)))) < 0``.
-   Equality clears the rule. ``median_response_difference`` reports the
+   A zero or positive median passes. This check has no separate ``fail``
+   threshold. ``median_response_difference`` reports the
    unadjusted ``median(high(t) - low(t))``.
 
    A warning in any group blocks kinetic fitting. Otherwise the overall

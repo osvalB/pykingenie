@@ -890,11 +890,13 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     association responses, then the median across replicates of the same
     dose in the group.
 
-    Rebase each curve to its first dissociation point and compare the two
-    responses on a uniform grid over the configured fraction of the shared
-    duration within the group. With replicates, take the median response
-    at each time. A group warns if the median difference after applying
-    the response tolerance is negative.
+    Rebase each curve to its first dissociation point. Stop before the
+    highest dose first loses the configured fraction of its measured drop
+    (70% by default). Estimate the start and end from the first and last
+    five dissociation points. For flat or rising endpoints use the configured
+    fraction of the shared duration instead. Compare the two doses on a
+    uniform grid, taking the median across replicates at each time. A group
+    warns if the median difference after applying the tolerance is negative.
 
     Parameters
     ----------
@@ -917,7 +919,7 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
           The remaining fields describe that group's comparison.
         - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
-        - 'window_end_seconds': end of the compared time, in seconds.
+        - 'window_end_seconds': last included time in seconds from dissociation start.
         - 'median_response_difference': median over the compared time of the signal of the
           highest concentration minus the signal of the other one, before applying the tolerance.
 
@@ -930,6 +932,45 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     if summary is None:
         summary = _group_dose_order(fit, None, [], config)
     return {**summary, 'groups': groups}
+
+
+def _dose_order_grid(traces, end):
+    """Sample a shared interval at the smallest available in-window point count."""
+    count = min(np.searchsorted(time, end, side='right') for time, _ in traces)
+    return np.linspace(0, end, max(2, count))
+
+
+def _dose_order_response(traces, grid):
+    """Return the median across replicate responses at each elapsed time."""
+    return np.median([np.interp(grid, time, response) for time, response in traces], axis=0)
+
+
+def _dose_order_window_end(higher_traces, shared_end, config):
+    """Find the last usable time strictly before the first high-dose loss crossing.
+
+    Measure the drop over the full high-dose dissociation, independent of
+    the lower dose's duration. Use the observed times for a single trace
+    and a common grid over the high-dose replicates' overlap otherwise.
+    Use up to five points per endpoint without overlapping the two ends.
+    Return None if fewer than two points precede the crossing. A nonpositive
+    drop has no loss crossing, so retain the time-based window in that case.
+    """
+    if len(higher_traces) == 1:
+        time, response = higher_traces[0]
+    else:
+        time = _dose_order_grid(higher_traces, min(t[-1] for t, _ in higher_traces))
+        response = _dose_order_response(higher_traces, time)
+
+    n = min(5, len(response) // 2)
+    start, end = np.median(response[:n]), np.median(response[-n:])
+    if start <= end:
+        return shared_end * config.dose_order_window_fraction
+
+    loss = config.dose_order_loss_fraction * (start - end)
+    stop = np.flatnonzero(start - response >= loss)[0]
+    if stop < 2:
+        return None
+    return min(shared_end, time[stop - 1])
 
 
 def _group_dose_order(fit, group_id, curves, config):
@@ -980,14 +1021,14 @@ def _group_dose_order(fit, group_id, curves, config):
     if not all(traces.values()):
         return result
 
-    all_times = [time for group in traces.values() for time, _ in group]
-    window_end = min(time[-1] for time in all_times) * config.dose_order_window_fraction
-    npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
-    grid = np.linspace(0, window_end, max(2, npoints))
-    lower_response, higher_response = [
-        np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
-        for dose in (lower, higher)
-    ]
+    pair = traces[lower] + traces[higher]
+    shared_end = min(time[-1] for time, _ in pair)
+    window_end = _dose_order_window_end(traces[higher], shared_end, config)
+    if window_end is None:
+        return result
+    grid = _dose_order_grid(pair, window_end)
+    lower_response = _dose_order_response(traces[lower], grid)
+    higher_response = _dose_order_response(traces[higher], grid)
     comparison_limit = lower_response - config.dose_order_response_tolerance * np.abs(lower_response)
     inverted = np.median(higher_response - comparison_limit) < 0
     result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),

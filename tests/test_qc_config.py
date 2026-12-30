@@ -80,6 +80,10 @@ def test_analyzers_created_before_configs_use_defaults():
     (PreFitQCConfig, 'equilibrium_max_slope', True),
     (PreFitQCConfig, 'dose_order_min_concentration_ratio', 1),
     (PreFitQCConfig, 'dose_order_window_fraction', 0),
+    (PreFitQCConfig, 'dose_order_loss_fraction', 0),
+    (PreFitQCConfig, 'dose_order_loss_fraction', 1.01),
+    (PreFitQCConfig, 'dose_order_loss_fraction', np.nan),
+    (PreFitQCConfig, 'dose_order_loss_fraction', True),
     (PreFitQCConfig, 'dose_order_response_tolerance', 1.2),
     (PreFitQCConfig, 'below_baseline_window', 0.9),
     (PreFitQCConfig, 'below_baseline_window', (0.9,)),
@@ -163,6 +167,26 @@ def test_configured_dose_order_uses_mck_comparison_window_and_tolerance():
     analyzer.set_prefit_qc(dose_order_min_concentration_ratio=2)
     fit.is_single_cycle = True
     assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'not_evaluated'
+
+
+def test_configured_dose_order_loss_controls_the_window_and_fitting_decision():
+    """The high dose falls from a median of 98 to 2, crossing 70% loss at sample 70."""
+    fit = surface_fit([ASSOCIATION, 1.1 * ASSOCIATION], [np.full_like(TIME, 85), 100 - TIME])
+    analyzer = with_fit(fit)
+    assert analyzer.prefit_qc.dose_order_loss_fraction == 0.7
+    check = analyzer.check_dose_order_inversion()['sample']
+    assert check['window_end_seconds'] == 69
+    assert check['flag'] == 'warn'
+    assert analyzer.classify_fittings()['sample']['flags'][1] == 'kinetics_blocked'
+
+    analyzer.set_prefit_qc(dose_order_loss_fraction=0.4)
+    result = analyzer.classify_fittings()['sample']
+    assert result['dose_order_inversion']['window_end_seconds'] == 40
+    assert result['dose_order_inversion']['flag'] == 'pass'
+    assert result['flags'][1] == 'kinetics_possible'
+
+    analyzer.set_prefit_qc(dose_order_loss_fraction=1)
+    assert analyzer.check_dose_order_inversion()['sample']['window_end_seconds'] == 97
 
 
 def test_configured_rising_and_below_baseline_rules():
