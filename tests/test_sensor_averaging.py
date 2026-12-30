@@ -1,4 +1,4 @@
-"""Averaged traces must represent the same sample and dose at each injection."""
+"""Averaged traces must agree on the sample and any known dose at each injection."""
 
 from copy import deepcopy
 
@@ -65,6 +65,62 @@ def test_average_preserves_injection_metadata_for_fitting():
     analyzer.generate_fittings(mean)
     fit, = analyzer.fittings.values()
     np.testing.assert_allclose(fit.lig_conc_lst, concs)
+
+
+def test_shared_missing_concentration_is_preserved_per_injection():
+    exp = load(concentrations=concs)
+    df = exp.ligand_conc_df
+    df.loc[df.Analyte_location == "6", "Concentration_micromolar"] = np.nan
+    exp.ligand_conc_df = df.sample(frac=1, random_state=12)
+    exp.average(["B1", "A1"], "Mean")
+    mean = exp.ligand_conc_df.query("Sensor == 'Mean'")
+    np.testing.assert_allclose(mean.Concentration_micromolar, [*concs[:2], np.nan, *concs[3:]])
+
+    # Missing doses can be used for preprocessing, but still need a value for fitting.
+    analyzer = KineticsAnalyzer()
+    analyzer.add_experiment(exp, exp.name)
+    analyzer.merge_ligand_conc_df()
+    with pytest.raises(ValueError, match="analyte concentration"):
+        analyzer.generate_fittings(analyzer.combined_ligand_conc_df.query("Sensor == 'Mean'"))
+
+
+@pytest.mark.parametrize("known", [0.0, 0.1])
+@pytest.mark.parametrize("sensor", ["A1", "B1"])
+def test_missing_dose_cannot_match_known_dose(known, sensor):
+    exp = load(concentrations=concs)
+    df = exp.ligand_conc_df
+    df["Concentration_micromolar"] = np.nan
+    df.loc[(df.Sensor == sensor) & (df.Analyte_location == "8"), "Concentration_micromolar"] = known
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="Different concentrations at injection 5"):
+        exp.average(["A1", "B1"])
+    assert_unchanged(exp, before)
+
+
+@pytest.mark.parametrize("invalid", [-0.001, np.inf, -np.inf, "invalid"])
+def test_identical_invalid_doses_are_not_missing(invalid):
+    exp = load(concentrations=concs)
+    exp.ligand_conc_df["Concentration_micromolar"] = invalid
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match="Invalid concentration"):
+        exp.average(["A1", "B1"])
+    assert_unchanged(exp, before)
+
+
+@pytest.mark.parametrize("field, value, reason", [
+    ("SampleID", "different buffer", "Different sample IDs"),
+    ("Smax", 2.0, "Different ligand densities"),
+])
+def test_shared_missing_doses_still_require_matching_metadata(field, value, reason):
+    exp = load(concentrations=concs)
+    df = exp.ligand_conc_df
+    df["Concentration_micromolar"] = np.nan
+    df["Smax"] = 1.0
+    df.loc[(df.Sensor == "B1") & (df.Analyte_location == "8"), field] = value
+    before = deepcopy(exp)
+    with pytest.raises(ValueError, match=reason):
+        exp.average(["A1", "B1"])
+    assert_unchanged(exp, before)
 
 
 @pytest.mark.parametrize("format_name", ["spr", "carterra"])

@@ -382,7 +382,7 @@ class SurfaceBasedExperiment:
         self._subtract_sensor_pairs([(name, reference_sensor) for name in names], inplace)
 
     def _average_metadata(self, sensors):
-        """Match each sensor's dose and sample to the recorded association steps."""
+        """Match samples and doses per association, preserving shared missing doses."""
         locations = ["Loading_location", "Analyte_location"]
         steps = self.df_steps.loc[self.df_steps["Type"] == "ASSOC", ["Loading_location", "Column_location"]]
         steps = steps.rename(columns={"Column_location": "Analyte_location"})
@@ -400,9 +400,12 @@ class SurfaceBasedExperiment:
                     or not injections.isin(rows.index).all()):
                 raise ValueError(f"Expected one metadata row per association for sensor {name!r}")
             rows = rows.reindex(injections)
-            doses = pd.to_numeric(rows["Concentration_micromolar"], errors="coerce").to_numpy(dtype=float)
-            if not np.isfinite(doses).all() or (doses < 0).any():
-                raise ValueError(f"Invalid or missing concentration for sensor {name!r}")
+            raw_doses = rows["Concentration_micromolar"]
+            doses = pd.to_numeric(raw_doses, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            # Only an originally missing value may be NaN after conversion.
+            valid = raw_doses.isna().to_numpy() | (np.isfinite(doses) & (doses >= 0))
+            if not valid.all():
+                raise ValueError(f"Invalid concentration for sensor {name!r}")
             if rows["SampleID"].isna().any():
                 raise ValueError(f"Missing SampleID for sensor {name!r}")
             if first is None:
@@ -417,7 +420,7 @@ class SurfaceBasedExperiment:
                         f"Different ligand densities for sensors {first_name!r} and {name!r}"
                     )
                 # Only allow rounding error, even for very low concentrations.
-                mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0)
+                mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0, equal_nan=True)
                 if mismatch.any():
                     i = mismatch.argmax()
                     raise ValueError(
@@ -428,13 +431,19 @@ class SurfaceBasedExperiment:
 
     @_sensor_edit
     def average(self, list_of_sensor_names, new_sensor_name='Average'):
-        """Average replicate sensors with matching samples and concentrations.
+        """Average sensor responses for matching samples at each injection.
 
-        Each association must have the same sample ID and concentration across
-        sensors. If the table includes Smax, the ligand densities must also
-        match at each injection. The first selected sensor in experiment order supplies the time
-        grid, independent of the order of the input names. Small clock offsets
-        are interpolated separately within each step, as for subtraction.
+        For each association, all selected sensors must have the same sample
+        ID and, when present, the same ligand density (Smax). Concentrations
+        must either agree on a finite, nonnegative value or be missing on
+        every selected sensor for that association. A missing concentration
+        stays missing in the average and cannot match an explicit zero.
+        This allows buffer references to be averaged for subtraction.
+        Fitting still requires known concentrations.
+
+        The first selected sensor in experiment order supplies the time grid,
+        independent of the order of the input names. Small clock offsets are
+        interpolated separately within each step, as for subtraction.
 
         Parameters
         ----------
