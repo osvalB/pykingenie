@@ -120,7 +120,7 @@ For steady-state fits, `analysis.check_steady_state_fit_rmse()` reports each Sma
 
 Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
 
-Adjust the thresholds on an analyzer before submitting fits or classifying results.
+Adjust the thresholds on an analyzer before submitting fits or classifying results. This example uses custom dose-order thresholds of 15% and 35%.
 
 ```python
 analysis.set_prefit_qc(

@@ -850,8 +850,9 @@ or are skipped, the result is ``kinetics_possible``.
 
 3. **Inverted dissociation dose order (MCK only).** Check each ``Smax_ID``
    group independently. Keep the group's highest finite positive concentration
-   fixed. Consider finite positive doses in that group at or below half of
-   it in descending order. Select the first dose whose
+   fixed. Divide that dose by ``dose_order_min_concentration_ratio``
+   (default 2) and consider finite positive doses at or below the result
+   in descending order. Select the first dose whose
    association end is strictly lower than that of the highest dose. Take
    the median of the last five association responses with finite times
    and values per curve, then the median across replicates. Skip lower
@@ -906,14 +907,21 @@ or are skipped, the result is ``kinetics_possible``.
    For example, a constant lower-dose signal of 100 and a higher-dose signal
    of 88, 80 or 70 give ``pass``, ``warn`` or ``fail``, respectively.
    ``median_response_difference`` reports the unadjusted
-   ``median(high(t) - low(t))``. Set both thresholds as fractions.
+   ``median(high(t) - low(t))``. The following example sets all five
+   dose-order options to their defaults. Keep the failure threshold
+   strictly above the passing tolerance.
 
    .. code-block:: python
 
       analysis.set_prefit_qc(
+          dose_order_min_concentration_ratio=2.0,
+          dose_order_loss_fraction=0.70,
+          dose_order_window_fraction=0.50,  # Fallback for no net drop
           dose_order_response_tolerance=0.12,
           dose_order_fail_threshold=0.30,
       )
+      prefit = analysis.surface_qc_config()["prefit"]
+      print(prefit["settings"], prefit["defaults"])
 
    The overall flag is the worst evaluated group flag, with ``fail`` taking
    precedence over ``warn`` and ``warn`` over ``pass``. Only a failure in
