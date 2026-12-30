@@ -864,15 +864,34 @@ def points_before(reached):
     return pairs[0] if len(pairs) else np.nan
 
 
+def _dose_association_end(fit, indices):
+    """Return the median association end across replicates of one dose.
+
+    Use up to five final responses with finite timestamps and values per
+    trace. Ignore empty traces and return NaN when no trace has an endpoint.
+    """
+    ends = []
+    for i in indices:
+        time, response = _kinetic_phase_arrays(fit.time_assoc_lst, fit.assoc_lst, i)
+        _, response = observed_pairs(time, response)
+        if response.size:
+            ends.append(np.median(response[-5:]))
+    return np.median(ends) if ends else np.nan
+
+
 # Added with AI assistance.
 def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     """Compare the early dissociation of the highest concentration with a lower one.
 
-    Only multi-cycle data are compared. The lower dose is selected by the configured
-    minimum concentration ratio. Rebase each curve to its first dissociation point
-    and compare the two responses on a uniform grid over the configured fraction of
-    the shared duration. With replicates, take the median response at each time.
-    The response tolerance allows for different Smax values between sensors.
+    Only multi-cycle data are compared. Among doses meeting the minimum
+    concentration ratio, select the highest one whose association ended
+    strictly below that of the highest dose. Use the median of each curve's
+    last five finite association responses, then the median across replicates.
+
+    Rebase each curve to its first dissociation point and compare the two
+    responses on a uniform grid over the configured fraction of the shared
+    duration. With replicates, take the median response at each time. The
+    response tolerance allows for different Smax values between sensors.
 
     Parameters
     ----------
@@ -917,7 +936,15 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     lower_doses = doses[:-1][doses[:-1] <= higher / config.dose_order_min_concentration_ratio]
     if len(lower_doses) == 0:
         return result
-    lower = lower_doses[-1]
+    higher_end = _dose_association_end(fit, np.flatnonzero(concentrations == higher))
+    if not np.isfinite(higher_end):
+        return result
+    for lower in reversed(lower_doses):
+        lower_end = _dose_association_end(fit, np.flatnonzero(concentrations == lower))
+        if lower_end < higher_end:
+            break
+    else:
+        return result
     result['comparison_concentration_micromolar'] = float(lower)
 
     traces = {lower: [], higher: []}

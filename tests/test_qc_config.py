@@ -151,7 +151,7 @@ def test_fast_decay_uses_configured_cutoffs_and_one_call_overrides():
 
 
 def test_configured_dose_order_uses_mck_comparison_window_and_tolerance():
-    fit = surface_fit([ASSOCIATION] * 2, [np.full_like(TIME, 100), np.full_like(TIME, 90)])
+    fit = surface_fit([ASSOCIATION, 1.1 * ASSOCIATION], [np.full_like(TIME, 100), np.full_like(TIME, 90)])
     analyzer = with_fit(fit)
     assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'pass'
     analyzer.set_prefit_qc(dose_order_response_tolerance=0.05, dose_order_window_fraction=0.25)

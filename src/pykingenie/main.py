@@ -1309,11 +1309,14 @@ class KineticsAnalyzer(SurfaceResults):
     # Added with AI assistance.
     def check_dose_order_inversion(self):
         """
-        Check that the highest concentration keeps the highest signal early in the dissociation.
+        Check for a reversal in dose order between the end of association and early dissociation.
 
-        In multi-cycle data, the highest concentration should start the dissociation with at
-        least the signal of a lower one. A lower signal usually points to a problem in the
-        data. No fit is needed, only generate_fittings.
+        For multi-cycle data, consider lower concentrations in descending
+        order. Use the first that meets the concentration ratio and has a
+        strictly lower response at the end of association. For each curve,
+        take the median of the last five association responses with finite
+        times and values. Then take the median across replicates at each
+        dose. No fit is needed, only generate_fittings.
 
         The concentration ratio, duration fraction and response tolerance come
         from ``prefit_qc``. By default, the comparison concentration is at most

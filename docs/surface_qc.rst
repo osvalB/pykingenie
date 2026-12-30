@@ -836,14 +836,21 @@ or are skipped, the result is ``kinetics_possible``.
    must hold on the **same curve**. A fast dissociation warning from rule 1
    takes precedence over this exception.
 
-3. **Inverted dissociation dose order (MCK only).** Compare the highest
-   finite positive concentration with the highest finite positive concentration
-   at or below half of it. For example, for ``40, 60, 100 nM``, compare 100
-   with 40 nM. If there is no qualifying pair of concentrations or either
-   selected dose has zero usable curves, the result is ``not_evaluated``.
-   The rule does not fall back to a different dose. A usable dissociation has
-   at least two finite time and response samples, matching array shapes,
-   and strictly increasing 1-D times.
+3. **Inverted dissociation dose order (MCK only).** Keep the highest
+   finite positive concentration fixed. Consider finite positive doses at
+   or below half of it in descending order. Select the first dose whose
+   association end is strictly lower than that of the highest dose. Take
+   the median of the last five association responses with finite times
+   and values per curve, then the median across replicates. Skip lower
+   doses without a measurable association end. For example, consider
+   ``5, 2.5, 2, 1 µM``. If 2.5 µM finishes at or above 5 µM and 2 µM
+   finishes below it, compare 5 with 2 µM.
+
+   The result is ``not_evaluated`` if the highest dose lacks an association
+   end, no lower dose qualifies, or either selected dose has no usable
+   dissociation. Once selected, the pair stays fixed. A usable dissociation
+   has at least two finite time and response samples, matching array
+   shapes, and strictly increasing 1-D times.
 
    Rebase every usable dissociation at each of the two doses to its first
    sample. The window ends at half the shortest usable dissociation duration
