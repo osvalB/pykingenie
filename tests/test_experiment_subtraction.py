@@ -37,7 +37,61 @@ def test_missing_and_extra_reading_in_wash(inplace, only_interaction):
     assert_unchanged(ref, before)
 
 
-def test_relative_interaction_clocks_after_different_preparation():
+@pytest.mark.parametrize("only_interaction", [True, False])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_baseline_jitter_uses_linear_interpolation(only_interaction, inplace):
+    exp = load(concentrations=concs)
+    ref = deepcopy(exp)
+    # Two Octet baselines sampled at 5 Hz, with millisecond timing differences.
+    elapsed = np.arange(300) * 0.2
+    x = (3900 + elapsed).astype(np.float32)
+    rx = ((2160 if only_interaction else 3900) + elapsed).astype(np.float32)
+    x[50] += 0.003
+    rx[-1] -= 0.001
+    exp.xs[0][2], ref.xs[0][2] = x, rx
+    exp.ys[0][2] = 2 * (x.astype(float) - x[0]) + 1
+    ref.ys[0][2] = 2 * (rx.astype(float) - rx[0])
+    original, before = deepcopy(exp), deepcopy(ref)
+
+    mode = "interaction" if only_interaction else "all"
+    assert exp.find_experiments_compatibility(ref) == (True, mode)
+    exp.subtract_experiment(ref, inplace=inplace, only_interaction=only_interaction)
+    result = 0 if inplace else len(original.sensor_names)
+    np.testing.assert_allclose(exp.ys[result][2], 1, rtol=0, atol=1e-12)
+    np.testing.assert_array_equal(exp.xs[result][2], original.xs[0][2])
+    if not inplace:
+        np.testing.assert_array_equal(exp.ys[0][2], original.ys[0][2])
+    assert_unchanged(ref, before)
+
+
+def test_baseline_jitter_limit_allows_roundoff_at_ten_percent():
+    exp = load(concentrations=concs)
+    ref = deepcopy(exp)
+    # The 0.5 s interval permits 50 ms, even with roundoff at 182.5 s.
+    ref.xs[0][2][5] += 0.05
+    assert exp.find_experiments_compatibility(ref) == (True, "all")
+
+    ref.xs[0][2][5] += 0.001
+    assert exp.find_experiments_compatibility(ref) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible sampling times"):
+        exp.subtract_experiment(ref, only_interaction=True)
+
+
+@pytest.mark.parametrize("only_interaction", [True, False])
+def test_baseline_interpolation_can_be_disabled(only_interaction):
+    exp = load(concentrations=concs)
+    ref = deepcopy(exp)
+    ref.xs[-1][2][5] += 0.002
+    original = deepcopy(exp)
+
+    assert exp.find_experiments_compatibility(ref, interpolate_baselines=False) == (False, "none")
+    with pytest.raises(ValueError, match="incompatible sampling times"):
+        exp.subtract_experiment(ref, only_interaction=only_interaction, interpolate_baselines=False)
+    assert_unchanged(exp, original)
+
+
+@pytest.mark.parametrize("interpolate_baselines", [True, False])
+def test_relative_interaction_clocks_after_different_preparation(interpolate_baselines):
     exp = load(concentrations=concs)
     ref = deepcopy(exp)
     ref.df_steps = ref.df_steps.iloc[2:].reset_index(drop=True)
@@ -53,11 +107,12 @@ def test_relative_interaction_clocks_after_different_preparation():
             ref.xs[sensor][j] = rx
 
     original = deepcopy(exp)
-    assert exp.find_experiments_compatibility(ref) == (True, "interaction")
+    status = exp.find_experiments_compatibility(ref, interpolate_baselines=interpolate_baselines)
+    assert status == (True, "interaction")
     with pytest.raises(ValueError, match="incompatible"):
         exp.subtract_experiment(ref)
     assert_unchanged(exp, original)
-    exp.subtract_experiment(ref, only_interaction=True)
+    exp.subtract_experiment(ref, only_interaction=True, interpolate_baselines=interpolate_baselines)
     for i, steps in enumerate(exp.ys):
         for j, y in enumerate(steps):
             np.testing.assert_allclose(y, original.ys[i][j] if j < 2 else 0, atol=1e-10)
