@@ -165,6 +165,24 @@ def test_mck_dissociation_dose_inversion_blocks_kinetics():
     assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
 
 
+def test_dose_inversion_in_group_without_global_highest_dose_blocks_kinetics():
+    """The second group can warn even when the first group's higher doses pass."""
+    fit = simulate(k_off=0.05, concentrations=[10, 2, 5, 1])
+    fit.smax_id = [0, 1, 0, 1]
+    fit.disso_lst = [np.full_like(trace, level) for trace, level in zip(fit.disso_lst, (90, 45, 80, 60))]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.classify_fittings()['x']
+
+    assert result['flags'][1] == 'kinetics_blocked'
+    assert 'Smax group 1' in result['reasons']['kinetics']
+    check = result['dose_order_inversion']
+    assert check == kinetics.check_dose_order_inversion()['x']
+    assert [group['flag'] for group in check['groups']] == ['pass', 'warn']
+    assert check['highest_concentration_micromolar'] == 2
+    assert check['comparison_concentration_micromolar'] == 1
+
+
 def test_data_without_dissociation_or_with_few_points():
     association_only = simulate(**MEDIUM)
     association_only.disso_lst = association_only.time_disso_lst = None

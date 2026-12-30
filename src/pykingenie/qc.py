@@ -133,11 +133,11 @@ class PreFitQCConfig:
         Minimum late loss as a fraction of the association end that clears
         a fast decay because a slow phase remains. Default is ``0.1`` (10%).
     dose_order_min_concentration_ratio : float
-        Minimum ratio of highest to comparison dose. Must be greater than 1.
-        Default is ``2.0``.
+        Minimum ratio of highest to comparison dose within each Smax group.
+        Must be greater than 1. Default is ``2.0``.
     dose_order_window_fraction : float
-        Fraction of the shortest usable dissociation duration to compare.
-        Default is ``0.5`` (50%).
+        Fraction of the shortest usable dissociation duration for the
+        selected pair in each group. Default is ``0.5`` (50%).
     dose_order_response_tolerance : float
         Tolerated deficit as a fraction of the absolute lower-dose response.
         Default is ``0.12`` (12%).

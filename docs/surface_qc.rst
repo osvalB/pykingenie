@@ -143,7 +143,7 @@ rising dissociation must end by the start of the late window.
        ``fast_dissociation_slow_phase_loss_fraction``
      - ``0.10``
      - 0 ≤ x ≤ 1
-   * - **Dose order (MCK only).** Minimum ratio of highest to comparison dose.
+   * - **Dose order (MCK only).** Minimum ratio of highest to comparison dose within each Smax group.
 
        ``dose_order_min_concentration_ratio``
      - ``2``
@@ -496,8 +496,8 @@ selection, and association start times.
        Otherwise MCK, including for one curve.
 
 The start times in this table are the times passed to the fitter after import.
-Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
-how post-fit QC counts curves.
+Grouping by ``Smax_ID`` affects the steady-state rules and the MCK dissociation
+dose-order check. It does not change how post-fit QC counts curves.
 
 Excluded injections and starting occupancy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -836,9 +836,10 @@ or are skipped, the result is ``kinetics_possible``.
    must hold on the **same curve**. A fast dissociation warning from rule 1
    takes precedence over this exception.
 
-3. **Inverted dissociation dose order (MCK only).** Keep the highest
-   finite positive concentration fixed. Consider finite positive doses at
-   or below half of it in descending order. Select the first dose whose
+3. **Inverted dissociation dose order (MCK only).** Check each ``Smax_ID``
+   group independently. Keep the group's highest finite positive concentration
+   fixed. Consider finite positive doses in that group at or below half of
+   it in descending order. Select the first dose whose
    association end is strictly lower than that of the highest dose. Take
    the median of the last five association responses with finite times
    and values per curve, then the median across replicates. Skip lower
@@ -846,7 +847,7 @@ or are skipped, the result is ``kinetics_possible``.
    ``5, 2.5, 2, 1 µM``. If 2.5 µM finishes at or above 5 µM and 2 µM
    finishes below it, compare 5 with 2 µM.
 
-   The result is ``not_evaluated`` if the highest dose lacks an association
+   A group is ``not_evaluated`` if its highest dose lacks an association
    end, no lower dose qualifies, or either selected dose has no usable
    dissociation. Once selected, the pair stays fixed. A usable dissociation
    has at least two finite time and response samples, matching array
@@ -854,15 +855,23 @@ or are skipped, the result is ``kinetics_possible``.
 
    Rebase every usable dissociation at each of the two doses to its first
    sample. The window ends at half the shortest usable dissociation duration
-   across the two doses. Use a uniform grid including both ends with
+   across the two doses within the group. Use a uniform grid including both ends with
    ``max(2, smallest in-window sample count across the usable curves)``
    points. Linearly interpolate each curve onto the grid and take the
    median across replicates at each grid time for each dose. With those
-   two median responses ``high(t)`` and ``low(t)``, block if
+   two median responses ``high(t)`` and ``low(t)``, the group warns if
    ``median(high(t) - (low(t) - 0.12 * abs(low(t)))) < 0``.
    Equality clears the rule. ``median_response_difference`` reports the
-   unadjusted ``median(high(t) - low(t))``. SCK always returns
-   ``not_evaluated`` for dose order.
+   unadjusted ``median(high(t) - low(t))``.
+
+   A warning in any group blocks kinetic fitting. Otherwise the overall
+   flag is ``pass`` if any group passes and ``not_evaluated`` if none can be
+   checked. SCK always returns ``not_evaluated``. Inspect
+   ``dose_order_inversion['groups']`` for every group's flag and comparison.
+   The summary gives the first group with the overall flag, including its
+   zero-based fitter ``smax_id``. For example, if one group contains 5 and
+   2 µM and a second contains only 2.5 µM, the first can compare 5 with
+   2 µM. The second has no pair and is skipped.
 
 4. **Rising dissociation.** In MCK, select all highest-dose curves. In SCK
    with cycle IDs, select the final injection of each cycle. Without cycle

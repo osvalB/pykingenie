@@ -431,6 +431,63 @@ def test_dissociation_dose_order_needs_a_strictly_higher_association_end(highest
     assert result['median_response_difference'] is None
 
 
+def test_dose_order_skips_closer_concentrations_from_other_smax_groups():
+    """Only the 2 µM curve shares an Smax group with the 5 µM curve."""
+    fit = fitter([np.full(10, end) for end in (100, 90, 50)],
+                 [np.full(10, level) for level in (70, 85, 45)])
+    fit.lig_conc_lst = [5, 2.5, 2]
+    fit.smax_id = [0, 1, 0]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'pass'
+    assert result['smax_id'] == 0
+    assert result['comparison_concentration_micromolar'] == 2
+    assert result['median_response_difference'] == 25
+    assert [group['flag'] for group in result['groups']] == ['pass', 'not_evaluated']
+
+    # Neither group has a pair that meets a stricter concentration ratio.
+    kinetics.set_prefit_qc(dose_order_min_concentration_ratio=3)
+    assert kinetics.check_dose_order_inversion()['x']['flag'] == 'not_evaluated'
+
+
+def test_dose_order_separates_association_ends_replicates_and_windows_by_smax():
+    """At the same doses, the two groups need different comparisons and time grids."""
+    fit = fitter([np.full(10, end) for end in (10, 100, 12, 80, 5, 60, 9)],
+                 [np.full(n, level) for n, level in
+                  [(11, 8), (21, 50), (11, 11), (21, 70), (11, 4), (21, 40), (11, 6)]])
+    fit.lig_conc_lst = [5, 5, 2.5, 2.5, 2, 2, 5]
+    fit.smax_id = [0, 1, 0, 1, 0, 1, 0]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    first, second = result['groups']
+    assert first['flag'] == 'pass'
+    assert first['comparison_concentration_micromolar'] == 2
+    assert first['window_end_seconds'] == 5
+    assert first['median_response_difference'] == 3
+    assert second['flag'] == 'warn'
+    assert second['comparison_concentration_micromolar'] == 2.5
+    assert second['window_end_seconds'] == 10
+    assert second['median_response_difference'] == -20
+    assert result['smax_id'] == 1
+    assert result == {**second, 'groups': [first, second]}
+
+
+def test_dose_order_cannot_borrow_a_dissociation_from_another_smax_group():
+    fit = fitter([np.full(10, end) for end in (10, 8, 8)],
+                 [np.full(10, 4), [np.nan], np.full(10, 7)])
+    fit.lig_conc_lst = [5, 2, 2]
+    fit.smax_id = [0, 0, 1]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'not_evaluated'
+    assert [group['flag'] for group in result['groups']] == ['not_evaluated'] * 2
+    assert result['window_end_seconds'] is None
+
+
 # Added with AI assistance.
 def test_dissociation_dose_order_uses_median_margin():
     lower = np.full(11, 100.0)

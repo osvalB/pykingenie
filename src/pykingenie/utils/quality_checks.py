@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import median_abs_deviation
 
 from .fitting_surface import _steady_state_dose_groups
-from .processing import _kinetic_phase_arrays
+from .processing import _kinetic_phase_arrays, _kinetic_trace_groups
 from ..qc import _DEFAULT_PREFIT_QC
 from .observations import observed_mask, observed_pairs, phase_origin
 
@@ -881,17 +881,20 @@ def _dose_association_end(fit, indices):
 
 # Added with AI assistance.
 def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
-    """Compare the early dissociation of the highest concentration with a lower one.
+    """Check early dissociation dose order independently in each Smax group.
 
-    Only multi-cycle data are compared. Among doses meeting the minimum
-    concentration ratio, select the highest one whose association ended
-    strictly below that of the highest dose. Use the median of each curve's
-    last five finite association responses, then the median across replicates.
+    Only multi-cycle data are compared. Within each group, start at the
+    highest dose and consider lower doses in descending order. Select the
+    first that meets the minimum concentration ratio and has a strictly
+    lower association end. Use the median of each curve's last five finite
+    association responses, then the median across replicates of the same
+    dose in the group.
 
     Rebase each curve to its first dissociation point and compare the two
     responses on a uniform grid over the configured fraction of the shared
-    duration. With replicates, take the median response at each time. The
-    response tolerance allows for different Smax values between sensors.
+    duration within the group. With replicates, take the median response
+    at each time. A group warns if the median difference after applying
+    the response tolerance is negative.
 
     Parameters
     ----------
@@ -906,10 +909,13 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     dict
         With the keys:
 
-        - 'flag': 'warn' if the median difference exceeds the allowed deficit,
-          'pass' otherwise, or 'not_evaluated' when single-cycle, lacking a qualifying
-          lower dose, or missing usable dissociation at either comparison dose.
-        - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+        - 'flag': 'warn' if any group warns, 'pass' if at least one group
+          passes and none warn, or 'not_evaluated' if no group can be checked.
+        - 'groups': list of individual results in fitter group order. Each
+          has the same fields as the summary except 'groups'.
+        - 'smax_id': zero-based ID of the first group with the overall flag.
+          The remaining fields describe that group's comparison.
+        - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
         - 'window_end_seconds': end of the compared time, in seconds.
         - 'median_response_difference': median over the compared time of the signal of the
@@ -917,8 +923,20 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
 
         Values that were not calculated are None.
     """
+    groups = [_group_dose_order(fit, group_id, curves, config)
+              for group_id, curves in enumerate(_kinetic_trace_groups(fit))]
+    priority = {'warn': 2, 'pass': 1, 'not_evaluated': 0}
+    summary = max(groups, key=lambda group: priority[group['flag']], default=None)
+    if summary is None:
+        summary = _group_dose_order(fit, None, [], config)
+    return {**summary, 'groups': groups}
+
+
+def _group_dose_order(fit, group_id, curves, config):
+    """Compare doses using only the (trace index, concentration) pairs in one Smax group."""
     result = {
         'flag': 'not_evaluated',
+        'smax_id': group_id,
         'highest_concentration_micromolar': None,
         'comparison_concentration_micromolar': None,
         'window_end_seconds': None,
@@ -927,35 +945,38 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     if fit.is_single_cycle or fit.disso_lst is None or fit.time_disso_lst is None:
         return result
 
-    concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
-    doses = np.unique(concentrations[np.isfinite(concentrations) & (concentrations > 0)])
-    if len(doses) < 2:
+    by_dose = {}
+    for i, dose in curves:
+        if dose is None:
+            continue
+        dose = float(dose)
+        if np.isfinite(dose) and dose > 0:
+            by_dose.setdefault(dose, []).append(i)
+    if len(by_dose) < 2:
         return result
-    higher = doses[-1]
-    result['highest_concentration_micromolar'] = float(higher)
-    lower_doses = doses[:-1][doses[:-1] <= higher / config.dose_order_min_concentration_ratio]
-    if len(lower_doses) == 0:
-        return result
-    higher_end = _dose_association_end(fit, np.flatnonzero(concentrations == higher))
+    higher, *lower_doses = sorted(by_dose, reverse=True)
+    result['highest_concentration_micromolar'] = higher
+    higher_end = _dose_association_end(fit, by_dose[higher])
     if not np.isfinite(higher_end):
         return result
-    for lower in reversed(lower_doses):
-        lower_end = _dose_association_end(fit, np.flatnonzero(concentrations == lower))
+    for lower in lower_doses:
+        if lower > higher / config.dose_order_min_concentration_ratio:
+            continue
+        lower_end = _dose_association_end(fit, by_dose[lower])
         if lower_end < higher_end:
             break
     else:
         return result
-    result['comparison_concentration_micromolar'] = float(lower)
+    result['comparison_concentration_micromolar'] = lower
 
     traces = {lower: [], higher: []}
-    for dose, time, response in zip(concentrations, fit.time_disso_lst, fit.disso_lst):
-        if dose not in traces:
-            continue
-        time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        time, response = observed_pairs(time, response)
-        if len(time) < 2 or not (np.diff(time) > 0).all():
-            continue
-        traces[dose].append((time - time[0], response))
+    for dose in traces:
+        for i in by_dose[dose]:
+            time, response = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
+            time, response = observed_pairs(time, response)
+            if len(time) < 2 or not (np.diff(time) > 0).all():
+                continue
+            traces[dose].append((time - time[0], response))
     if not all(traces.values()):
         return result
 

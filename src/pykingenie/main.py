@@ -1311,12 +1311,14 @@ class KineticsAnalyzer(SurfaceResults):
         """
         Check for a reversal in dose order between the end of association and early dissociation.
 
-        For multi-cycle data, consider lower concentrations in descending
-        order. Use the first that meets the concentration ratio and has a
-        strictly lower response at the end of association. For each curve,
-        take the median of the last five association responses with finite
-        times and values. Then take the median across replicates at each
-        dose. No fit is needed, only generate_fittings.
+        For multi-cycle data, check each Smax group independently. Start
+        with the highest concentration in that group and consider lower
+        concentrations in descending order. Use the first that meets the
+        concentration ratio and has a strictly lower response at the end
+        of association. For each curve, take the median of the last five
+        association responses with finite times and values. Then take the
+        median across replicates of that dose within the group. No fit is
+        needed, only generate_fittings.
 
         The concentration ratio, duration fraction and response tolerance come
         from ``prefit_qc``. By default, the comparison concentration is at most
@@ -1329,10 +1331,14 @@ class KineticsAnalyzer(SurfaceResults):
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flag': 'warn' if the median difference exceeds the allowed deficit,
-              'pass' otherwise, or 'not_evaluated' for single-cycle data, no
-              qualifying lower concentration, or unusable dissociation data.
-            - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+            - 'flag': 'warn' if any group warns, 'pass' if at least one group
+              passes and none warn, or 'not_evaluated' if no group can be
+              checked. Single-cycle data always return 'not_evaluated'.
+            - 'groups': individual results in fitter group order, each with
+              the same fields as the summary except 'groups'.
+            - 'smax_id': zero-based ID of the first group with the overall flag.
+              The remaining fields describe that group's comparison.
+            - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
             - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
             - 'window_end_seconds': end of the compared time, in seconds from the first
               dissociation point.
@@ -1382,8 +1388,9 @@ class KineticsAnalyzer(SurfaceResults):
               'steady_state' or 'kinetics'.
             - 'saturation': the low-to-high association-end ratio and flag
               for each Smax group.
-            - 'dose_order_inversion': the result of check_dose_order_inversion
-              for this fitting.
+            - 'dose_order_inversion': results from check_dose_order_inversion
+              for the fitting and each Smax group. A warning in any group
+              blocks kinetics.
             - 'curves': one row per curve, with the one-based curve number,
               concentration, valid association points, association end and noise, normalised slope
               and slope error, points to half, and the equilibrium, decay,
@@ -1440,7 +1447,9 @@ class KineticsAnalyzer(SurfaceResults):
                 elif len(timed) and (timed < config.fast_association_min_points).all() and not has_decay_exception:
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
-                    reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
+                    order = dose_orders[name]
+                    group = f" in Smax group {order['smax_id']}" if len(order['groups']) > 1 else ''
+                    reasons['kinetics'] = f'the highest concentration{group} has a lower early dissociation response'
 
             # Only kinetic fitting discards the start of each association.
             for kind, column, window in (
