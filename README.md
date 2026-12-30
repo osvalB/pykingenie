@@ -123,9 +123,15 @@ Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable 
 Adjust the thresholds on an analyzer before submitting fits or classifying results.
 
 ```python
-analysis.set_prefit_qc(weak_association_min_signal_to_noise=30, dose_order_response_tolerance=0.15)
+analysis.set_prefit_qc(
+    weak_association_min_signal_to_noise=30,
+    dose_order_response_tolerance=0.15,
+    dose_order_fail_threshold=0.35,
+)
 analysis.set_postfit_qc(bounds_relative_tolerance=0.02, rmse_warn_threshold_percent=6, rmse_fail_threshold_percent=12)
 ```
+
+By default, the [multi-cycle dose-order check](docs/surface_qc.rst) passes deficits up to 12%, warns above 12% and below 30%, and fails at 30% or more. Only a failure in an Smax group blocks kinetics under this rule. Keep `dose_order_fail_threshold` above `dose_order_response_tolerance` when changing these settings.
 
 Each setter updates only the supplied fields. For a reusable setup, pass a `PreFitQCConfig` or `PostFitQCConfig` to its setter or to `KineticsAnalyzer(prefit_qc=..., postfit_qc=...)`. Read the current settings on `analysis.prefit_qc` and `analysis.postfit_qc`. A default config instance restores the defaults. Explicit arguments to a diagnostic such as `check_fast_decay()` override its configured values for that call. Standalone diagnostics are available with their defaults when a QC stage is disabled. [QC configuration fields](src/pykingenie/qc.py)
 

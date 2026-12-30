@@ -153,23 +153,30 @@ def test_weak_association_uses_one_second_noise_at_highest_dose(lower_dose_rise,
 
 
 # Added with AI assistance.
-def test_mck_dissociation_dose_inversion_blocks_kinetics():
+@pytest.mark.parametrize('response, flag, kinetics_flag', [
+    (50, 'warn', 'kinetics_possible'),
+    (42, 'fail', 'kinetics_blocked'),
+])
+def test_only_failed_mck_dissociation_dose_inversion_blocks_kinetics(response, flag, kinetics_flag):
+    """A dose-order warning is visible without stopping kinetic or steady-state fitting."""
     fit = simulate(k_off=0.05, concentrations=[0.05, 0.5, 1.0])
-    fit.disso_lst = [np.full_like(trace, response) for trace, response in zip(fit.disso_lst, (0, 60, 50))]
+    fit.disso_lst = [np.full_like(trace, level) for trace, level in zip(fit.disso_lst, (0, 60, response))]
     kinetics = analyzer(x=fit)
 
     result = kinetics.classify_fittings()['x']
 
-    assert result['flags'] == ['steady_state_possible', 'kinetics_blocked']
-    assert result['reasons'] == {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['flags'] == ['steady_state_possible', kinetics_flag]
+    reason = {'kinetics': 'the highest concentration has a lower early dissociation response'}
+    assert result['reasons'] == (reason if flag == 'fail' else {})
+    assert result['dose_order_inversion']['flag'] == flag
     assert result['dose_order_inversion'] == kinetics.check_dose_order_inversion()['x']
 
 
 def test_dose_inversion_in_group_without_global_highest_dose_blocks_kinetics():
-    """The second group can warn even when the first group's higher doses pass."""
+    """A failure in the second group takes precedence over an earlier warning."""
     fit = simulate(k_off=0.05, concentrations=[10, 2, 5, 1])
     fit.smax_id = [0, 1, 0, 1]
-    fit.disso_lst = [np.full_like(trace, level) for trace, level in zip(fit.disso_lst, (90, 45, 80, 60))]
+    fit.disso_lst = [np.full_like(trace, level) for trace, level in zip(fit.disso_lst, (64, 40, 80, 60))]
     kinetics = analyzer(x=fit)
 
     result = kinetics.classify_fittings()['x']
@@ -178,7 +185,8 @@ def test_dose_inversion_in_group_without_global_highest_dose_blocks_kinetics():
     assert 'Smax group 1' in result['reasons']['kinetics']
     check = result['dose_order_inversion']
     assert check == kinetics.check_dose_order_inversion()['x']
-    assert [group['flag'] for group in check['groups']] == ['pass', 'warn']
+    assert [group['flag'] for group in check['groups']] == ['warn', 'fail']
+    assert check['flag'] == 'fail' and check['smax_id'] == 1
     assert check['highest_concentration_micromolar'] == 2
     assert check['comparison_concentration_micromolar'] == 1
 

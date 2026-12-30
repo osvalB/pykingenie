@@ -895,24 +895,28 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     (70% by default). Estimate the start and end from the first and last
     five dissociation points. For flat or rising endpoints use the configured
     fraction of the shared duration instead. Compare the two doses on a
-    uniform grid, taking the median across replicates at each time. A group
-    warns if the median difference after applying the tolerance is negative.
+    uniform grid, taking the median across replicates at each time.
+
+    For each threshold, take the median of the high-dose response minus
+    the lower-dose response plus the threshold times its absolute value.
+    A nonnegative margin at 12% passes. Otherwise, a nonpositive margin
+    at 30% fails and a positive one warns. Only a failure blocks kinetics.
 
     Parameters
     ----------
     fit : KineticsFitter
         Surface fitting with the curves to check. It does not need to be fitted.
     config : PreFitQCConfig, optional
-        Settings for dose spacing, the comparison window, and response
-        tolerance. Defaults to the standard pre-fit settings.
+        Settings for dose spacing, the comparison window and the two
+        response thresholds. Defaults to the standard pre-fit settings.
 
     Returns
     -------
     dict
         With the keys:
 
-        - 'flag': 'warn' if any group warns, 'pass' if at least one group
-          passes and none warn, or 'not_evaluated' if no group can be checked.
+        - 'flag': worst evaluated group flag ('fail', 'warn', 'pass' in
+          descending order), or 'not_evaluated' if no group can be checked.
         - 'groups': list of individual results in fitter group order. Each
           has the same fields as the summary except 'groups'.
         - 'smax_id': zero-based ID of the first group with the overall flag.
@@ -927,7 +931,7 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     """
     groups = [_group_dose_order(fit, group_id, curves, config)
               for group_id, curves in enumerate(_kinetic_trace_groups(fit))]
-    priority = {'warn': 2, 'pass': 1, 'not_evaluated': 0}
+    priority = {'fail': 3, 'warn': 2, 'pass': 1, 'not_evaluated': 0}
     summary = max(groups, key=lambda group: priority[group['flag']], default=None)
     if summary is None:
         summary = _group_dose_order(fit, None, [], config)
@@ -971,6 +975,17 @@ def _dose_order_window_end(higher_traces, shared_end, config):
     if stop < 2:
         return None
     return min(shared_end, time[stop - 1])
+
+
+def _dose_order_flag(higher, lower, config):
+    """Score both thresholds on the same grid, allowing for roundoff at equality."""
+    scale = np.abs(lower)
+    roundoff = 8 * np.finfo(float).eps * np.median(scale)
+    pass_limit = lower - config.dose_order_response_tolerance * scale
+    if np.median(higher - pass_limit) >= -roundoff:
+        return 'pass'
+    fail_limit = lower - config.dose_order_fail_threshold * scale
+    return 'fail' if np.median(higher - fail_limit) <= roundoff else 'warn'
 
 
 def _group_dose_order(fit, group_id, curves, config):
@@ -1029,9 +1044,8 @@ def _group_dose_order(fit, group_id, curves, config):
     grid = _dose_order_grid(pair, window_end)
     lower_response = _dose_order_response(traces[lower], grid)
     higher_response = _dose_order_response(traces[higher], grid)
-    comparison_limit = lower_response - config.dose_order_response_tolerance * np.abs(lower_response)
-    inverted = np.median(higher_response - comparison_limit) < 0
-    result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
+    flag = _dose_order_flag(higher_response, lower_response, config)
+    result.update(flag=flag, window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))
     return result
 

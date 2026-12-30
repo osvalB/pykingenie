@@ -360,11 +360,14 @@ def test_fast_decay_thresholds():
 
 # Added with AI assistance.
 @pytest.mark.parametrize('doses, single_cycle, highest_early, expected', [
-    ([0.1, 0.5, 1.0], False, 1.0, 'warn'),
+    ([0.1, 0.5, 1.0], False, 1.0, 'fail'),
+    ([0.1, 0.5, 1.0], False, 1.4, 'fail'),  # Exactly 30% below 2.0
+    ([0.1, 0.5, 1.0], False, 1.41, 'warn'),
     ([0.1, 0.5, 1.0], False, 1.75, 'warn'),  # 12.5% below 2.0
+    ([0.1, 0.5, 1.0], False, 1.76, 'pass'),  # Exactly 12% below 2.0
     ([0.1, 0.5, 1.0], False, 1.77, 'pass'),  # 11.5% below 2.0
     ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
-    ([0.6, 0.5, 1.0], False, 1.0, 'warn'),   # 0.6 is too close, so 0.5 is compared
+    ([0.6, 0.5, 1.0], False, 1.0, 'fail'),   # 0.6 is too close, so 0.5 is compared
     ([0.6, 0.7, 1.0], False, 1.0, 'not_evaluated'),
     ([0.1, 0.5, 1.0], True, 1.0, 'not_evaluated'),
 ])
@@ -413,7 +416,7 @@ def test_dissociation_dose_order_uses_replicate_medians_and_finite_association_p
     result = analyzer(x=fit).check_dose_order_inversion()['x']
 
     assert result['comparison_concentration_micromolar'] == 2.0
-    assert result['flag'] == 'warn'
+    assert result['flag'] == 'fail'
 
 
 @pytest.mark.parametrize('highest_end', [5.0, np.nan])
@@ -551,10 +554,31 @@ def test_dose_order_loss_uses_replicate_medians_within_each_smax_group():
     assert result['flag'] == 'warn'
 
 
+@pytest.mark.parametrize('low, high, expected', [
+    (0.1, 0.088, 'pass'),
+    (0.1, 0.07, 'fail'),
+    (0.0, 0.0, 'pass'),
+    (-0.1, -0.12, 'warn'),
+    (-0.1, -0.13, 'fail'),
+])
+def test_dose_order_scales_both_thresholds_by_absolute_lower_response(low, high, expected):
+    """Preserve inclusive boundaries with decimal, zero and negative responses."""
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.full(10, low), np.full(10, high)])
+    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == expected
+
+
+def test_dose_order_uses_median_adjusted_difference_for_both_thresholds():
+    """Pointwise deficits of 40% and 20% average to 30%, but the median margin is positive at 30%."""
+    fit = fitter([np.ones(10), np.full(10, 2)], [[1, 10, 10], [0.6, 8, 8]])
+    check = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert check['flag'] == 'warn'
+    assert check['median_response_difference'] == pytest.approx(-1.2)
+
+
 def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
     fit = fitter([np.ones(10), np.full(10, 2.0)], [np.full(3, 2.0), [1.0, np.nan, 1.0]])
     fit.lig_conc_lst = [0.5, 1.0]
-    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'warn'
+    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'fail'
 
 
 # One positive concentration, or a highest one whose dissociation has one point or only one finite value

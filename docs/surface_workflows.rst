@@ -39,7 +39,10 @@ Submission and current QC
 
 Both submission methods accept ``datasets`` and ``return_report``. Omitting
 ``return_report`` preserves the original return type. Pre-fit proposals
-are under ``prefit``. With ``force=True``, a failed pre-fit classifier is
+are under ``prefit``. When pre-fit QC runs successfully, the submission
+keeps the dose-order flag and group comparisons in
+``row["prefit"]["dose_order_inversion"]``, including warnings that allowed
+the fit to proceed. With ``force=True``, a failed pre-fit classifier is
 reported as ``not_evaluated`` and the fit proceeds in both return formats.
 The top-level exclusions describe the completed fit.
 The original threshold settings and native verdict are available under

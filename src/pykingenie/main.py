@@ -1329,18 +1329,21 @@ class KineticsAnalyzer(SurfaceResults):
         the first half of the shared time. Change the drop fraction with
         ``set_prefit_qc(dose_order_loss_fraction=0.7)``.
 
-        At each compared time, add 12% of the absolute lower-dose response
-        to the high-minus-low difference. A negative median of these
-        adjusted differences warns and blocks kinetic fitting. Zero passes.
-        Dose spacing, the fallback window and tolerance also use ``prefit_qc``.
+        For each threshold, add that fraction of the absolute lower-dose
+        response to the high-minus-low difference at each time, then take
+        the median. A nonnegative median at ``dose_order_response_tolerance``
+        (12% by default) passes. Otherwise, a nonpositive median at
+        ``dose_order_fail_threshold`` (30% by default) fails. Intermediate
+        deficits warn and allow fitting. Only a failure in a group blocks
+        kinetics under this rule. Use ``set_prefit_qc`` to change the thresholds.
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flag': 'warn' if any group warns, 'pass' if at least one group
-              passes and none warn, or 'not_evaluated' if no group can be
+            - 'flag': worst evaluated group flag ('fail', 'warn', 'pass' in
+              descending order), or 'not_evaluated' if no group can be
               checked. Single-cycle data always return 'not_evaluated'.
             - 'groups': individual results in fitter group order, each with
               the same fields as the summary except 'groups'.
@@ -1397,8 +1400,8 @@ class KineticsAnalyzer(SurfaceResults):
             - 'saturation': the low-to-high association-end ratio and flag
               for each Smax group.
             - 'dose_order_inversion': results from check_dose_order_inversion
-              for the fitting and each Smax group. A warning in any group
-              blocks kinetics.
+              for the fitting and each Smax group. A failure in any group
+              blocks kinetics. A warning alone allows fitting.
             - 'curves': one row per curve, with the one-based curve number,
               concentration, valid association points, association end and noise, normalised slope
               and slope error, points to half, and the equilibrium, decay,
@@ -1454,7 +1457,7 @@ class KineticsAnalyzer(SurfaceResults):
                     reasons['kinetics'] = 'the dissociation is too fast'
                 elif len(timed) and (timed < config.fast_association_min_points).all() and not has_decay_exception:
                     reasons['kinetics'] = 'the association is too fast'
-                elif dose_orders[name]['flag'] == 'warn':
+                elif dose_orders[name]['flag'] == 'fail':
                     order = dose_orders[name]
                     group = f" in Smax group {order['smax_id']}" if len(order['groups']) > 1 else ''
                     reasons['kinetics'] = f'the highest concentration{group} has a lower early dissociation response'
@@ -1690,7 +1693,10 @@ class KineticsAnalyzer(SurfaceResults):
         Fit models to surface-based kinetics data.
 
         Fittings that pre-fit QC flags as 'kinetics_blocked' are skipped and
-        returned as failed, with a warning. After each successful surface fit,
+        returned as failed, with a warning. A dose-order warning alone allows
+        fitting. The submission report keeps the original dose-order result
+        under ``prefit['dose_order_inversion']`` when available.
+        After each successful surface fit,
         post-fit QC records a verdict in ``postfit_qc_results``. The successful
         and failed lists describe fitting outcomes regardless of post-fit verdicts.
         Each QC stage can be disabled independently on the analyzer. Failed
