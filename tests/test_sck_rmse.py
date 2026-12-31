@@ -67,6 +67,21 @@ def test_incremental_error_does_not_vote_in_phase_curve_or_dataset_qc():
     assert analyzer.classify_kinetics_fits(diagnostics=True)['sample']['checks']['nrmse'] == 'pass'
 
 
+def test_cycle_baselines_require_one_entry_per_association_trace():
+    with pytest.raises(ValueError, match='cycle_baselines must have one entry per association trace'):
+        measured([RISE, FAST], [DECAY, DECAY], cycle_id=(0, 0), cycle_baselines=[(0., True)])
+
+
+def test_independent_injection_with_estimated_start_keeps_association_span():
+    # A fitted starting occupancy does not make the last injection part of the SCK cycle.
+    analyzer, _ = measured([RISE, FAST, RISE + 40], [DECAY, DECAY, DECAY + 40],
+                           cycle_id=(0, 0, None), initial_state_traces=(2,))
+    independent = scores(analyzer).query('Trace == 3')
+    assert list(independent['Normalisation source']) == ['Association span', 'Association span']
+    assert list(independent['Normalised RMSE (%)']) == [2, 2]
+    assert independent['Incremental nRMSE (%)'].isna().all()
+
+
 def test_cycle_origins_are_independent_of_smax_and_other_sensors():
     # Different offsets on the same Smax. Only the final wash of a series
     # stores the baseline. The last trace is an independent injection.
