@@ -1,5 +1,6 @@
 """Sample-level decisions stay separate from individual surface diagnostics."""
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -213,6 +214,64 @@ def test_direct_fit_uses_only_active_family_and_recorded_uncertainty():
     row = analyzer.get_surface_qc_flags().iloc[0]
     assert row.postfit_qc == "pass" and "postfit_dissociation_fraction" not in row
     assert "posterror_qc" not in row
+
+
+@pytest.mark.parametrize("model, fit_sigma, eligible", [
+    ("two_site", False, True),
+    ("two_site", True, False),
+    ("two_site_heterogeneous_ligand", False, False),
+])
+def test_direct_steady_state_fit_rechecks_doses_for_its_actual_model(model, fit_sigma, eligible):
+    analyzer, fit = series([.1, .3, .6, 1.2, 1.2])
+    # Direct fitting uses all four doses. QC excludes the rising first trace,
+    # leaving three distinct doses, enough only for the fixed-sigma model.
+    fit.assoc_lst[0] = np.linspace(0, fit.assoc_lst[0][-1], len(fit.assoc_lst[0]))
+    fit.fit_steady_state(model=model, fit_sigma=fit_sigma)
+    summary, details = analyzer.get_surface_qc_flags("steady_state", return_details=True)
+    row = summary.iloc[0]
+    assert row.fit_status == "converged"
+    assert row.prefit_steady_state_doses == ("pass" if eligible else "fail")
+    assert row.prefit_steady_state == ("possible" if eligible else "blocked")
+    assert details.loc[(details.check == "equilibrium") & (details.flag == "warn"), "trace"].tolist() == [1]
+    if not eligible:
+        assert row.overall_qc == "fail"
+
+
+def test_stale_direct_fit_drops_postfit_and_uncertainty_details(panel):
+    for fit in panel.fittings.values():
+        fit.fit_steady_state_one_site()
+    panel.fittings["A"].assoc_lst[0][0] += 1
+    summary, details = panel.get_surface_qc_flags("steady_state", return_details=True)
+    rows = summary.set_index("SampleID")
+    assert rows.loc["A", "postfit_qc"] == rows.loc["A", "overall_qc"] == "not_evaluated"
+    assert rows.loc["A", "posterror_qc"] is pd.NA
+    assert set(details.loc[details.SampleID == "A", "stage"]) == {"prefit"}
+    assert rows.loc["A: control", "postfit_qc"] == rows.loc["A: control", "posterror_qc"] == "pass"
+
+
+def test_steady_state_diagnostics_keep_bounds_without_rmse(monkeypatch):
+    fit = sample()
+    fit.fit_steady_state_one_site()
+    monkeypatch.setattr(KineticsAnalyzer, "check_steady_state_fit_rmse", lambda self, **kwargs: {})
+    summary, details = with_fit(fit).get_surface_qc_flags("steady_state", return_details=True)
+    assert summary.postfit_bounds.item() == "pass"
+    assert "postfit_nrmse" not in summary
+    assert set(details.loc[details.stage == "postfit", "check"]) == {"bounds"}
+
+
+@pytest.mark.parametrize("kind", ["kinetics", "steady_state"])
+def test_independent_diagnostics_survive_missing_combined_verdict(panel, monkeypatch, kind):
+    submit = panel.submit_kinetics_fitting if kind == "kinetics" else panel.submit_steady_state_fitting
+    submit(datasets="A")
+    monkeypatch.setattr(KineticsAnalyzer, f"classify_{kind}_fits", lambda self, **kwargs: {})
+    post = panel.get_surface_qc(kind, datasets="A", diagnostics=True)["A"]["postfit"]
+    assert post["flag"] == "not_evaluated"
+    assert post["bounds"]["flag"] == post["nrmse"]["flag"] == "pass"
+    if kind == "kinetics":
+        assert post["dissociation"]["flag"] == "pass"
+    summary, details = panel.get_surface_qc_flags(kind, datasets="A", return_details=True)
+    assert summary.overall_qc.item() == "not_evaluated"
+    assert "nrmse" in set(details.check)
 
 
 def test_unavailable_qc_does_not_mask_other_samples_or_warn(panel, monkeypatch):
