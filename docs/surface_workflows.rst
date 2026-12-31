@@ -37,6 +37,10 @@ Submission and current QC
    original = analysis.get_surface_submissions("kinetics")[name]
    current = analysis.get_surface_qc("kinetics", datasets=[name], diagnostics=True)[name]
 
+For :ref:`one row per SampleID <surface-qc-flags>`, use
+``analysis.get_surface_qc_flags()``. Pass ``return_details=True`` to get
+the summary and a second table of individual flags.
+
 Both submission methods accept ``datasets`` and ``return_report``. Omitting
 ``return_report`` preserves the original return type. Pre-fit proposals
 are under ``prefit``. When pre-fit QC runs successfully, the submission

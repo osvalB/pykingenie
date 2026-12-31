@@ -57,6 +57,95 @@ to customise. To disable a stage, pass ``False`` (for example,
 Use finite numbers. Enter 5% as ``5`` for a percentage or ``0.05`` for a
 fraction. **x** stands for the value you supply.
 
+.. _surface-qc-flags:
+
+Review QC by SampleID
+---------------------
+
+Use ``get_surface_qc_flags()`` after preparing the samples. Each row
+represents one surface fitting dataset. All selected concentrations,
+replicates and Smax groups with the same ``SampleID`` share that row.
+For a manually added fitter, the row uses its registered name.
+
+.. code-block:: python
+
+   summary = analysis.get_surface_qc_flags()
+   print(summary[["SampleID", "fit_status", "overall_qc"]])
+
+   # Inspect the individual flags behind the first sample's summary.
+   name = summary["SampleID"].iloc[0]
+   sample, details = analysis.get_surface_qc_flags(
+       kind="kinetics", datasets=[name], return_details=True
+   )
+   print(details[details["flag"].isin(["warn", "fail", "saturated"])])
+
+The summary uses the current thresholds and the latest submission for the
+requested fit type. It leaves saved verdicts and the active fit unchanged.
+If a fitter was fitted directly and has no submission for that fit type,
+the summary reads its active result. The call never fits data or computes
+new uncertainty estimates.
+
+* **Pre-fit** shows ``prefit_kinetics`` and ``prefit_steady_state`` separately.
+  Steady-state eligibility uses each sample's submitted model and sigma
+  setting, defaulting to a 1:1 model before fitting. Check columns include
+  ``prefit_fast_decay`` and ``prefit_equilibrium``. A curve exclusion can
+  warn on equilibrium while enough doses remain for steady-state fitting.
+  ``prefit_dose_order_inversion`` shows the worst evaluated Smax group.
+  A warning alone leaves kinetics eligible. The details table shows each
+  group's flag under ``dose_order_inversion``.
+* **Post-fit** adds ``postfit_qc`` and the checks for the requested fit,
+  including ``postfit_bounds`` and ``postfit_nrmse``. Pass
+  ``kind="steady_state"`` to inspect steady-state fits.
+* **Post-error** adds ``posterror_qc`` when uncertainty results or an
+  attempt are recorded. Only the available checks appear. LOO contributes
+  ``posterror_loo_robustness``, ``posterror_loo_coverage`` and
+  ``posterror_loo_influence``. RSS contributes ``posterror_rss_precision``,
+  including intervals calculated during steady-state fitting.
+
+Columns appear when at least one selected sample reaches the check.
+``pd.NA`` means the check was skipped or did not apply to that row.
+``not_evaluated`` means there was no usable verdict for a requested check.
+``disabled`` identifies a stage turned off in the current configuration.
+
+How overall_qc works
+~~~~~~~~~~~~~~~~~~~~
+
+``overall_qc`` combines the **stage verdicts** for the requested fit type.
+Only its own pre-fit decision counts. For example, single-cycle data can
+pass kinetic QC even though steady state is blocked. A pre-fit block counts
+as a failure even when a forced fit converges. The first matching rule wins.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - overall_qc
+     - Condition
+   * - ``fail``
+     - Pre-fit blocks this fit type or a later stage fails.
+   * - ``warn``
+     - A stage warns.
+   * - ``not_evaluated``
+     - An applicable, enabled stage has no verdict, for example after the
+       fitted data changed.
+   * - ``pass``
+     - All enabled stages reached so far pass. Pre-fit ``possible`` counts as a pass.
+   * - ``disabled``
+     - All stages reached so far are disabled.
+
+Read ``fit_status`` alongside ``overall_qc``. A sample with no successful fit
+has pre-fit QC only. A pass then means *eligible to fit*. Filter on
+``fit_status == "converged"`` when selecting fitted samples.
+
+With ``return_details=True``, the second DataFrame identifies the stage,
+check, level, item and original flag. It also gives the trace, phase and
+parameter role where relevant. For example, one failed curve and three
+passing curves yield a passing dataset nRMSE at the default 50% threshold.
+A secondary parameter can fail an uncertainty check and contribute only a
+warning to the combined verdict. These individual failures remain visible
+in the details. Use ``get_surface_qc(diagnostics=True)`` for the underlying
+measurements and reasons.
+
 .. _surface-prefit-config:
 
 Configure pre-fit QC
