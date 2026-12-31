@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from .utils.quality_checks import _loo_applicable
+from .utils.quality_checks import _loo_applicable, _recorded_uncertainty
 
 
 def loo_applicable(fit):
@@ -82,6 +82,7 @@ def assess_uncertainty(single, name):
     try:
         if fit.fit_params_kinetics is not None:
             result["loo_applicable"] = loo_applicable(fit)
+        result["has_results"] = any(_recorded_uncertainty(fit, result.get("loo_applicable", False)))
         if single.posterror_qc:
             verdict = single.classify_posterror_qc().get(name)
             if verdict:

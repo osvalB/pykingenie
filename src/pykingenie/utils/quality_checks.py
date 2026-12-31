@@ -261,16 +261,22 @@ def _combined_flag(flags, role='primary'):
     return 'pass' if 'pass' in flags else 'not_evaluated'
 
 
-def posterror_summary(fit, config):
-    """Combine only methods recorded for this fit, keeping raw check results intact."""
-    checks = {}
+def _recorded_uncertainty(fit, loo_applicable):
+    """Detect saved uncertainty independently of whether QC is enabled."""
     # An empty table records an attempted calculation. Older fits may have
     # summaries but lack the per-omission or per-endpoint diagnostics.
-    has_loo = fit.fit_params_kinetics is not None and _loo_applicable(fit) and any(
+    has_loo = loo_applicable and any(
         getattr(fit, name, None) is not None for name in ('df_fit_loo_details', 'df_fit_loo'))
     has_rss = (getattr(fit, 'df_fit_ci95_details', None) is not None
                or getattr(fit, 'fit_params_kinetics_ci95', None) is not None
                or (fit.fit_params_ss is not None and any(str(c).endswith('_min95') for c in fit.fit_params_ss)))
+    return has_loo, has_rss
+
+
+def posterror_summary(fit, config):
+    """Combine only methods recorded for this fit, keeping raw check results intact."""
+    checks = {}
+    has_loo, has_rss = _recorded_uncertainty(fit, fit.fit_params_kinetics is not None and _loo_applicable(fit))
     if has_loo:
         checks['loo_robustness'] = loo_robustness(fit, config)
         checks['loo_coverage'] = loo_coverage(fit, config)
@@ -416,27 +422,30 @@ def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFI
         True when every evaluable highest-dose replicate has a weak rise.
         False if one replicate clears the threshold or the dose is unevaluable.
     """
+    return _weak_association_flags(fit, config, min_signal_to_noise)[0] == 'fail'
+
+
+def _weak_association_flags(fit, config, min_signal_to_noise=None):
+    """One strong replicate clears the dose. Unusable replicates prevent failure."""
     if min_signal_to_noise is None:
         min_signal_to_noise = config.weak_association_min_signal_to_noise
     concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
+    flags = ['not_evaluated'] * len(concentrations)
     positive = concentrations[np.isfinite(concentrations) & (concentrations > 0)]
     if not len(positive):
-        return False
-    highest = positive.max()
-    evaluated = False
-    for dose, time, response in zip(concentrations, fit.time_assoc_lst, fit.assoc_lst):
-        if dose != highest:
-            continue
-        time = np.asarray(time, dtype=float)
-        response = np.asarray(response, dtype=float)
+        return 'not_evaluated', flags
+    highest = np.flatnonzero(concentrations == positive.max())
+    for i in highest:
+        time = np.asarray(fit.time_assoc_lst[i], dtype=float)
+        response = np.asarray(fit.assoc_lst[i], dtype=float)
         time, response = observed_pairs(time, response)
         if len(time) < 10 or not (np.diff(time) > 0).all():
-            return False
+            continue
 
         fraction = (time - time[0]) / (time[-1] - time[0])
         late = _in_time_window(fraction, config.weak_association_rise_window)
         if np.count_nonzero(late) < 3:
-            return False
+            continue
         rise = np.median(response[late]) - np.median(response[:5])
         interior = _in_time_window(fraction, config.weak_association_noise_window)
         lagged_noise = _lagged_noise(
@@ -446,11 +455,10 @@ def has_weak_association(fit, min_signal_to_noise=None, *, config=_DEFAULT_PREFI
         noise = successive_noise(response)
         if lagged_noise is not None:
             noise = max(noise, lagged_noise)
-        if rise > 0 and rise >= min_signal_to_noise * noise:
-            return False
-        evaluated = True
+        flags[i] = 'pass' if rise > 0 and rise >= min_signal_to_noise * noise else 'fail'
 
-    return evaluated
+    top = {flags[i] for i in highest}
+    return next(flag for flag in ('pass', 'not_evaluated', 'fail') if flag in top), flags
 
 
 def _noise_residuals(time, signal, boundary, window):
@@ -1043,15 +1051,21 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
         True when any selected, evaluable curve has a sustained rise that
         meets both thresholds.
     """
+    return 'fail' in _rising_dissociation_flags(fit, association_checks, config)
+
+
+def _rising_dissociation_flags(fit, association_checks, config):
+    """Retain the individual wash decisions, including unevaluable windows."""
+    flags = ['not_evaluated'] * len(association_checks)
     if fit.time_disso_lst is None or fit.disso_lst is None:
-        return False
+        return flags
 
     if fit.is_single_cycle:
         cycle_id = getattr(fit, 'cycle_id', None)
         if cycle_id is None:
             starts = np.asarray([time[0] if len(time) else np.nan for time in fit.time_assoc_lst])
             if not np.isfinite(starts).any():
-                return False
+                return flags
             selected = starts == np.max(starts[np.isfinite(starts)])
         else:
             last_by_cycle = {cycle: i for i, cycle in enumerate(cycle_id) if cycle is not None}
@@ -1078,10 +1092,9 @@ def has_rising_dissociation(fit, association_checks, config=_DEFAULT_PREFIT_QC):
         rise = np.median(late) - np.median(early)
         end = association_checks['Association end'].iloc[i]
         min_rise = config.rising_dissociation_response_fraction * end
-        if rise >= min_rise and rise >= config.rising_dissociation_noise_multiplier * successive_noise(signal):
-            return True
-
-    return False
+        rising = rise >= min_rise and rise >= config.rising_dissociation_noise_multiplier * successive_noise(signal)
+        flags[i] = 'fail' if rising else 'pass'
+    return flags
 
 
 def dissociation_baseline_flags(fit, config=_DEFAULT_PREFIT_QC):

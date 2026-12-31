@@ -28,7 +28,7 @@ from .utils.fit_results import _validate_active_result
 from .utils.fitting_surface import _UnidentifiableAssociation
 from .utils.quality_checks import (
     association_equilibria, dissociation_baseline_flags, dissociation_decays,
-    dissociation_dose_order, flagged_curves, has_rising_dissociation, has_weak_association,
+    dissociation_dose_order, flagged_curves, _rising_dissociation_flags, _weak_association_flags, _combined_flag,
     inter_step_jumps, kinetics_fit_errors, loo_coverage, loo_influence, loo_robustness,
     plateau_saturation, posterror_summary, rss_precision, steady_state_fit_errors,
 )
@@ -144,8 +144,8 @@ def _bound_failures(fitter, near, *, upper_limit=False):
     return near['Binding'] & ~is_limit
 
 
-def _bound_reasons(fitter, table, *, upper_limit=False):
-    """Group near-bound parameters by severity, naming each parameter once."""
+def _bound_reasons(fitter, table, *, upper_limit=False, diagnostics=False):
+    """Keep individual bound decisions consistent with the model's verdict."""
     fail, warn = [], []
     near = table.dropna(subset='Near bound')
     fails = _bound_failures(fitter, near, upper_limit=upper_limit)
@@ -154,7 +154,14 @@ def _bound_reasons(fitter, table, *, upper_limit=False):
             # 'Smax (0.1 µM, 1)' -> 'Smax', as there can be one per curve
             names = parameters['Parameter'].str.split().str[0].unique()
             reasons.append(f"at a fitting bound: {', '.join(names)}")
+    if diagnostics:
+        table['Flag'] = 'pass'
+        table.loc[near.index, 'Flag'] = np.where(fails, 'fail', 'warn')
     return fail, warn
+
+
+def _postfit_flag(fail, warn):
+    return 'fail' if fail else 'warn' if warn else 'pass'
 
 
 def _rmse_decision(config, scored, flagged, units):
@@ -1372,6 +1379,8 @@ class KineticsAnalyzer(SurfaceResults):
             - 'flags': one steady-state flag ('steady_state_possible' or
               'steady_state_blocked') followed by one kinetic flag
               ('kinetics_possible' or 'kinetics_blocked').
+            - 'checks': dataset flags for the individual checks reached by
+              the classifier. Eligibility still follows the rules for each fit type.
             - 'excluded_curves': one-based curve numbers with equilibrium flag
               'warn' or 'not_evaluated'. Only steady-state fitting excludes
               these curves based on equilibrium.
@@ -1409,22 +1418,43 @@ class KineticsAnalyzer(SurfaceResults):
             smax_id = np.asarray(fit.smax_id)
             saturation = plateau_saturation(df, smax_id, limit=config.steady_state_saturation_ratio)
 
+            evaluable = (top['Equilibrium flag'] != 'not_evaluated').any()
+            scored_groups = set(saturation['Flag']) - {'not_evaluated'}
+            checks = {
+                'association_signal': 'pass' if evaluable else 'fail',
+                'equilibrium': 'warn' if excluded.any() else 'pass',
+                'saturation': ('pass' if 'pass' in scored_groups else
+                               'saturated' if scored_groups else 'not_evaluated'),
+                'fast_decay': decay['flag'],
+                'dose_order_inversion': dose_orders[name]['flag'],
+                'below_baseline': _combined_flag(df['Below-baseline flag']),
+            }
+            if not levelled:
+                checks['equilibrium'] = _combined_flag(df['Equilibrium flag'])
             reasons = {}
-            if (top['Equilibrium flag'] == 'not_evaluated').all():
+            if not evaluable:
                 reason = 'the highest concentration has too little association signal'
                 reasons = {'steady_state': reason, 'kinetics': reason}
             else:
+                checks['steady_state_cycle'] = 'fail' if fit.is_single_cycle else 'pass'
                 if fit.is_single_cycle:
                     reasons['steady_state'] = 'the data are single-cycle or have a single curve'
-                elif excluded.any() and levelled < config.steady_state_min_concentrations:
-                    reasons['steady_state'] = 'too few distinct concentrations passed the equilibrium check'
-                elif set(smax_id) != set(smax_id[~excluded]):
-                    reasons['steady_state'] = 'an Smax group has no curves that passed the equilibrium check'
-                elif set(saturation['Flag']) - {'not_evaluated'} == {'saturated'}:
+                elif excluded.any():
+                    enough = levelled >= config.steady_state_min_concentrations
+                    checks['steady_state_concentrations'] = 'pass' if enough else 'fail'
+                    if not enough:
+                        reasons['steady_state'] = 'too few distinct concentrations passed the equilibrium check'
+                    else:
+                        retained = set(smax_id) == set(smax_id[~excluded])
+                        checks['steady_state_groups'] = 'pass' if retained else 'fail'
+                        if not retained:
+                            reasons['steady_state'] = 'an Smax group has no curves that passed the equilibrium check'
+                if 'steady_state' not in reasons and checks['saturation'] == 'saturated':
                     reasons['steady_state'] = ('all the curves are close to saturation, '
                                                'so the Kd can only be an upper limit')
-                else:
+                if 'steady_state' not in reasons:
                     reason = fit._steady_state_dose_error(excluded, amplitudes, shared)
+                    checks['steady_state_doses'] = 'fail' if reason else 'pass'
                     if reason:
                         reasons['steady_state'] = reason
                 timed = df['Points to half'].dropna()
@@ -1432,9 +1462,15 @@ class KineticsAnalyzer(SurfaceResults):
                 ends = ends.loc[ends['Flag'] == 'pass']
                 end_limit = ends['Association end'] * (1 - config.fast_association_exception_loss_fraction)
                 has_decay_exception = (ends['Dissociation end'] <= end_limit).any()
+                too_fast = (timed < config.fast_association_min_points).all() and not has_decay_exception
+                checks['fast_association'] = ('not_evaluated' if timed.empty else 'fail' if too_fast else 'pass')
+                df['Fast association flag'] = [
+                    'not_evaluated' if pd.isna(n) else 'warn' if n < config.fast_association_min_points else 'pass'
+                    for n in df['Points to half']
+                ]
                 if decay['flag'] == 'warn':
                     reasons['kinetics'] = 'the dissociation is too fast'
-                elif len(timed) and (timed < config.fast_association_min_points).all() and not has_decay_exception:
+                elif checks['fast_association'] == 'fail':
                     reasons['kinetics'] = 'the association is too fast'
                 elif dose_orders[name]['flag'] == 'warn':
                     reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
@@ -1444,7 +1480,10 @@ class KineticsAnalyzer(SurfaceResults):
                 ('steady_state', 'Untrimmed association points', 'before trimming'),
                 ('kinetics', 'Valid association points', 'after trimming'),
             ):
-                short = df[df[column] < config.association_min_points]
+                too_short = df[column] < config.association_min_points
+                df[kind + ' points flag'] = np.where(too_short, 'fail', 'pass')
+                short = df[too_short]
+                checks[kind + '_points'] = 'pass' if short.empty else 'fail'
                 if not short.empty:
                     curve = short.iloc[0]
                     reasons[kind] = (
@@ -1452,22 +1491,26 @@ class KineticsAnalyzer(SurfaceResults):
                         f"association points {window} (found {curve[column]})"
                     )
 
-            if 'kinetics' not in reasons and has_rising_dissociation(fit, df, config):
-                reasons['kinetics'] = 'the signal rises during dissociation'
+            if 'kinetics' not in reasons:
+                df['Rising dissociation flag'] = _rising_dissociation_flags(fit, df, config)
+                checks['rising_dissociation'] = _combined_flag(df['Rising dissociation flag'])
+                if checks['rising_dissociation'] == 'fail':
+                    reasons['kinetics'] = 'the signal rises during dissociation'
 
-            if (df['Below-baseline flag'] == 'fail').any():
+            if checks['below_baseline'] == 'fail':
                 reasons.setdefault('kinetics', 'the signal falls below the recorded baseline during dissociation')
 
-            rise_threshold = config.weak_association_min_signal_to_noise
-            if 'kinetics' not in reasons and has_weak_association(fit, config=config):
-                reasons['kinetics'] = (
-                    f'the highest concentration has an association rise below '
-                    f'{rise_threshold:g} times the noise'
-                )
+            if 'kinetics' not in reasons:
+                checks['weak_association'], df['Weak association flag'] = _weak_association_flags(fit, config)
+                if checks['weak_association'] == 'fail':
+                    reasons['kinetics'] = (
+                        f'the highest concentration has an association rise below '
+                        f'{config.weak_association_min_signal_to_noise:g} times the noise'
+                    )
 
             flags = [kind + ('_blocked' if kind in reasons else '_possible')
                      for kind in ('steady_state', 'kinetics')]
-            results[name] = {'flags': flags, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
+            results[name] = {'flags': flags, 'checks': checks, 'excluded_curves': df.loc[excluded, 'Curve'].tolist(),
                              'reasons': reasons, 'saturation': saturation, 'curves': df,
                              'dose_order_inversion': dose_orders[name]}
 
@@ -2485,7 +2528,7 @@ class KineticsAnalyzer(SurfaceResults):
             results[name] = {'flag': flag, 'reasons': [reason] if reason else [], 'groups': groups}
         return results
 
-    def classify_steady_state_fits(self, *, fitting_names=None):
+    def classify_steady_state_fits(self, *, fitting_names=None, diagnostics=False):
         """Evaluate parameter bounds and nRMSE for active steady-state surface fits.
 
         A Kd or fitted sigma near a bound fails the fit. Other parameters
@@ -2497,6 +2540,8 @@ class KineticsAnalyzer(SurfaceResults):
         ----------
         fitting_names : iterable of str, optional
             Names to classify. Omit to evaluate all active steady-state fits.
+        diagnostics : bool, optional
+            Include dataset checks, individual parameter and Smax group flags.
 
         Returns
         -------
@@ -2511,14 +2556,20 @@ class KineticsAnalyzer(SurfaceResults):
         errors = self.check_steady_state_fit_rmse(fitting_names=bounds)
         results = {}
         for name, check in bounds.items():
-            fail, warn = _bound_reasons(self.fittings[name], check['parameters'])
+            fail, warn = _bound_reasons(self.fittings[name], check['parameters'], diagnostics=diagnostics)
+            checks = {'bounds': _postfit_flag(fail, warn)}
             if name in errors:
                 error = errors[name]
+                checks['nrmse'] = error['flag']
                 (fail if error['flag'] == 'fail' else warn).extend(error['reasons'])
-            results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
+            results[name] = {'flag': _postfit_flag(fail, warn), 'reasons': fail + warn}
+            if diagnostics:
+                results[name].update(checks=checks, bounds=check)
+                if name in errors:
+                    results[name]['nrmse'] = errors[name]
         return results
 
-    def classify_kinetics_fits(self, *, fitting_names=None):
+    def classify_kinetics_fits(self, *, fitting_names=None, diagnostics=False):
         """
         Classify the active kinetic fit of each surface fitting by how far to trust it.
 
@@ -2538,6 +2589,9 @@ class KineticsAnalyzer(SurfaceResults):
         ----------
         fitting_names : iterable of str, optional
             Names to classify. Omit to classify all active kinetic fits.
+        diagnostics : bool, optional
+            Include the effective dataset checks as well as the underlying
+            bounds, nRMSE and dissociation diagnostics.
 
         Returns
         -------
@@ -2561,7 +2615,8 @@ class KineticsAnalyzer(SurfaceResults):
             upper_limit = fit.signal_disso_fit is not None and fraction['flag'] == 'warn'
 
             fitted = bounds[name]['parameters']
-            fail, warn = _bound_reasons(fit, fitted, upper_limit=upper_limit)
+            fail, warn = _bound_reasons(fit, fitted, upper_limit=upper_limit, diagnostics=diagnostics)
+            checks = {'bounds': _postfit_flag(fail, warn)}
 
             # Only curves with at least one scored phase contribute to the fraction.
             traces = errors['traces']
@@ -2571,20 +2626,26 @@ class KineticsAnalyzer(SurfaceResults):
                 if getattr(fit, 'fit_model', None) == 'one_site_association_and_dissociation':
                     retained = traces.loc[traces['Fitted points'] > 0]
                     doses = retained['Analyte_concentration_micromolar']
-                    if (retained['Phase'].eq('Dissociation').all()
-                            and doses.nunique() == 1 and doses.gt(0).all()):
+                    single_dose = (retained['Phase'].eq('Dissociation').all()
+                                   and doses.nunique() == 1 and doses.gt(0).all())
+                    checks['single_dose_wash'] = 'warn' if single_dose else 'pass'
+                    if single_dose:
                         warn.append('Kd and Smax may be poorly determined from washes at only one dose')
             flag, reason = _rmse_decision(config, scored, high, 'curves')
+            checks['nrmse'] = flag
             if reason:
                 (fail if flag == 'fail' else warn).append(reason)
 
+            if fit.signal_disso_fit is not None:
+                checks['dissociation_fraction'] = fraction['flag']
             if upper_limit:
                 warn.append('the signal barely dissociates: k_off and Kd may only be upper limits')
             elif (fraction['flag'] == 'not_evaluated' and
                   getattr(fit, 'fit_model', None) == 'one_site_dissociation'):
                 # A skipped dose must not hide weak decay or relax a bound failure.
                 indices = fit._dissociation_fit_data()[0]
-                if _dissociation_fraction_flag(fraction['curves'].iloc[indices]) == 'warn':
+                checks['dissociation_fraction'] = _dissociation_fraction_flag(fraction['curves'].iloc[indices])
+                if checks['dissociation_fraction'] == 'warn':
                     warn.append('k_off may only be an upper limit because the highest fitted '
                                 'concentration barely dissociates')
 
@@ -2596,11 +2657,15 @@ class KineticsAnalyzer(SurfaceResults):
                 # Form both endpoints exactly from the entered percentage
                 # before rounding to float, so e.g. 0.829 passes at 17.1%.
                 delta = Fraction(str(threshold)) / 100
-                if ratio < float(1 - delta) or ratio > float(1 + delta):
+                outside = ratio < float(1 - delta) or ratio > float(1 + delta)
+                checks['signal_ratio'] = 'warn' if outside else 'pass'
+                if outside:
                     warn.append(f'the fitted signal ratio (AL/ALint = {ratio:g}) implies a signal amplitude '
                                 f'difference of more than {threshold:g}% between the induced and intermediate complexes')
 
-            results[name] = {'flag': 'fail' if fail else 'warn' if warn else 'pass', 'reasons': fail + warn}
+            results[name] = {'flag': _postfit_flag(fail, warn), 'reasons': fail + warn}
+            if diagnostics:
+                results[name].update(checks=checks, bounds=bounds[name], nrmse=errors, dissociation=fraction)
 
         return results
 

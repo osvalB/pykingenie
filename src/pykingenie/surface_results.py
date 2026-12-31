@@ -8,6 +8,7 @@ from .fitter_surface import KineticsFitter
 from .qc import PreFitQCConfig, PostFitQCConfig, PostErrorQCConfig
 from .utils.observations import observed_mask
 from .surface_uncertainty import assess_uncertainty, calculate_attempt, loo_applicable, record_attempt
+from .surface_qc_flags import qc_flag_tables
 
 
 @dataclass
@@ -89,8 +90,9 @@ class SurfaceResults:
     """Access to the latest submission of each family on each generated fitter."""
 
     def _surface_selection(self, datasets):
-        names = list(self.fittings_names)
-        if datasets is not None:
+        if datasets is None:
+            names = list(self.fittings_names)
+        else:
             if isinstance(datasets, str):
                 datasets = [datasets]
             names = list(dict.fromkeys(datasets))
@@ -226,9 +228,11 @@ class SurfaceResults:
         kinetic = kind == "kinetics"
         classify = self.classify_kinetics_fits if kinetic else self.classify_steady_state_fits
         label = "kinetic" if kinetic else "steady-state"
+        options = {"diagnostics": True} if diagnostics else {}
         verdict = _assess(name, "Post-fit QC", classify, fitting_names=[name],
-                          missing=f"Post-fit QC could not be evaluated (missing {label} bounds).")
-        if diagnostics:
+                          missing=f"Post-fit QC could not be evaluated (missing {label} bounds).", **options)
+        # Preserve independent diagnostics if combining them failed.
+        if diagnostics and "checks" not in verdict:
             rmse = self.check_kinetics_fit_rmse if kinetic else self.check_steady_state_fit_rmse
             verdict["bounds"] = _assess(name, "Parameter bounds", self.check_parameter_bounds, kind=kind)
             verdict["nrmse"] = _assess(name, "nRMSE", rmse)
@@ -277,6 +281,66 @@ class SurfaceResults:
                     quality.update(calculations=saved.calculations, snapshots=saved.snapshots)
                 row["posterror"] = quality
         return reports
+
+    def get_surface_qc_flags(self, kind="kinetics", *, datasets=None, return_details=False):
+        """Summarize current surface QC in one row per SampleID.
+
+        Parameters
+        ----------
+        kind : {"kinetics", "steady_state"}, optional
+            Fit family for post-fit, post-error and overall QC. Both pre-fit
+            decisions are shown. Steady-state eligibility uses each sample's
+            submitted model, defaulting to one-to-one before submission.
+        datasets : str or sequence of str, optional
+            Fitting names in the desired order. Defaults to all surface samples.
+        return_details : bool, optional
+            Also return individual curve, phase, group and parameter flags.
+
+        Returns
+        -------
+        pandas.DataFrame or tuple of pandas.DataFrame
+            Summary, or (summary, details). Unreached checks are missing.
+            Only applicable stage verdicts contribute to overall_qc. Blocked
+            counts as fail and possible as pass for the requested family.
+            Priority is fail, warn, not_evaluated, pass, then disabled.
+            This read never runs a fit or calculates uncertainty.
+        """
+        if kind not in ("kinetics", "steady_state"):
+            raise ValueError("Expected kinetics or steady_state.")
+        selected = self._surface_selection(datasets)
+        return qc_flag_tables(selected._surface_flag_reports(kind), kind, return_details)
+
+    def _surface_flag_reports(self, kind):
+        """Read one sample at a time so each can use its own steady-state model."""
+        for name, fit in self.fittings.items():
+            if not isinstance(fit, KineticsFitter):
+                continue
+            single = self._surface_selection([name])
+            saved = getattr(fit, "_surface_submissions", {}).get("steady_state")
+            model, sigma = "one_to_one", False
+            if saved is not None:
+                model = saved.report["model"]
+                sigma = saved.report["settings"].get("fit_sigma", False)
+            elif fit.fit_params_ss is not None:
+                active = getattr(fit, "fit_model", None)
+                if active == "steady_state_two_site_heterogeneous_ligand":
+                    model = "heterogeneous_ligand"
+                elif active in ("steady_state_two_site", "steady_state_two_site_cooperative"):
+                    model, sigma = "two_to_one", active == "steady_state_two_site_cooperative"
+            report = single.get_surface_qc(kind, diagnostics=True, steady_state_model=model, fit_sigma=sigma)[name]
+            # A fitter may already have been fitted before add_fitting(). Never
+            # fall back to an older fit after a failed or blocked submission.
+            params = fit.fit_params_kinetics if kind == "kinetics" else fit.fit_params_ss
+            if report["submission"] is None and params is not None:
+                report["fit_status"] = "converged"
+                try:
+                    single._validate_surface_result(name)
+                except ValueError as exc:
+                    report["postfit"] = _unavailable(self.postfit_qc, str(exc))
+                else:
+                    report["postfit"] = single._current_postfit(name, kind, diagnostics=True)
+                    report["posterror"] = assess_uncertainty(single, name)
+            yield name, report
 
     def _surface_attempt(self, name, fit, method, *, legacy=False, **options):
         submission = getattr(fit, "_surface_submissions", {}).get("kinetics")
