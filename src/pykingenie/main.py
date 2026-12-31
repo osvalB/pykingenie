@@ -870,6 +870,7 @@ class KineticsAnalyzer(SurfaceResults):
         time_assoc_all =  []
         assoc_all      =  []
         baseline_all   =  []
+        cycle_baselines = {}
         cycles_all     =  []
         acquisitions   = []
         phase_switch_all = []
@@ -909,6 +910,12 @@ class KineticsAnalyzer(SurfaceResults):
             cycle_start = getattr(experiment, '_association_cycle_start', None)
             start = cycle_start(loading_loc, analyte_loc, replicate) if cycle_start is not None else None
             acquisition = (exp, sensor, start) if start is not None else None
+            # Keep the pre-injection reference independently of the final wash
+            # used for the pre-fit below-baseline check.
+            if acquisition is not None and acquisition not in cycle_baselines:
+                get_origin = getattr(experiment, '_cycle_baseline', None)
+                if get_origin is not None:
+                    cycle_baselines[acquisition] = get_origin(sensor, start)
             cycles_all.append((exp, cycle) if pd.notna(cycle) else acquisition)
             step = None
             if acquisition is not None:
@@ -1043,10 +1050,12 @@ class KineticsAnalyzer(SurfaceResults):
                 empty = starts_cycle and index not in initial_state_traces
                 association_delays.append(association_delays_all[row] if empty else 0.0)
             phase_switches = [phase_switch_all[i] for i in ids]
+            origins = [cycle_baselines.get(acquisitions[i][0]) for i in ids]
             return ids, dict(
                 is_single_cycle=(cycle_id is not None or any(phase_origin(t) > 1 for t in time_assoc_lst)
                                  or len(time_assoc_lst) == 1),
                 dissociation_baselines=[baseline_all[i] for i in ids],
+                cycle_baselines=origins if any(origins) else None,
                 cycle_id=cycle_id,
                 initial_state_traces=initial_state_traces,
                 cycle_transitions=cycle_transitions if any(cycle_transitions) else None,
@@ -2433,14 +2442,21 @@ class KineticsAnalyzer(SurfaceResults):
             changes['rmse_min_signal_to_noise'] = min_signal_to_noise
         return replace(config, **changes) if changes else config
 
+    # AI-assisted documentation of SCK phase references.
     def check_kinetics_fit_rmse(self, threshold_percent=None, min_response=None,
                                 fail_threshold_percent=..., min_signal_to_noise=None, *, _fitting_names=None):
         """Check the residual error of the active kinetics fit, per trace and fitted step.
 
-        The normalised RMSE is the RMSE of the fitted points, as a percentage of the
-        association response span of the trace. The span is the 95th percentile of the
-        distances between the fitted association points and the median of the first
-        three association points. Both steps of a trace use the same span.
+        Report RMSE as a percentage of the observed reference response for each phase.
+        SCK uses the original cycle baseline for both phases. Association uses the
+        95th percentile of absolute differences from baseline. Dissociation uses the
+        absolute difference between the median of the first three fitted wash readings
+        and baseline. Each phase includes carryover.
+
+        The incremental association span uses the preceding wash tail for linked
+        injections when available, or the median of the first three association
+        readings. Independent injections use this span for both phases. In SCK
+        the incremental percentage is diagnostic only and never affects flags.
 
         Steps with a low signal are not scored. Their noise is the scaled median
         absolute deviation of successive residual differences, divided by sqrt(2).
@@ -2451,14 +2467,14 @@ class KineticsAnalyzer(SurfaceResults):
             Normalised RMSE from which a step warns. Omit to use
             ``postfit_qc.rmse_warn_threshold_percent`` (5 by default).
         min_response : float, optional
-            Steps whose response span is at or below this value, in signal units, are
+            Steps whose reference response is at or below this value, in signal units, are
             not scored. Omit to use ``postfit_qc.rmse_min_response`` (0 by default).
         fail_threshold_percent : float or None, optional
             Normalised RMSE above which a step fails. Omit to use
             ``postfit_qc.rmse_fail_threshold_percent`` (10 by default). Pass
             ``None`` to allow warnings only for this check.
         min_signal_to_noise : float, optional
-            Steps whose response span divided by the noise is below this value are not
+            Steps whose reference response divided by the noise is below this value are not
             scored. Omit to use ``postfit_qc.rmse_min_signal_to_noise``
             (20 by default). Use 0 to disable the noise cutoff.
         _fitting_names : iterable of str, optional
@@ -2475,8 +2491,10 @@ class KineticsAnalyzer(SurfaceResults):
             - 'traces': DataFrame with one row per trace and fitted step, and the columns
               Trace (from 1), Phase, Analyte_concentration_micromolar, Fitted points, RMSE,
               Association response span, Estimated noise, Signal / noise, Normalised RMSE (%),
-              Flag and Reason (why a step was not scored). Steps flagged 'low_signal' or
-              'not_evaluated' are not scored.
+              Flag, Reason (why a step was not scored), Normalisation response (denominator
+              for nRMSE and signal to noise), Normalisation source, Incremental nRMSE (%)
+              and Incremental reference. The last two columns apply only to SCK
+              associations. The incremental score uses its own signal eligibility check.
             - 'flagged_curves': list with one dict per curve that warns or fails, with its
               Trace, Analyte_concentration_micromolar, Flag and Phases (the Phase, Flag and
               Normalised RMSE (%) of each step that warns or fails).
@@ -2648,12 +2666,14 @@ class KineticsAnalyzer(SurfaceResults):
             traces = errors['traces']
             scored = traces.loc[traces['Flag'].isin(['pass', 'warn', 'fail']), 'Trace'].nunique()
             high = [curve['Flag'] for curve in errors['flagged_curves']]
-            if not scored:
-                if getattr(fit, 'fit_model', None) == 'one_site_association_and_dissociation':
-                    retained = traces.loc[traces['Fitted points'] > 0]
+            # A measurable SCK wash can have small residuals even when the
+            # remaining observations cannot separate Kd from Smax.
+            if getattr(fit, 'fit_model', None) == 'one_site_association_and_dissociation':
+                retained = traces.loc[traces['Fitted points'] > 0]
+                wash_only = retained['Phase'].eq('Dissociation').all()
+                if wash_only or not scored:
                     doses = retained['Analyte_concentration_micromolar']
-                    single_dose = (retained['Phase'].eq('Dissociation').all()
-                                   and doses.nunique() == 1 and doses.gt(0).all())
+                    single_dose = wash_only and doses.nunique() == 1 and doses.gt(0).all()
                     checks['single_dose_wash'] = 'warn' if single_dose else 'pass'
                     if single_dose:
                         warn.append('Kd and Smax may be poorly determined from washes at only one dose')

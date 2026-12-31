@@ -1,4 +1,5 @@
 """Read and write surface sensorgrams in the KinGenie CSV format."""
+# AI-assisted changes for SCK cycle baseline metadata.
 
 import json
 from os import PathLike
@@ -15,6 +16,14 @@ from .utils.processing import association_state_flags
 
 
 _CONCENTRATION = 'Analyte_concentration_micromolar_constant'
+
+
+def _cycle_references(cycles, washes):
+    """Expand final-wash references before a later selection can drop those washes."""
+    if cycles is None or washes is None:
+        return None
+    final = {c: ref for c, ref in zip(cycles, washes, strict=True) if c is not None}
+    return [final.get(c) for c in cycles] if any(final.values()) else None
 
 
 def _export_read_options(columns):
@@ -266,6 +275,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
             key: getattr(fit, key) for key in (
                 "trim_time", "is_single_cycle", "cycle_id", "initial_state_traces",
                 "cycle_transitions", "association_delays", "phase_switches", "dissociation_baselines",
+                "cycle_baselines",
             )
         }
         self.sensor_names = [f"sim. sensor {i + 1}" for i in self._export_indices]
@@ -320,7 +330,7 @@ class KinGenieCsv(SurfaceBasedExperiment):
             # another file whose first injection starts a separate series.
             options["cycle_id"] = [self._clock_cycles[i] for i in source]
         options["trim_time"] = saved["trim_time"]
-        for key in ("phase_switches", "association_delays", "dissociation_baselines"):
+        for key in ("phase_switches", "association_delays", "dissociation_baselines", "cycle_baselines"):
             if saved[key] is not None:
                 options[key] = [saved[key][i] for i in source]
         # A new omission breaks the incoming transition, just like a restart
@@ -450,12 +460,20 @@ def surface_csv_tables(fit, export_type="raw", *, split_series=False):
                 table["Smax"] = "linked"
                 warnings.append("Legacy readers share one sensor for this series. Smax_ID preserves the original capacity groups.")
         timing = _timing_options(fit, traces)
-        if fit.dissociation_baselines is not None:
-            references = [fit.dissociation_baselines[i - 1] for i in traces]
-            timing["dissociation_baselines"] = [
+        for key in ("dissociation_baselines", "cycle_baselines"):
+            baselines = getattr(fit, key)
+            if baselines is None:
+                continue
+            references = [baselines[i - 1] for i in traces]
+            timing[key] = [
                 [float(b[0]), bool(b[1])] if b is not None and np.isfinite(b[0]) else None
                 for b in references
             ]
+        # Keep the existing CSV schema for complete cycles.
+        if "cycle_baselines" in timing and fit.cycle_id is not None:
+            cycles = [fit.cycle_id[i - 1] for i in traces]
+            if timing["cycle_baselines"] == _cycle_references(cycles, timing.get("dissociation_baselines")):
+                del timing["cycle_baselines"]
         if "initial_state_traces" in timing:
             warnings.append(
                 "A restart requires estimating the starting occupancy again. "
@@ -488,18 +506,20 @@ def _read_timing_options(frame, count, cycles):
     except (ValueError, TypeError) as exc:
         raise ValueError(f"Invalid {key} JSON.") from exc
     allowed = {"trim_time", "initial_state_traces", "association_delays", "phase_switches",
-               "cycle_transitions", "is_single_cycle", "cycle_id", "dissociation_baselines"}
+               "cycle_transitions", "is_single_cycle", "cycle_id", "dissociation_baselines", "cycle_baselines"}
     if not isinstance(options, dict) or set(options).difference(allowed):
         raise ValueError(f"Unsupported {key}.")
-    if "dissociation_baselines" in options:
-        baseline = options["dissociation_baselines"]
+    for field in ("dissociation_baselines", "cycle_baselines"):
+        if field not in options:
+            continue
+        baseline = options[field]
         if not isinstance(baseline, list) or len(baseline) != count or any(
             b is not None and (not isinstance(b, list) or len(b) != 2
                                or type(b[0]) not in (int, float) or not np.isfinite(b[0])
                                or type(b[1]) is not bool) for b in baseline
         ):
-            raise ValueError("Invalid dissociation_baselines.")
-        options["dissociation_baselines"] = [None if b is None else tuple(b) for b in baseline]
+            raise ValueError(f"Invalid {field}.")
+        options[field] = [None if b is None else tuple(b) for b in baseline]
     if "is_single_cycle" in options and (cycles is not None or options["is_single_cycle"] is not True):
         raise ValueError("Invalid timing mode for this series.")
     if "cycle_id" in options and (cycles is not None or options["cycle_id"] != [None] * count):
@@ -593,6 +613,8 @@ def _parse_export(frame, file, restore_options):
     if cycles is not None:
         association_state_flags(times, washes, cycles, cycle_transitions=options.get("cycle_transitions"))
         options["cycle_id"] = cycles
+        if "cycle_baselines" not in options:
+            options["cycle_baselines"] = _cycle_references(cycles, options.get("dissociation_baselines"))
     fit = KineticsFitter(
         times, signals, doses, washes, responses, smax_id=groups,
         name_lst=[f"group_{group}" for group in dict.fromkeys(groups)],

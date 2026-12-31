@@ -664,6 +664,7 @@ class KineticsFitter(KineticsFitterGeneral):
     # Keep the original stem when a later explicit ID requires renumbering.
     _sample_id_base = None
     cycle_id = None
+    cycle_baselines = None
     initial_state_traces = ()
     cycle_transitions = None
     phase_switches = None
@@ -685,7 +686,8 @@ class KineticsFitter(KineticsFitterGeneral):
                  time_diss_lst=None,dissociation_signal_lst=None,
                  smax_id=None,name_lst=None,is_single_cycle=False,trim_time=0,
                  dissociation_baselines=None, cycle_id=None, initial_state_traces=(),
-                 cycle_transitions=None, phase_switches=None, association_delays=None):
+                 cycle_transitions=None, phase_switches=None, association_delays=None,
+                 cycle_baselines=None):
         """
         Initialize the KineticsFitter class.
         
@@ -743,6 +745,10 @@ class KineticsFitter(KineticsFitterGeneral):
         association_delays : sequence, optional
             Seconds from each known empty start to the first association
             reading. Use zero for linked injections or fitted initial states.
+        cycle_baselines : sequence, optional
+            One (response, recorded) pair or None per injection. Stores the
+            original cycle baseline for SCK nRMSE in both phases after selections.
+            Only dissociation_baselines controls the pre-fit below-baseline check.
         """
         # This function contains AI-generated changes (PR #15).
         # Edited with AI assistance: trim_time.
@@ -777,6 +783,9 @@ class KineticsFitter(KineticsFitterGeneral):
         )
         self.trim_time        = trim_time
         self.dissociation_baselines = dissociation_baselines
+        if cycle_baselines is not None and len(cycle_baselines) != len(time_assoc_lst):
+            raise ValueError("cycle_baselines must have one entry per association trace.")
+        self.cycle_baselines = cycle_baselines
 
         self.lig_conc_lst_per_id = None  # Ligand concentrations per Smax ID
         self.smax_guesses_unq    = None  # Smax guesses per association signal

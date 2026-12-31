@@ -80,8 +80,10 @@ def combine_surface_selections(sample, parts, *, use_saved_trim):
         options["cycle_id"] = cycles
     options["is_single_cycle"] = any(part["is_single_cycle"] for _, part in parts)
     options["initial_state_traces"] = starts
+    # AI-assisted preservation of SCK references across combined selections.
     for field, default in (("cycle_transitions", None), ("association_delays", 0.0),
-                           ("phase_switches", None), ("dissociation_baselines", None)):
+                           ("phase_switches", None), ("dissociation_baselines", None),
+                           ("cycle_baselines", None)):
         if any(part.get(field) is not None for _, part in parts):
             options[field] = [value for rows, part in parts
                               for value in (part.get(field) or [default] * len(rows))]
