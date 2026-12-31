@@ -14,14 +14,10 @@ csv_file_multi_cycle  = "./test_files/multi_cycle_kingenie.csv"
 
 kingenie_csv = KinGenieCsv('test_kingenie_csv')
 
-def test_instance_creation():
-    """
-    Test the creation of a KinGenieCsv instance.
-    """
+# Constructor and import checks consolidated with AI assistance.
+def test_read_csv():
     assert isinstance(kingenie_csv, KinGenieCsv), "The instance should be of type KinGenieCsv."
     assert kingenie_csv.name == "test_kingenie_csv"
-
-def test_read_csv():
 
     kingenie_csv.read_csv(csv_file_single_cycle)
 

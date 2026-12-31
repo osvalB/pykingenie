@@ -69,15 +69,7 @@ class TestSolveTwoSiteAssociation:
             f"should equal Rmax_LPL ({Rmax_LPL})"
         )
 
-    def test_returns_correct_shape(self):
-        """Output must have shape (len(time), 3)."""
-        time = np.linspace(0, 50, 100)
-        result = solve_two_site_association(
-            time, a_conc=1.0, kon=0.1, koff=0.01,
-            Rmax_PL=5.0, Rmax_LPL=10.0,
-        )
-        assert result.shape == (100, 3)
-
+    # Shape and initial signal checks consolidated with AI assistance.
     def test_signal_starts_at_zero(self):
         """With default initial fractions (0, 0) the signal must start at 0."""
         time = np.linspace(0, 50, 100)
@@ -85,6 +77,7 @@ class TestSolveTwoSiteAssociation:
             time, a_conc=1.0, kon=0.1, koff=0.01,
             Rmax_PL=5.0, Rmax_LPL=10.0,
         )
+        assert result.shape == (100, 3)
         assert np.isclose(result[0, 0], 0, atol=1e-10)
 
     def test_signal_is_non_decreasing(self):

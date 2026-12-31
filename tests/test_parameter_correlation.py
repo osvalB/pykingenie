@@ -19,9 +19,10 @@ from pykingenie.utils.signal_surface import (
     solve_induced_fit_dissociation,
 )
 
+from .test_fitter_surface import INDUCED_FIT, fitted_induced_csv
+
 ONE_SITE = "./test_files/simulation_Kd-10_koff-0.01.csv"
 MASS_TRANSPORT = "./test_files/simulation_Kd-0.5_koff-0.01_Ktr-0.005.csv"
-INDUCED_FIT = "./test_files/simulation_kon-0.1_koff-0.01_kc-1_krev-10.csv"
 TWO_SITE = "./test_files/simulation_KinGenie_kon-0.5_koff-0.005_sigma-1_plRmax-3.5_pl2_Rmax-7.csv"
 
 
@@ -127,9 +128,13 @@ def test_steady_state_correlation_labels(model, kwargs, path, head):
      ["k_on [1/(s*µM)]", "k_off [1/s]", "k_c [1/s]", "k_rev [1/s]"], []),
 ])
 def test_kinetics_correlation_labels(method, kwargs, path, head, per_group, shared_smax):
-    fitter = _fitter(path)
-    fitter.fit_steady_state()
-    getattr(fitter, method)(shared_smax=shared_smax, **kwargs)
+    # Reuse the matching induced fit from the recovery tests (AI-assisted).
+    if method == "fit_one_site_if_assoc_and_disso" and not kwargs:
+        fitter = fitted_induced_csv(path, shared_smax)
+    else:
+        fitter = _fitter(path)
+        fitter.fit_steady_state()
+        getattr(fitter, method)(shared_smax=shared_smax, **kwargs)
     n_groups = len(np.unique(fitter.smax_id))
     labels = list(head)
     for name in per_group:

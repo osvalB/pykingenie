@@ -1,5 +1,6 @@
 """Joint surface kinetic fits with independent SCK clocks and shared rates."""
 
+from functools import lru_cache, partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 
 from pykingenie import KineticsAnalyzer, SprTextExperiment, SurfaceCsvExperiment
 import pykingenie.fitter_surface as surface
+from pykingenie.utils import signal_surface
 from pykingenie.fitter_surface import KineticsFitter
 from pykingenie.utils.fitting_surface import fit_one_site_association
 from pykingenie.utils.processing import association_state_flags
@@ -17,7 +19,7 @@ from pykingenie.utils.signal_surface import (
     solve_bivalent_analyte_association,
     solve_bivalent_analyte_dissociation,
 )
-from .test_bivalent_analyte import TRUTH as BIVALENT_TRUTH
+from .test_bivalent_analyte import COARSE_GRID, TRUTH as BIVALENT_TRUTH
 from .test_surface_csv_single_cycle_models import (
     CASES, CONCS, T_ASSOC, T_DISSO, T_DISSO_END, write_single_cycle_files,
 )
@@ -56,12 +58,13 @@ def _bivalent(scale):
     return assoc, disso, (0.0, 0.0)
 
 
-def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None, legacy_timing=False, late_start=False):
+def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=None, legacy_timing=False,
+                late_start=False, association_time=T_ASSOC, wash_time=T_DISSO):
     concentrations = [0.25, 0.5, 2.0, 8.0, 16.0] if case == 'bivalent_analyte' else CONCS
-    starts = 40 + np.arange(len(concentrations)) * (T_ASSOC + T_DISSO)
-    ends = starts + T_ASSOC
+    starts = 40 + np.arange(len(concentrations)) * (association_time + wash_time)
+    ends = starts + association_time
     step = 2.0
-    time_assoc = np.arange(0, T_ASSOC, step)
+    time_assoc = np.arange(0, association_time, step)
     columns = []
     rng = np.random.default_rng(20)
     for scale, offset in zip(scales, clock_offsets or (0,) * len(scales)):
@@ -73,11 +76,11 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
 
         phases = [np.zeros(int(starts[0] / step))]
         for index, concentration in enumerate(concentrations):
-            assoc_grid = time_assoc if legacy_timing else np.r_[time_assoc, T_ASSOC]
+            assoc_grid = time_assoc if legacy_timing else np.r_[time_assoc, association_time]
             signal, state = assoc(assoc_grid, concentration, state)
             phases.append(signal[:len(time_assoc)])
             last = index == len(concentrations) - 1
-            time_disso = np.arange(0, (T_DISSO_END if last else T_DISSO) + step, step)
+            time_disso = np.arange(0, (T_DISSO_END if last else wash_time) + step, step)
             signal, state = disso(time_disso, state)
             # The state at the recorded switch is carried into the next injection.
             phases.append(signal[:-1])
@@ -113,9 +116,30 @@ def _experiment(tmp_path, case, scales=SCALES, *, sparse=False, clock_offsets=No
     return analyzer
 
 
+def _configure_bivalent_fit(fitter, monkeypatch):
+    """Use the small search grid and reuse identical integrations within one test."""
+    # AI-assisted. The routing test in test_bivalent_analyte exercises the default grid.
+    fit = fitter.fit_bivalent_analyte_assoc_and_disso
+    monkeypatch.setattr(fitter, "fit_bivalent_analyte_assoc_and_disso", partial(fit, **COARSE_GRID))
+
+    # Perturbing a replicate's capacity or initial state leaves the other cycles
+    # unchanged. Key on the full clock, starting populations, rates and tolerance.
+    solve = signal_surface._solve_bivalent_analyte
+
+    @lru_cache(maxsize=512)
+    def integrate(clock, initial, *args, **kwargs):
+        return solve(np.frombuffer(clock, dtype=float), initial, *args, **kwargs)
+
+    def reuse(tau, x0, *args, **kwargs):
+        clock = np.asarray(tau, dtype=float).tobytes()
+        return integrate(clock, tuple(x0), *args, **kwargs).copy()
+
+    monkeypatch.setattr(signal_surface, "_solve_bivalent_analyte", reuse)
+
+
 @pytest.mark.parametrize("case", [*CASES, "one_to_one", "bivalent_analyte", "association", "dissociation"])
 @pytest.mark.parametrize("late_start", [False, True])
-def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case, late_start):
+def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case, late_start, monkeypatch):
     """Recover global rates with gaps at both types of switch and empty cycle starts."""
     analyzer = _experiment(tmp_path, case, sparse=True, late_start=late_start)
     data = analyzer.combined_ligand_conc_df
@@ -139,6 +163,7 @@ def test_joint_recovery_for_three_overlapping_sck_replicates(tmp_path, case, lat
     if case in CASES:
         fit_options = CASES[case]['fit']
     elif case == 'bivalent_analyte':
+        _configure_bivalent_fit(fitter, monkeypatch)
         fit_options = {'fitting_model': 'bivalent_analyte'}
     elif case in ('association', 'dissociation'):
         fit_options = {'fitting_region': case}
@@ -433,7 +458,10 @@ def test_cycle_aware_association_requires_dissociation_times():
     ("bivalent_analyte", "fit_bivalent_analyte_assoc_and_disso"),
 ])
 def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatch, case, solver_name):
-    analyzer = _experiment(tmp_path, case, sparse=True, clock_offsets=(0, 4, 8))
+    # AI-assisted. Shorten repeated integrations, keeping the long final wash and
+    # at least ten association points for seeding after the switch gaps and trim.
+    timing = dict(association_time=40, wash_time=20) if case == "bivalent_analyte" else {}
+    analyzer = _experiment(tmp_path, case, sparse=True, clock_offsets=(0, 4, 8), **timing)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df, trim_time=4)
     fitter = analyzer.fittings["sample"]
     assert fitter.cycle_transitions == (None, *((6.0, 4.0),) * 4) * 3
@@ -445,6 +473,7 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
     if case == "association":
         fit_options = {"fitting_region": "association"}
     elif case == "bivalent_analyte":
+        _configure_bivalent_fit(fitter, monkeypatch)
         fit_options = {"fitting_model": "bivalent_analyte"}
     else:
         fit_options = CASES.get(case, {}).get("fit", {})
@@ -487,6 +516,10 @@ def test_rss_profile_refits_preserve_independent_sck_cycles(tmp_path, monkeypatc
         assert details[f"{side} reason"].isna().equals(resolved)
     assert fitter.fit_results[fitter.active_fit_result]["df_fit_ci95_details"].equals(details)
     assert np.isfinite(ci[["95% CI lower", "95% CI upper"]]).any().any()
+    if case == "bivalent_analyte":
+        # All four fitted parameters and the derived second-arm Kd need both endpoints.
+        assert len(ci) == 5
+        assert np.isfinite(ci[["95% CI lower", "95% CI upper"]]).all().all()
     assert fitter.fit_results[fitter.active_fit_result]["fit_params_kinetics_ci95"].equals(ci)
 
 
@@ -624,8 +657,13 @@ def test_sck_recovers_kd_when_leading_injections_are_excluded(tmp_path, selectio
     ("one_to_one_if", 2),
     ("bivalent_analyte", 2),
 ])
-def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_path, case, state_width):
-    analyzer = _experiment(tmp_path, "one_to_one" if case == "association" else case)
+def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_path, case, state_width, monkeypatch):
+    if case == "bivalent_analyte":
+        # AI-assisted. Shorter injections reduce integration time on every profile refit.
+        # Keep the long final wash and both partially occupied starts.
+        analyzer = _experiment(tmp_path, case, association_time=30, wash_time=20)
+    else:
+        analyzer = _experiment(tmp_path, "one_to_one" if case == "association" else case)
     data = _exclude_leading_injections(analyzer.combined_ligand_conc_df.copy(), (2, 1, 0))
     analyzer.generate_fittings(data, trim_time=4)
     fitter = analyzer.fittings["sample"]
@@ -634,9 +672,8 @@ def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_pat
         fitter.initial_state_traces = np.asarray(fitter.initial_state_traces)
 
     if case == "bivalent_analyte":
-        fitter.fit_bivalent_analyte_assoc_and_disso(
-            ka2_rmax_values=[0.01, 0.1, 1.0], kd2_factors=[1.0], koff1_factors=[1.0, 10.0],
-        )
+        _configure_bivalent_fit(fitter, monkeypatch)
+        fitter.fit_bivalent_analyte_assoc_and_disso()
         truth = [BIVALENT_TRUTH[key] for key in ("Kd1", "koff1", "ka2", "kd2")]
         np.testing.assert_allclose(fitter.params[:4], truth, rtol=0.05)
     else:
@@ -676,6 +713,10 @@ def test_sck_models_fit_separate_initial_states_after_leading_exclusions(tmp_pat
         fitter.calculate_ci95()
         ci = fitter.fit_params_kinetics_ci95[["95% CI lower", "95% CI upper"]]
         assert np.isfinite(ci.to_numpy()).all()
+        if case == "bivalent_analyte":
+            estimates = [*fitter.params[:4], fitter.k_d2 / fitter.k_a2]
+            assert (ci["95% CI lower"] < estimates).all()
+            assert (ci["95% CI upper"] > estimates).all()
     if case == "one_to_one_mtl":
         fitter.calc_leave_one_out_errors()
         assert len(fitter.Kd_loo) == len(fitter.lig_conc_lst)
@@ -897,16 +938,15 @@ def test_excluded_injection_without_acquisition_metadata(tmp_path, missing_wash)
         assert analyzer.fittings["sample"].initial_state_traces == (1,)
 
 
-def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(tmp_path):
+def test_bivalent_fit_recovers_hidden_state_when_transition_samples_are_missing(tmp_path, monkeypatch):
     analyzer = _experiment(tmp_path, "bivalent_analyte", sparse=True)
     analyzer.generate_fittings(analyzer.combined_ligand_conc_df)
     fitter = analyzer.fittings["sample"]
 
     assert fitter.cycle_transitions[1] == (6.0, 4.0)
     assert fitter.initial_state_traces == ()
-    fitter.fit_bivalent_analyte_assoc_and_disso(
-        ka2_rmax_values=[0.01, 0.1, 1.0], kd2_factors=[1.0], koff1_factors=[1.0, 10.0],
-    )
+    _configure_bivalent_fit(fitter, monkeypatch)
+    fitter.fit_bivalent_analyte_assoc_and_disso()
     assert fitter.Kd1 == pytest.approx(BIVALENT_TRUTH["Kd1"], rel=0.02)
     assert fitter.assoc_lst[1][0] > 4.0
     assert fitter.signal_assoc_fit[1][0] == pytest.approx(fitter.assoc_lst[1][0], abs=0.04)

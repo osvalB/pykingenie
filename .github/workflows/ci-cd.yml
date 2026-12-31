@@ -1,3 +1,4 @@
+# Parallel testing and cache configuration added with AI assistance.
 name: CI/CD Pipeline
 
 on:
@@ -8,17 +9,27 @@ on:
   release:
     types: [published]
 
-env:
-  UV_CACHE_DIR: /tmp/uv-cache
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    name: test (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.14", "3.15"]
+        include:
+          - python-version: "3.14"
+            coverage: --cov=src/pykingenie --cov-report=xml --cov-report=term-missing
+          - python-version: "3.15"
+            coverage: --no-cov
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      # Keep each of the four pytest workers on one BLAS thread.
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
 
     steps:
     - uses: actions/checkout@v6
@@ -27,23 +38,23 @@ jobs:
       uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       with:
         version: "latest"
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+        cache-suffix: py-${{ matrix.python-version }}
+        prune-cache: false
 
     - name: Set up Python ${{ matrix.python-version }}
       run: uv python install ${{ matrix.python-version }}
 
-    - name: Cache uv packages
-      uses: actions/cache@v5
-      with:
-        path: ${{ env.UV_CACHE_DIR }}
-        key: ${{ runner.os }}-uv-${{ matrix.python-version }}-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-uv-${{ matrix.python-version }}-
-          ${{ runner.os }}-uv-
+    - name: Install test dependencies
+      run: uv sync --extra test
 
-    - name: Install dependencies and run tests
-      run: |
-        uv sync --extra test
-        uv run pytest --cov=src/pykingenie --cov-report=xml --cov-report=term-missing
+    - name: Run tests
+      # Override the local pytest defaults, which include HTML coverage.
+      run: >-
+        uv run --no-sync python -m pytest -o addopts=
+        -p tests.ci_parallel -n 4 --dist=loadfile --no-loadscope-reorder
+        --verbose --durations=20 ${{ matrix.coverage }}
 
     - name: Upload coverage reports to Codecov
       if: matrix.python-version == '3.14'
@@ -66,18 +77,13 @@ jobs:
       uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       with:
         version: "latest"
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+        cache-suffix: py-3.14
+        prune-cache: false
 
     - name: Set up Python 3.14
       run: uv python install 3.14
-
-    - name: Cache uv packages
-      uses: actions/cache@v5
-      with:
-        path: ${{ env.UV_CACHE_DIR }}
-        key: ${{ runner.os }}-uv-3.14-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-uv-3.14-
-          ${{ runner.os }}-uv-
 
     - name: Build package
       run: |

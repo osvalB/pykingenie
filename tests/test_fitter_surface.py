@@ -1,3 +1,7 @@
+# Induced-fit test reuse added with AI assistance.
+from copy import deepcopy
+from functools import lru_cache
+
 import pytest
 import numpy as np
 import pandas as pd
@@ -5,6 +9,7 @@ import pandas as pd
 from pykingenie.main                    import KineticsAnalyzer
 from pykingenie.kingenie_surface        import KinGenieCsv
 from pykingenie.fitter_surface                  import KineticsFitter
+from pykingenie.utils import fitting_surface
 from pykingenie.utils.fitting_general   import re_fit, re_fit_2
 
 from pykingenie.utils.fitting_surface   import (
@@ -20,7 +25,7 @@ from itertools import product
 
 test_file_1 = "./test_files/simulation_Kd-10_koff-0.01.csv"
 test_file_2 = "./test_files/simulation_Kd-0.5_koff-0.01_Ktr-0.005.csv"
-test_file_3 = "./test_files/simulation_kon-0.1_koff-0.01_kc-1_krev-10.csv"
+INDUCED_FIT = "./test_files/simulation_kon-0.1_koff-0.01_kc-1_krev-10.csv"
 test_file_4 = "./test_files/simulation_KinGenie_kon-0.5_koff-0.005_sigma-1_plRmax-3.5_pl2_Rmax-7.csv"
 
 ### Obtain a fitter instance
@@ -50,19 +55,12 @@ def create_fitter(file):
 
     return fitter_surface
 
-## End of obtaining a fitter instance
-
-def test_fitter_is_instance():
-    """
-    Test if the fitter is an instance of KinGenieFitter
-    """
-    fitter_surface = create_fitter(test_file_1)
-    assert isinstance(fitter_surface, KineticsFitter), "The fitter should be an instance of KinGenieCsv."
-
 
 def test_create_raw_data_df():
 
     fitter_surface = create_fitter(test_file_1)
+    assert isinstance(fitter_surface, KineticsFitter)
+
     fitter_surface.get_steady_state()
     df = fitter_surface.create_export_df()
 
@@ -275,7 +273,7 @@ def test_fit_steady_state_two_site_non_cooperative():
     y = steady_state_two_site(C, Rmax_PL_true, Rmax_LPL_true, Kd_true)
     fitter_surface = _create_synthetic_ss_fitter(C, y)
 
-    fitter_surface.fit_steady_state_two_site(fit_sigma=False)
+    fitter_surface.fit_steady_state(model='two_site', fit_sigma=False)
 
     assert fitter_surface.C50 == fitter_surface.Kd_ss
     assert fitter_surface.get_C50(midpoint='proteins') == pytest.approx(
@@ -285,6 +283,8 @@ def test_fit_steady_state_two_site_non_cooperative():
     assert np.isclose(fitter_surface.Kd_ss, Kd_true, rtol=1e-2)
 
     df = fitter_surface.fit_params_ss
+    assert df is not None
+    assert "Rmax_PL" in df.columns
     assert np.isclose(df["Rmax_PL"].iloc[0], Rmax_PL_true, rtol=1e-2)
     assert np.isclose(df["Rmax_LPL"].iloc[0], Rmax_LPL_true, rtol=1e-2)
     assert "sigma" not in df.columns
@@ -325,17 +325,6 @@ def test_fit_steady_state_dispatch_invalid_model():
 
     with pytest.raises(ValueError):
         fitter_surface.fit_steady_state(model='invalid_model')
-
-
-def test_fit_steady_state_dispatch_two_site_branch():
-    C = np.logspace(-3, 2, 10)
-    y = steady_state_two_site(C, 5.0, 9.0, 0.2)
-    fitter_surface = _create_synthetic_ss_fitter(C, y)
-
-    fitter_surface.fit_steady_state(model='two_site', fit_sigma=False)
-
-    assert fitter_surface.fit_params_ss is not None
-    assert 'Rmax_PL' in fitter_surface.fit_params_ss.columns
 
 
 def test_fit_steady_state_two_site_name_fallbacks():
@@ -865,13 +854,41 @@ def test_fit_one_site_assoc_and_disso_3():
     assert (fs.ktr_loo_means[0] + fs.ktr_loo_stds[0]*2) > 0.005 * 0.7 # 30 % tolerance error for Ktr
 
 
+def _reuse_induced_traces(solver):
+    """Reuse identical phase predictions while the optimizer varies one trace's Smax."""
+    @lru_cache(maxsize=128)
+    def evaluate(clock, *args, **kwargs):
+        return solver(np.frombuffer(clock, dtype=float), *args, **kwargs)
+
+    def solve(time, *args, **kwargs):
+        # The fitter passes 1-D float clocks. Include every sample and all model
+        # arguments in the key, and keep the cached result private.
+        return evaluate(time.tobytes(), *args, **kwargs).copy()
+
+    return solve
+
+
+@lru_cache(maxsize=2)
+def _fit_induced_csv(path, shared_smax):
+    fitter = create_fitter(path)
+    fitter.fit_steady_state()
+    with pytest.MonkeyPatch.context() as patch:
+        if not shared_smax:
+            for name in ("solve_induced_fit_association", "solve_induced_fit_dissociation"):
+                patch.setattr(fitting_surface, name, _reuse_induced_traces(getattr(fitting_surface, name)))
+        fitter.fit_one_site_if_assoc_and_disso(shared_smax=shared_smax, calc_loo=True)
+    return fitter
+
+
+def fitted_induced_csv(path, shared_smax):
+    """Share the expensive fit with the correlation tests, isolating all mutable state."""
+    return deepcopy(_fit_induced_csv(path, shared_smax))
+
+
 def test_fit_one_site_assoc_and_disso_if():
     # Edited with AI assistance and reviewed by a human in PR #18: check C50 because kc and krev are poorly resolved.
 
-    fitter_surface = create_fitter(test_file_3)
-    fitter_surface.fit_steady_state()
-
-    fitter_surface.fit_one_site_if_assoc_and_disso(shared_smax=True,calc_loo=True)
+    fitter_surface = fitted_induced_csv(INDUCED_FIT, shared_smax=True)
 
     # Simulated with kon 0.1, koff 0.01, kc 1 and krev 10. The conformational step is
     # fast and mostly reversed, so it only lowers C50 to
@@ -898,10 +915,7 @@ def test_fit_one_site_assoc_and_disso_if():
 def test_fit_one_site_assoc_and_disso_if_non_shared_smax():
     # Edited with AI assistance and reviewed by a human in PR #18: check C50 because kc and krev are poorly resolved.
 
-    fitter_surface = create_fitter(test_file_3)
-    fitter_surface.fit_steady_state()
-
-    fitter_surface.fit_one_site_if_assoc_and_disso(shared_smax=False,calc_loo=True)
+    fitter_surface = fitted_induced_csv(INDUCED_FIT, shared_smax=False)
 
     # Simulated with kon 0.1, koff 0.01, kc 1 and krev 10. The conformational step is
     # fast and mostly reversed, so it only lowers C50 to
@@ -912,6 +926,8 @@ def test_fit_one_site_assoc_and_disso_if_non_shared_smax():
     assert 0.008 < fs.k_off < 0.012, f"Expected k_off to be between 0.008 and 0.012, got {fs.k_off}."
     c50 = fs.get_C50()
     assert np.isclose(c50, 0.1 / 1.1, rtol=0.02, atol=0), f"Expected C50 near 0.0909, got {c50}."
+    np.testing.assert_allclose(fs.Smax, np.full(len(fs.lig_conc_lst), 5.0), rtol=0.02)
+    assert len(fs.k_on_loo) == len(fs.k_off_loo) == len(fs.lig_conc_lst)
 
     # Check the loo dataframe is created and has the correct shape
     assert isinstance(fs.df_fit_loo, pd.DataFrame), "The loo dataframe should be a pandas DataFrame."

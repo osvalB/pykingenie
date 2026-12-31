@@ -788,9 +788,10 @@ def test_find_initial_parameters_induced_fit_solution_with_scale_factor():
         fit_signal_ES=True,
         ESint_equals_ES=True,
         fixed_t0=True,
+        # AI-assisted. The two endpoints give multiple starts for the scale-factor bounds check.
         np_linspace_low=-1,
         np_linspace_high=2,
-        np_linspace_num=3,
+        np_linspace_num=2,
         fit_scale_factor=True,
         scale_factor_tolerance=0.2
     )
