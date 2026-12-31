@@ -1226,8 +1226,13 @@ class SurfaceBasedExperiment:
         while first >= 2 and list(types[first - 2:first]) == ['ASSOC', 'DISASSOC']:
             first -= 2
 
+        return self._cycle_baseline(sensor_name, first)
+
+    # AI-assisted extraction for SCK post-fit QC.
+    def _cycle_baseline(self, sensor_name, first):
+        """Read the original cycle reference even if the final wash is excluded."""
         signals = self.ys[self.sensor_names.index(sensor_name)]
-        if first > 0 and types[first - 1] == 'BASELINE':
+        if first > 0 and self.df_steps['Type'].iloc[first - 1] == 'BASELINE':
             baseline = np.asarray(signals[first - 1], dtype=float)
             baseline = baseline[np.isfinite(baseline)]
             if len(baseline) >= 3:

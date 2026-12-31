@@ -338,7 +338,9 @@ types check parameter bounds and normalised root mean square error
 (nRMSE). The reference response depends on the fit.
 
 * **Steady state** uses the maximum observed response in each Smax group.
-* **Kinetics** uses the association response span for each curve.
+* **Kinetics** uses each injection's association span, except during SCK
+  dissociation, when the wash starts with binding accumulated across injections.
+  The reference then measures the initial wash response above the cycle baseline.
 
 By default, a phase or group **passes below 5%**, **warns from 5%
 through 10%** and **fails above 10%**. With three scored curves or groups,
@@ -378,7 +380,7 @@ give a warning.
        ``rmse_min_flagged_curve_fraction``
      - ``0.50``
      - 0 < x ≤ 1
-   * - **Kinetics only.** Minimum association span divided by phase noise. Set to 0 to skip this check.
+   * - **Kinetics only.** Minimum reference response divided by phase noise. Set to 0 to skip this check.
 
        ``rmse_min_signal_to_noise``
      - ``20``
@@ -733,9 +735,9 @@ bound still use the observed scale. An explicit
 This change does not supply missing information about Kd. With only late
 washes at one repeated dose, different Kd and Smax combinations may
 produce nearly indistinguishable predictions. For a joint one-site fit
-with no scorable curves and washes at just one positive dose, post-fit
-QC reports this limitation alongside the fit error warning. Parameter
-bound checks still apply.
+retaining only washes at one positive dose, post-fit QC warns about this
+limitation even when the washes pass nRMSE. If no phase can be scored,
+the fit error warning also applies. Parameter bound checks still apply.
 
 If trimming overlaps the window used for steady-state fitting, the kinetic
 fit uses the median positive concentration for its initial Kd and the
@@ -1424,28 +1426,60 @@ Normalised RMSE per phase
 
 These rules use the :ref:`default post-fit thresholds <surface-postfit-config>`.
 
-1. **Association response span.** Use the median of the first three measured
-   association samples before trimming as the reference. The span is the 95th
-   percentile of the absolute distances to that reference over association
-   samples with ``t - t_first >= trim_time``. At least three such samples are
-   needed. The same span is used for association and dissociation of the
-   curve, including when the fit predicts dissociation only.
-2. **Residuals.** For each fitted phase, subtract the predicted response
+1. **Association response span.** For an independent injection or the
+   first injection in a cycle, use the median of the first three finite
+   association observations before trimming as the starting level. For a
+   linked SCK injection, use the median of the last three finite observations
+   in the preceding wash after trimming. This captures a fast rise that
+   starts before the second association reading. If the wash has fewer than
+   three usable readings or an omitted injection breaks the link, use the
+   association's own starting level.
+
+   Take the 95th percentile of the absolute differences from the starting
+   level over at least three finite association observations with
+   ``t - t_first >= trim_time``. This span is the denominator for association
+   and for both phases of independent injections, including isolated curves.
+2. **SCK dissociation.** For every wash in a series, take the absolute
+   difference between the median of the first three finite observations in
+   the fitted wash window and the cycle baseline. This counts complexes
+   remaining from all preceding injections. It also applies to a
+   dissociation-only fit.
+
+   Use the recorded pre-injection baseline, or the first association sample
+   as a provisional reference. The analyzer retains this reference when
+   injections are excluded. For older files or direct fitters, the reference
+   stored with the final wash can supply the same information.
+   If no reference is available, use the first sample of the cycle's first
+   association only when the cycle starts empty. A retained series starting
+   after an omitted injection needs a stored reference. Otherwise its wash
+   scores are ``not_evaluated``. Separate cycles use separate baselines even
+   if they share a SampleID or Smax. Without cycle IDs the fitter's timing
+   rules identify adjacent injections.
+3. **Residuals.** For each fitted phase, subtract the predicted response
    from the measured response. Restrict the observations to the length of
    the prediction and keep only samples with ``t - t_first >= trim_time``.
    A time-limited dissociation fit therefore only contributes its predicted
    interval. Phases with no prediction have no QC row. Compute
    ``RMSE = sqrt(mean(residual**2))``. Estimate phase noise from the successive
    differences of those residuals with the point-to-point formula above.
-3. **Scoring eligibility.** An empty residual window, nonfinite RMSE or
-   unavailable span gives ``not_evaluated``. A span at or below zero gives
-   ``low_signal``. With the default noise check, a missing noise estimate
+4. **Scoring eligibility.** An empty residual window, nonfinite RMSE or
+   unavailable reference response gives ``not_evaluated``. A reference at or
+   below zero gives ``low_signal``. With the default noise check, a missing noise estimate
    (including fewer than four residuals) gives ``not_evaluated``. With
-   positive noise, ``span / noise < 20`` gives ``low_signal``. Exactly 20
-   is eligible. Zero noise with a positive usable span is also eligible.
-4. **Phase flag.** An eligible phase uses ``nRMSE (%) = 100 * RMSE / span``.
+   positive noise, ``reference / noise < 20`` gives ``low_signal``. Exactly 20
+   is eligible. Zero noise with a positive reference is also eligible.
+5. **Phase flag.** An eligible phase uses ``nRMSE (%) = 100 * RMSE / reference``.
    The default flags are ``pass`` below 5%, ``warn`` from **5% through
    10% inclusive**, and ``fail`` strictly above 10%.
+
+For example, suppose the previous wash ends at 40 response units and the
+new injection adds 10. The next wash starts at 50 above the original
+baseline. An RMSE of 1 in both phases gives 10% for association and 2%
+for dissociation. The ``traces`` table reports the denominator in
+``Normalisation response`` and its origin in ``Normalisation source``.
+``Association response span`` always reports the injection's incremental span.
+These scales depend only on measurements. Changing the fitted Smax cannot
+change the denominator.
 
 The standalone ``check_kinetics_fit_rmse()`` result is ``fail`` if any phase
 fails and ``warn`` if any phase warns in the absence of a failure. It is

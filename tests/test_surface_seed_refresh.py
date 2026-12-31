@@ -365,8 +365,16 @@ def test_wash_only_single_dose_qc_explains_weak_affinity(doses, trim, weak):
     analyzer = KineticsAnalyzer()
     analyzer.add_fitting(fit, "sample")
     fit.fit_one_site_assoc_and_disso()
-    qc = analyzer.classify_kinetics_fits()["sample"]
+    qc = analyzer.classify_kinetics_fits(diagnostics=True)["sample"]
     assert any("Kd and Smax" in message for message in qc["reasons"]) is weak
     if weak:
+        # AI-assisted regression check. SCK washes now have their own
+        # reference even if all association points have been trimmed.
         assert qc["flag"] == "warn"
-        assert "the fit error could not be evaluated" in qc["reasons"]
+        assert qc["checks"]["single_dose_wash"] == "warn"
+        assert qc["checks"]["nrmse"] == "pass"
+        analyzer.set_postfit_qc(rmse_min_response=1e6)
+        unscored = analyzer.classify_kinetics_fits()["sample"]
+        assert unscored["flag"] == "warn"
+        assert any("Kd and Smax" in message for message in unscored["reasons"])
+        assert "the fit error could not be evaluated" in unscored["reasons"]
