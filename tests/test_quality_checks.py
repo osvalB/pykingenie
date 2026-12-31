@@ -360,17 +360,21 @@ def test_fast_decay_thresholds():
 
 # Added with AI assistance.
 @pytest.mark.parametrize('doses, single_cycle, highest_early, expected', [
-    ([0.1, 0.5, 1.0], False, 1.0, 'warn'),
+    ([0.1, 0.5, 1.0], False, 1.0, 'fail'),
+    ([0.1, 0.5, 1.0], False, 1.4, 'fail'),  # Exactly 30% below 2.0
+    ([0.1, 0.5, 1.0], False, 1.41, 'warn'),
     ([0.1, 0.5, 1.0], False, 1.75, 'warn'),  # 12.5% below 2.0
+    ([0.1, 0.5, 1.0], False, 1.76, 'pass'),  # Exactly 12% below 2.0
     ([0.1, 0.5, 1.0], False, 1.77, 'pass'),  # 11.5% below 2.0
     ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
-    ([0.6, 0.5, 1.0], False, 1.0, 'warn'),   # 0.6 is too close, so 0.5 is compared
+    ([None, 0.5, 1.0], False, 1.0, 'fail'),  # A missing dose leaves the other pair usable
+    ([0.6, 0.5, 1.0], False, 1.0, 'fail'),   # 0.6 is too close, so 0.5 is compared
     ([0.6, 0.7, 1.0], False, 1.0, 'not_evaluated'),
     ([0.1, 0.5, 1.0], True, 1.0, 'not_evaluated'),
 ])
 def test_dissociation_dose_order(doses, single_cycle, highest_early, expected):
     time = np.arange(10.0)
-    fit = fitter([np.ones(10)] * 3,
+    fit = fitter([np.full(10, end) for end in (1.0, 2.0, 3.0)],
                  [np.zeros(10), np.full(10, 2.0), np.r_[np.full(5, highest_early), np.full(5, 4.0)]],
                  time_disso=[time + 100, time + 200, time + 300])
     fit.lig_conc_lst = doses
@@ -385,11 +389,114 @@ def test_dissociation_dose_order(doses, single_cycle, highest_early, expected):
         assert result['median_response_difference'] == highest_early - 2.0
 
 
+@pytest.mark.parametrize('second_end', [6.0, 5.0, np.nan])
+def test_dissociation_dose_order_skips_doses_without_a_lower_association_end(second_end):
+    # The 5 µM trace starts below 2 µM but finishes above it. The last reading is an outlier.
+    fit = fitter([np.full(10, 4.0), np.r_[np.zeros(5), 5, 5, 5, 5, 0],
+                  np.full(10, 3.0), np.full(10, second_end)],
+                 [np.full(10, value) for value in (3.0, 4.0, 2.0, 6.0)])
+    fit.lig_conc_lst = [2.0, 5.0, 1.0, 2.5]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['highest_concentration_micromolar'] == 5.0
+    assert result['comparison_concentration_micromolar'] == 2.0
+    assert result['median_response_difference'] == 1.0
+    assert result['flag'] == 'pass'
+
+
+def test_dissociation_dose_order_uses_replicate_medians_and_finite_association_pairs():
+    # The 5 µM median is 5 despite an outlier. The 2.5 µM median is 6.
+    ends = [100, 1, 5, 6, 4, 6, 3]
+    fit = fitter([np.r_[np.full(5, end), np.nan, np.nan, 100, 100, 100] for end in ends],
+                 [np.full(10, value) for value in (1, 1, 1, 1, 1, 1, 2)])
+    for time in fit.time_assoc_lst:
+        time[-3:] = np.nan
+    fit.lig_conc_lst = [5, 2.5, 5, 2.5, 5, 2.5, 2]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['comparison_concentration_micromolar'] == 2.0
+    assert result['flag'] == 'fail'
+
+
+@pytest.mark.parametrize('highest_end', [5.0, np.nan])
+def test_dissociation_dose_order_needs_a_strictly_higher_association_end(highest_end):
+    fit = fitter([np.full(10, end) for end in (highest_end, 6, 5)],
+                 [np.full(10, value) for value in (1, 2, 3)])
+    fit.lig_conc_lst = [5, 2.5, 2]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'not_evaluated'
+    assert result['highest_concentration_micromolar'] == 5.0
+    assert result['comparison_concentration_micromolar'] is None
+    assert result['window_end_seconds'] is None
+    assert result['median_response_difference'] is None
+
+
+def test_dose_order_skips_closer_concentrations_from_other_smax_groups():
+    """Only the 2 µM curve shares an Smax group with the 5 µM curve."""
+    fit = fitter([np.full(10, end) for end in (100, 90, 50)],
+                 [np.full(10, level) for level in (70, 85, 45)])
+    fit.lig_conc_lst = [5, 2.5, 2]
+    fit.smax_id = [0, 1, 0]
+    kinetics = analyzer(x=fit)
+
+    result = kinetics.check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'pass'
+    assert result['smax_id'] == 0
+    assert result['comparison_concentration_micromolar'] == 2
+    assert result['median_response_difference'] == 25
+    assert [group['flag'] for group in result['groups']] == ['pass', 'not_evaluated']
+
+    # Neither group has a pair that meets a stricter concentration ratio.
+    kinetics.set_prefit_qc(dose_order_min_concentration_ratio=3)
+    assert kinetics.check_dose_order_inversion()['x']['flag'] == 'not_evaluated'
+
+
+def test_dose_order_separates_association_ends_replicates_and_windows_by_smax():
+    """At the same doses, the two groups need different comparisons and time grids."""
+    fit = fitter([np.full(10, end) for end in (10, 100, 12, 80, 5, 60, 9)],
+                 [np.full(n, level) for n, level in
+                  [(11, 8), (21, 50), (11, 11), (21, 70), (11, 4), (21, 40), (11, 6)]])
+    fit.lig_conc_lst = [5, 5, 2.5, 2.5, 2, 2, 5]
+    fit.smax_id = [0, 1, 0, 1, 0, 1, 0]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    first, second = result['groups']
+    assert first['flag'] == 'pass'
+    assert first['comparison_concentration_micromolar'] == 2
+    assert first['window_end_seconds'] == 5
+    assert first['median_response_difference'] == 3
+    assert second['flag'] == 'warn'
+    assert second['comparison_concentration_micromolar'] == 2.5
+    assert second['window_end_seconds'] == 10
+    assert second['median_response_difference'] == -20
+    assert result['smax_id'] == 1
+    assert result == {**second, 'groups': [first, second]}
+
+
+def test_dose_order_cannot_borrow_a_dissociation_from_another_smax_group():
+    fit = fitter([np.full(10, end) for end in (10, 8, 8)],
+                 [np.full(10, 4), [np.nan], np.full(10, 7)])
+    fit.lig_conc_lst = [5, 2, 2]
+    fit.smax_id = [0, 0, 1]
+
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'not_evaluated'
+    assert [group['flag'] for group in result['groups']] == ['not_evaluated'] * 2
+    assert result['window_end_seconds'] is None
+
+
 # Added with AI assistance.
 def test_dissociation_dose_order_uses_median_margin():
     lower = np.full(11, 100.0)
     higher = np.array([87.0] * 4 + [100.0] * 7)
-    fit = fitter([lower, lower], [lower, higher])
+    fit = fitter([lower, lower + 1], [lower, higher])
     fit.lig_conc_lst = [1.0, 2.0]
 
     result = analyzer(x=fit).check_dose_order_inversion()['x']
@@ -398,10 +505,89 @@ def test_dissociation_dose_order_uses_median_margin():
     assert result['window_end_seconds'] == 5.0
 
 
+def test_dose_order_excludes_the_first_loss_crossing_and_every_later_point():
+    """The five-point medians are 100 and 20 despite endpoint outliers."""
+    high = [200, 101, 100, 100, 99, 60, 58, 47, 45, 44, 85, 84, 21, 20, 20, 19, -200]
+    low = np.full(len(high), 100)
+    fit = fitter([low, low + 1], [low, high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+
+    # The point at exactly 44 and the rebound would turn this pass into a warning.
+    assert result['window_end_seconds'] == 8
+    assert result['median_response_difference'] == -1
+    assert result['flag'] == 'pass'
+
+
+@pytest.mark.parametrize('index', [0, 1])
+def test_dose_order_skips_too_few_points_before_loss(index):
+    """Do not extend the window beyond an early crossing to obtain more points."""
+    high = np.r_[np.full(5, 100), np.zeros(5)]
+    high[index] = 0
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.ones(10), high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert result['flag'] == 'not_evaluated'
+    assert result['window_end_seconds'] is None
+    assert result['median_response_difference'] is None
+
+
+def test_dose_order_uses_the_full_high_dose_when_the_lower_wash_is_shorter():
+    """A shorter comparison trace limits the scored time without redefining the drop."""
+    high = np.r_[np.full(5, 100), [90, 80, 70, 60, 50], np.zeros(5)]
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.full(8, 90), high])
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert result['window_end_seconds'] == 7
+    assert result['flag'] == 'pass'
+
+
+def test_dose_order_loss_uses_replicate_medians_within_each_smax_group():
+    """The outlier replicate must not shorten the first group's comparison."""
+    slow = np.r_[np.full(9, 88), np.zeros(6)]
+    fast = np.r_[np.full(5, 87), np.zeros(10)]
+    low = np.full(15, 100)
+    fit = fitter([np.full(10, x) for x in [110, 110, 110, 100, 110, 100]],
+                 [fast, slow, slow, low, fast, low])
+    fit.lig_conc_lst = [5, 5, 5, 2, 5, 2]
+    fit.smax_id = [0, 0, 0, 0, 1, 1]
+    result = analyzer(x=fit).check_dose_order_inversion()['x']
+    first, second = result['groups']
+    assert (first['window_end_seconds'], first['flag']) == (8, 'pass')  # Exactly 12% below.
+    assert (second['window_end_seconds'], second['flag']) == (4, 'warn')
+    assert result['flag'] == 'warn'
+
+
+@pytest.mark.parametrize('low, high, expected', [
+    (0.1, 0.088, 'pass'),
+    (0.1, 0.07, 'fail'),
+    (0.0, 0.0, 'pass'),
+    (-0.1, -0.12, 'warn'),
+    (-0.1, -0.13, 'fail'),
+])
+def test_dose_order_scales_both_thresholds_by_absolute_lower_response(low, high, expected):
+    """Preserve inclusive boundaries with decimal, zero and negative responses."""
+    fit = fitter([np.ones(10), np.full(10, 2)], [np.full(10, low), np.full(10, high)])
+    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == expected
+
+
+def test_dose_order_uses_median_adjusted_difference_for_both_thresholds():
+    """Pointwise deficits of 40% and 20% average to 30%, but the median margin is positive at 30%."""
+    fit = fitter([np.ones(10), np.full(10, 2)], [[1, 10, 10], [0.6, 8, 8]])
+    check = analyzer(x=fit).check_dose_order_inversion()['x']
+    assert check['flag'] == 'warn'
+    assert check['median_response_difference'] == pytest.approx(-1.2)
+
+
 def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
-    fit = fitter([np.ones(10)] * 2, [np.full(3, 2.0), [1.0, np.nan, 1.0]])
+    fit = fitter([np.ones(10), np.full(10, 2.0)], [np.full(3, 2.0), [1.0, np.nan, 1.0]])
     fit.lig_conc_lst = [0.5, 1.0]
-    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'warn'
+    assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'fail'
+
+
+def test_dose_order_without_traces_has_no_smax_group():
+    result = analyzer(x=fitter([], [])).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'not_evaluated'
+    assert result['smax_id'] is None
+    assert result['groups'] == []
 
 
 # One positive concentration, or a highest one whose dissociation has one point or only one finite value
@@ -411,6 +597,6 @@ def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
     ([0.5, 1.0], [1.0, np.nan, np.nan]),
 ])
 def test_dissociation_dose_order_without_usable_data(doses, highest):
-    fit = fitter([np.ones(10)] * 2, [np.full(3, 2.0), highest])
+    fit = fitter([np.ones(10), np.full(10, 2.0)], [np.full(3, 2.0), highest])
     fit.lig_conc_lst = doses
     assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'not_evaluated'

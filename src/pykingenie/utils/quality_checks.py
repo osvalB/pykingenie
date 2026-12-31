@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import median_abs_deviation
 
 from .fitting_surface import _steady_state_dose_groups
-from .processing import _kinetic_phase_arrays
+from .processing import _kinetic_phase_arrays, _kinetic_trace_groups
 from ..qc import _DEFAULT_PREFIT_QC
 from .observations import observed_mask, observed_pairs, phase_origin
 
@@ -872,42 +872,135 @@ def points_before(reached):
     return pairs[0] if len(pairs) else np.nan
 
 
+def _dose_association_end(fit, indices):
+    """Return the median association end across replicates of one dose.
+
+    Use up to five final responses with finite timestamps and values per
+    trace. Ignore empty traces and return NaN when no trace has an endpoint.
+    """
+    ends = []
+    for i in indices:
+        time, response = _kinetic_phase_arrays(fit.time_assoc_lst, fit.assoc_lst, i)
+        _, response = observed_pairs(time, response)
+        if response.size:
+            ends.append(np.median(response[-5:]))
+    return np.median(ends) if ends else np.nan
+
+
 # Added with AI assistance.
 def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
-    """Compare the early dissociation of the highest concentration with a lower one.
+    """Check early dissociation dose order independently in each Smax group.
 
-    Only multi-cycle data are compared. The lower dose is selected by the configured
-    minimum concentration ratio. Rebase each curve to its first dissociation point
-    and compare the two responses on a uniform grid over the configured fraction of
-    the shared duration. With replicates, take the median response at each time.
-    The response tolerance allows for different Smax values between sensors.
+    Only multi-cycle data are compared. Within each group, start at the
+    highest dose and consider lower doses in descending order. Select the
+    first that meets the minimum concentration ratio and has a strictly
+    lower association end. Use the median of each curve's last five finite
+    association responses, then the median across replicates of the same
+    dose in the group.
+
+    Rebase each curve to its first dissociation point. Stop before the
+    highest dose first loses the configured fraction of its measured drop
+    (70% by default). Estimate the start and end from the first and last
+    five dissociation points. For flat or rising endpoints use the configured
+    fraction of the shared duration instead. Compare the two doses on a
+    uniform grid, taking the median across replicates at each time.
+
+    For each threshold, take the median of the high-dose response minus
+    the lower-dose response plus the threshold times its absolute value.
+    A nonnegative margin at 12% passes. Otherwise, a nonpositive margin
+    at 30% fails and a positive one warns. Only a failure blocks kinetics.
 
     Parameters
     ----------
     fit : KineticsFitter
         Surface fitting with the curves to check. It does not need to be fitted.
     config : PreFitQCConfig, optional
-        Settings for dose spacing, the comparison window, and response
-        tolerance. Defaults to the standard pre-fit settings.
+        Settings for dose spacing, the comparison window and the two
+        response thresholds. Defaults to the standard pre-fit settings.
 
     Returns
     -------
     dict
         With the keys:
 
-        - 'flag': 'warn' if the median difference exceeds the allowed deficit,
-          'pass' otherwise, or 'not_evaluated' when single-cycle, lacking a qualifying
-          lower dose, or missing usable dissociation at either comparison dose.
-        - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+        - 'flag': worst evaluated group flag ('fail', 'warn', 'pass' in
+          descending order), or 'not_evaluated' if no group can be checked.
+        - 'groups': list of individual results in fitter group order. Each
+          has the same fields as the summary except 'groups'.
+        - 'smax_id': zero-based ID of the first group with the overall flag.
+          The remaining fields describe that group's comparison.
+        - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
         - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
-        - 'window_end_seconds': end of the compared time, in seconds.
+        - 'window_end_seconds': last included time in seconds from dissociation start.
         - 'median_response_difference': median over the compared time of the signal of the
           highest concentration minus the signal of the other one, before applying the tolerance.
 
         Values that were not calculated are None.
     """
+    groups = [_group_dose_order(fit, group_id, curves, config)
+              for group_id, curves in enumerate(_kinetic_trace_groups(fit))]
+    priority = {'fail': 3, 'warn': 2, 'pass': 1, 'not_evaluated': 0}
+    summary = max(groups, key=lambda group: priority[group['flag']], default=None)
+    if summary is None:
+        summary = _group_dose_order(fit, None, [], config)
+    return {**summary, 'groups': groups}
+
+
+def _dose_order_grid(traces, end):
+    """Sample a shared interval at the smallest available in-window point count."""
+    count = min(np.searchsorted(time, end, side='right') for time, _ in traces)
+    return np.linspace(0, end, max(2, count))
+
+
+def _dose_order_response(traces, grid):
+    """Return the median across replicate responses at each elapsed time."""
+    return np.median([np.interp(grid, time, response) for time, response in traces], axis=0)
+
+
+def _dose_order_window_end(higher_traces, shared_end, config):
+    """Find the last usable time strictly before the first high-dose loss crossing.
+
+    Measure the drop over the full high-dose dissociation, independent of
+    the lower dose's duration. Use the observed times for a single trace
+    and a common grid over the high-dose replicates' overlap otherwise.
+    Use up to five points per endpoint without overlapping the two ends.
+    Return None if fewer than two points precede the crossing. A nonpositive
+    drop has no loss crossing, so retain the time-based window in that case.
+    """
+    if len(higher_traces) == 1:
+        time, response = higher_traces[0]
+    else:
+        time = _dose_order_grid(higher_traces, min(t[-1] for t, _ in higher_traces))
+        response = _dose_order_response(higher_traces, time)
+
+    n = min(5, len(response) // 2)
+    start, end = np.median(response[:n]), np.median(response[-n:])
+    if start <= end:
+        return shared_end * config.dose_order_window_fraction
+
+    loss = config.dose_order_loss_fraction * (start - end)
+    stop = np.flatnonzero(start - response >= loss)[0]
+    if stop < 2:
+        return None
+    return min(shared_end, time[stop - 1])
+
+
+def _dose_order_flag(higher, lower, config):
+    """Score both thresholds on the same grid, allowing for roundoff at equality."""
+    scale = np.abs(lower)
+    roundoff = 8 * np.finfo(float).eps * np.median(scale)
+    pass_limit = lower - config.dose_order_response_tolerance * scale
+    if np.median(higher - pass_limit) >= -roundoff:
+        return 'pass'
+    fail_limit = lower - config.dose_order_fail_threshold * scale
+    return 'fail' if np.median(higher - fail_limit) <= roundoff else 'warn'
+
+
+def _group_dose_order(fit, group_id, curves, config):
+    """Compare doses using only the (trace index, concentration) pairs in one Smax group."""
     result = {
         'flag': 'not_evaluated',
+        'smax_id': group_id,
         'highest_concentration_micromolar': None,
         'comparison_concentration_micromolar': None,
         'window_end_seconds': None,
@@ -916,41 +1009,51 @@ def dissociation_dose_order(fit, config=_DEFAULT_PREFIT_QC):
     if fit.is_single_cycle or fit.disso_lst is None or fit.time_disso_lst is None:
         return result
 
-    concentrations = np.asarray(fit.lig_conc_lst, dtype=float)
-    doses = np.unique(concentrations[np.isfinite(concentrations) & (concentrations > 0)])
-    if len(doses) < 2:
+    by_dose = {}
+    for i, dose in curves:
+        if dose is None:
+            continue
+        dose = float(dose)
+        if np.isfinite(dose) and dose > 0:
+            by_dose.setdefault(dose, []).append(i)
+    if len(by_dose) < 2:
         return result
-    higher = doses[-1]
-    result['highest_concentration_micromolar'] = float(higher)
-    lower_doses = doses[:-1][doses[:-1] <= higher / config.dose_order_min_concentration_ratio]
-    if len(lower_doses) == 0:
+    higher, *lower_doses = sorted(by_dose, reverse=True)
+    result['highest_concentration_micromolar'] = higher
+    higher_end = _dose_association_end(fit, by_dose[higher])
+    if not np.isfinite(higher_end):
         return result
-    lower = lower_doses[-1]
-    result['comparison_concentration_micromolar'] = float(lower)
+    for lower in lower_doses:
+        if lower > higher / config.dose_order_min_concentration_ratio:
+            continue
+        lower_end = _dose_association_end(fit, by_dose[lower])
+        if lower_end < higher_end:
+            break
+    else:
+        return result
+    result['comparison_concentration_micromolar'] = lower
 
     traces = {lower: [], higher: []}
-    for dose, time, response in zip(concentrations, fit.time_disso_lst, fit.disso_lst):
-        if dose not in traces:
-            continue
-        time, response = np.asarray(time, dtype=float), np.asarray(response, dtype=float)
-        time, response = observed_pairs(time, response)
-        if len(time) < 2 or not (np.diff(time) > 0).all():
-            continue
-        traces[dose].append((time - time[0], response))
+    for dose in traces:
+        for i in by_dose[dose]:
+            time, response = _kinetic_phase_arrays(fit.time_disso_lst, fit.disso_lst, i)
+            time, response = observed_pairs(time, response)
+            if len(time) < 2 or not (np.diff(time) > 0).all():
+                continue
+            traces[dose].append((time - time[0], response))
     if not all(traces.values()):
         return result
 
-    all_times = [time for group in traces.values() for time, _ in group]
-    window_end = min(time[-1] for time in all_times) * config.dose_order_window_fraction
-    npoints = min(np.searchsorted(time, window_end, side='right') for time in all_times)
-    grid = np.linspace(0, window_end, max(2, npoints))
-    lower_response, higher_response = [
-        np.median([np.interp(grid, time, response) for time, response in traces[dose]], axis=0)
-        for dose in (lower, higher)
-    ]
-    comparison_limit = lower_response - config.dose_order_response_tolerance * np.abs(lower_response)
-    inverted = np.median(higher_response - comparison_limit) < 0
-    result.update(flag='warn' if inverted else 'pass', window_end_seconds=float(window_end),
+    pair = traces[lower] + traces[higher]
+    shared_end = min(time[-1] for time, _ in pair)
+    window_end = _dose_order_window_end(traces[higher], shared_end, config)
+    if window_end is None:
+        return result
+    grid = _dose_order_grid(pair, window_end)
+    lower_response = _dose_order_response(traces[lower], grid)
+    higher_response = _dose_order_response(traces[higher], grid)
+    flag = _dose_order_flag(higher_response, lower_response, config)
+    result.update(flag=flag, window_end_seconds=float(window_end),
                   median_response_difference=float(np.median(higher_response - lower_response)))
     return result
 

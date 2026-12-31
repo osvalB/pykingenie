@@ -64,6 +64,8 @@ def _individual_flags(name, report):
         groups = pre["saturation"]
         for group, flag in zip(groups["Smax group"], groups["Flag"]):
             yield detail("prefit", "saturation", "smax_group", group, flag)
+        for group in pre["dose_order_inversion"]["groups"]:
+            yield detail("prefit", "dose_order_inversion", "smax_group", group["smax_id"], group["flag"])
 
     if report["fit_status"] != "converged":
         return

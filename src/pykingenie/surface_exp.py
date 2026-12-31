@@ -382,7 +382,7 @@ class SurfaceBasedExperiment:
         self._subtract_sensor_pairs([(name, reference_sensor) for name in names], inplace)
 
     def _average_metadata(self, sensors):
-        """Match each sensor's dose and sample to the recorded association steps."""
+        """Match samples and doses per association, preserving shared missing doses."""
         locations = ["Loading_location", "Analyte_location"]
         steps = self.df_steps.loc[self.df_steps["Type"] == "ASSOC", ["Loading_location", "Column_location"]]
         steps = steps.rename(columns={"Column_location": "Analyte_location"})
@@ -400,9 +400,12 @@ class SurfaceBasedExperiment:
                     or not injections.isin(rows.index).all()):
                 raise ValueError(f"Expected one metadata row per association for sensor {name!r}")
             rows = rows.reindex(injections)
-            doses = pd.to_numeric(rows["Concentration_micromolar"], errors="coerce").to_numpy(dtype=float)
-            if not np.isfinite(doses).all() or (doses < 0).any():
-                raise ValueError(f"Invalid or missing concentration for sensor {name!r}")
+            raw_doses = rows["Concentration_micromolar"]
+            doses = pd.to_numeric(raw_doses, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            # Only an originally missing value may be NaN after conversion.
+            valid = raw_doses.isna().to_numpy() | (np.isfinite(doses) & (doses >= 0))
+            if not valid.all():
+                raise ValueError(f"Invalid concentration for sensor {name!r}")
             if rows["SampleID"].isna().any():
                 raise ValueError(f"Missing SampleID for sensor {name!r}")
             if first is None:
@@ -417,7 +420,7 @@ class SurfaceBasedExperiment:
                         f"Different ligand densities for sensors {first_name!r} and {name!r}"
                     )
                 # Only allow rounding error, even for very low concentrations.
-                mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0)
+                mismatch = ~np.isclose(doses, first_doses, rtol=1e-9, atol=0, equal_nan=True)
                 if mismatch.any():
                     i = mismatch.argmax()
                     raise ValueError(
@@ -428,13 +431,19 @@ class SurfaceBasedExperiment:
 
     @_sensor_edit
     def average(self, list_of_sensor_names, new_sensor_name='Average'):
-        """Average replicate sensors with matching samples and concentrations.
+        """Average sensor responses for matching samples at each injection.
 
-        Each association must have the same sample ID and concentration across
-        sensors. If the table includes Smax, the ligand densities must also
-        match at each injection. The first selected sensor in experiment order supplies the time
-        grid, independent of the order of the input names. Small clock offsets
-        are interpolated separately within each step, as for subtraction.
+        For each association, all selected sensors must have the same sample
+        ID and, when present, the same ligand density (Smax). Concentrations
+        must either agree on a finite, nonnegative value or be missing on
+        every selected sensor for that association. A missing concentration
+        stays missing in the average and cannot match an explicit zero.
+        This allows buffer references to be averaged for subtraction.
+        Fitting still requires known concentrations.
+
+        The first selected sensor in experiment order supplies the time grid,
+        independent of the order of the input names. Small clock offsets are
+        interpolated separately within each step, as for subtraction.
 
         Parameters
         ----------
@@ -614,8 +623,8 @@ class SurfaceBasedExperiment:
         ]
 
     @classmethod
-    def _experiment_phase_weights(cls, x, ref_x, phase, relative, location):
-        """Match one pair of phase clocks, returning None for direct subtraction."""
+    def _experiment_phase_weights(cls, x, ref_x, phase, relative, location, interpolate_baselines):
+        """Validate one pair of phase clocks and return weights or None for direct subtraction."""
         x, ref_x = np.asarray(x, dtype=float), np.asarray(ref_x, dtype=float)
         error = f"Experiments have incompatible sampling times for {location}"
         if x.ndim != 1 or ref_x.ndim != 1 or not (np.isfinite(x).all() and np.isfinite(ref_x).all()):
@@ -627,13 +636,19 @@ class SurfaceBasedExperiment:
         if relative:
             # Different preparation protocols can shift the origin of each phase.
             x, ref_x = x - x[0], ref_x - ref_x[0]
-        if x.shape == ref_x.shape and np.allclose(x, ref_x, rtol=0, atol=1e-8):
+        time_tol = 1e-8
+        if x.shape == ref_x.shape and np.allclose(x, ref_x, rtol=0, atol=time_tol):
             return None
 
-        # An alignment baseline must still cover the same relative samples.
-        if phase == "BASELINE" and (x.shape != ref_x.shape or not np.allclose(
-                x - x[0], ref_x - ref_x[0], rtol=0, atol=1e-8)):
-            raise ValueError(error)
+        if phase == "BASELINE":
+            if not interpolate_baselines or x.shape != ref_x.shape or len(x) < 2:
+                raise ValueError(error)
+            # Allow timing jitter between corresponding readings. A constant
+            # start offset is handled separately by the overlap checks below.
+            interval = min(np.median(np.diff(x)), np.median(np.diff(ref_x)))
+            jitter = (x - x[0]) - (ref_x - ref_x[0])
+            if np.any(np.abs(jitter) > 0.1 * interval + time_tol):
+                raise ValueError(error)
         # Do not treat a truncated target as a complete phase of a longer run.
         if len(ref_x) > 1 and (x[0] >= ref_x[1] or x[-1] <= ref_x[-2]):
             raise ValueError(error)
@@ -642,7 +657,7 @@ class SurfaceBasedExperiment:
         except RuntimeError as exc:
             raise ValueError(error) from exc
 
-    def _experiment_subtraction_plan(self, other, only_interaction):
+    def _experiment_subtraction_plan(self, other, only_interaction, interpolate_baselines):
         """Pair sensors and prepare phase-local interpolation before any mutation."""
         targets = sorted(range(len(self.sensor_names)), key=self.sensor_names.__getitem__)
         references = sorted(range(len(other.sensor_names)), key=other.sensor_names.__getitem__)
@@ -666,18 +681,26 @@ class SurfaceBasedExperiment:
             phases = []
             for i, j in zip(steps, ref_steps):
                 location = f"{self.sensor_names[target]} and {other.sensor_names[reference]} at step {i + 1}"
-                weights = self._experiment_phase_weights(xs[i], ref_xs[j], types[i], only_interaction, location)
+                weights = self._experiment_phase_weights(
+                    xs[i], ref_xs[j], types[i], only_interaction, location, interpolate_baselines
+                )
                 phases.append((i, j, weights))
             plan.append((target, reference, phases))
         return plan
 
-    def find_experiments_compatibility(self, other_experiment):
+    def find_experiments_compatibility(self, other_experiment, *, interpolate_baselines=True):
         """Check whether the other experiment can be subtracted from this one.
 
         Parameters
         ----------
         other_experiment : SurfaceBasedExperiment
             The experiment to check compatibility with.
+        interpolate_baselines : bool, optional
+            Allow linear interpolation of paired baselines with small timing
+            differences. Defaults to True. Use the same setting for
+            :meth:`subtract_experiment`, which describes the timing limits.
+            False requires baseline times to match within 1e-8 seconds on
+            the clock used for each mode.
 
         Returns
         -------
@@ -690,14 +713,18 @@ class SurfaceBasedExperiment:
         """
         for mode in ("all", "interaction"):
             try:
-                self._experiment_subtraction_plan(other_experiment, only_interaction=mode == "interaction")
+                self._experiment_subtraction_plan(
+                    other_experiment, only_interaction=mode == "interaction",
+                    interpolate_baselines=interpolate_baselines,
+                )
             except ValueError:
                 continue
             return True, mode
         return False, "none"
 
     @_sensor_edit
-    def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False):
+    def subtract_experiment(self, other_experiment, inplace=True, only_interaction=False,
+                            *, interpolate_baselines=True):
         """Subtract another SurfaceBasedExperiment from this one on a sensor-by-sensor basis.
 
         Reference responses are interpolated separately within each step on
@@ -721,13 +748,22 @@ class SurfaceBasedExperiment:
             scale as the interaction. Other preparation steps are unchanged.
             A missing or incompatible baseline pair prevents subtraction.
             Defaults to False.
+        interpolate_baselines : bool, optional
+            Paired baselines must have the same number of readings. Times
+            matching within 1e-8 seconds always use direct subtraction.
+            Otherwise, True (default) allows linear interpolation of the
+            reference baseline at the target times when corresponding elapsed
+            times differ by at most 10% of the smaller median sampling interval.
+            The gap and overlap checks still apply. False requires matching
+            absolute times for full subtraction or matching elapsed times for
+            interaction-only subtraction. Other steps are unaffected.
         """
         if inplace and other_experiment is self:
             raise ValueError("Cannot subtract an experiment from itself in place.")
         if len(other_experiment.sensor_names) not in (1, len(self.sensor_names)):
             raise RuntimeError("Experiments have different number of sensors")
 
-        plan = self._experiment_subtraction_plan(other_experiment, only_interaction)
+        plan = self._experiment_subtraction_plan(other_experiment, only_interaction, interpolate_baselines)
         pending = []
         for sensor, reference, phases in plan:
             signals, ref_signals = self.ys[sensor], other_experiment.ys[reference]

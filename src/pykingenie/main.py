@@ -1316,30 +1316,50 @@ class KineticsAnalyzer(SurfaceResults):
     # Added with AI assistance.
     def check_dose_order_inversion(self):
         """
-        Check that the highest concentration keeps the highest signal early in the dissociation.
+        Check for a reversal in dose order between the end of association and early dissociation.
 
-        In multi-cycle data, the highest concentration should start the dissociation with at
-        least the signal of a lower one. A lower signal usually points to a problem in the
-        data. No fit is needed, only generate_fittings.
+        For multi-cycle data, check each Smax group independently. Start
+        with the highest concentration in that group and consider lower
+        concentrations in descending order. Use the first that meets the
+        concentration ratio and has a strictly lower response at the end
+        of association. For each curve, take the median of the last five
+        association responses with finite times and values. Then take the
+        median across replicates of that dose within the group. No fit is
+        needed, only generate_fittings.
 
-        The concentration ratio, duration fraction and response tolerance come
-        from ``prefit_qc``. By default, the comparison concentration is at most
-        half the highest concentration. The check compares the first half of
-        the shared dissociation time and tolerates a 12% lower response at the
-        highest dose.
+        By default, the comparison dose is at most half the highest dose.
+        Stop before the highest dose first loses 70% of its observed
+        dissociation drop. Use the median of its first five and last five
+        dissociation points for the two endpoints, or fewer for short
+        traces to keep the windows separate. With replicates, use the
+        median response at each time. If there is no positive drop, use
+        the first half of the shared time. Change the drop fraction with
+        ``set_prefit_qc(dose_order_loss_fraction=0.7)``.
+
+        For each threshold, add that fraction of the absolute lower-dose
+        response to the high-minus-low difference at each time, then take
+        the median. A nonnegative median at ``dose_order_response_tolerance``
+        (12% by default) passes. Otherwise, a nonpositive median at
+        ``dose_order_fail_threshold`` (30% by default) fails. Intermediate
+        deficits warn and allow fitting. Only a failure in a group blocks
+        kinetics under this rule. Use ``set_prefit_qc`` to change the thresholds.
 
         Returns
         -------
         dict of str to dict
             One entry per surface fitting, keyed by fitting name, with:
 
-            - 'flag': 'warn' if the median difference exceeds the allowed deficit,
-              'pass' otherwise, or 'not_evaluated' for single-cycle data, no
-              qualifying lower concentration, or unusable dissociation data.
-            - 'highest_concentration_micromolar': highest analyte concentration, in µM.
+            - 'flag': worst evaluated group flag ('fail', 'warn', 'pass' in
+              descending order), or 'not_evaluated' if no group can be
+              checked. Single-cycle data always return 'not_evaluated'.
+            - 'groups': individual results in fitter group order, each with
+              the same fields as the summary except 'groups'.
+            - 'smax_id': zero-based ID of the first group with the overall flag.
+              The remaining fields describe that group's comparison.
+            - 'highest_concentration_micromolar': highest analyte concentration in the group, in µM.
             - 'comparison_concentration_micromolar': concentration it is compared with, in µM.
-            - 'window_end_seconds': end of the compared time, in seconds from the first
-              dissociation point.
+            - 'window_end_seconds': last included time in seconds from the first
+              dissociation point. The point reaching the loss threshold is excluded.
             - 'median_response_difference': median over that time of the signal of the highest
               concentration minus the signal of the other one, before applying the tolerance.
 
@@ -1388,8 +1408,9 @@ class KineticsAnalyzer(SurfaceResults):
               'steady_state' or 'kinetics'.
             - 'saturation': the low-to-high association-end ratio and flag
               for each Smax group.
-            - 'dose_order_inversion': the result of check_dose_order_inversion
-              for this fitting.
+            - 'dose_order_inversion': results from check_dose_order_inversion
+              for the fitting and each Smax group. A failure in any group
+              blocks kinetics. A warning alone allows fitting.
             - 'curves': one row per curve, with the one-based curve number,
               concentration, valid association points, association end and noise, normalised slope
               and slope error, points to half, and the equilibrium, decay,
@@ -1472,8 +1493,10 @@ class KineticsAnalyzer(SurfaceResults):
                     reasons['kinetics'] = 'the dissociation is too fast'
                 elif checks['fast_association'] == 'fail':
                     reasons['kinetics'] = 'the association is too fast'
-                elif dose_orders[name]['flag'] == 'warn':
-                    reasons['kinetics'] = 'the highest concentration has a lower early dissociation response'
+                elif dose_orders[name]['flag'] == 'fail':
+                    order = dose_orders[name]
+                    group = f" in Smax group {order['smax_id']}" if len(order['groups']) > 1 else ''
+                    reasons['kinetics'] = f'the highest concentration{group} has a lower early dissociation response'
 
             # Only kinetic fitting discards the start of each association.
             for kind, column, window in (
@@ -1713,7 +1736,10 @@ class KineticsAnalyzer(SurfaceResults):
         Fit models to surface-based kinetics data.
 
         Fittings that pre-fit QC flags as 'kinetics_blocked' are skipped and
-        returned as failed, with a warning. After each successful surface fit,
+        returned as failed, with a warning. A dose-order warning alone allows
+        fitting. The submission report keeps the original dose-order result
+        under ``prefit['dose_order_inversion']`` when available.
+        After each successful surface fit,
         post-fit QC records a verdict in ``postfit_qc_results``. The successful
         and failed lists describe fitting outcomes regardless of post-fit verdicts.
         Each QC stage can be disabled independently on the analyzer. Failed

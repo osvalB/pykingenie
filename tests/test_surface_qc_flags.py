@@ -47,6 +47,21 @@ def test_selection_and_empty_results(panel):
         panel.get_surface_qc_flags(datasets=[])
 
 
+@pytest.mark.parametrize("high, flag, eligibility", [(60, "warn", "possible"), (40, "fail", "blocked")])
+def test_dose_order_reports_each_smax_group_and_preserves_eligibility(high, flag, eligibility):
+    fit = sample()
+    fit.smax_id = [0, 1, 0, 1]
+    for wash, response in zip(fit.disso_lst, (80, 60, 64, high)):
+        wash[:] = response
+    summary, details = with_fit(fit).get_surface_qc_flags(return_details=True)
+    groups = details[details.check == "dose_order_inversion"]
+    assert groups.level.eq("smax_group").all()
+    assert groups.set_index("item").flag.to_dict() == {0: "warn", 1: "pass" if high == 60 else "fail"}
+    assert summary.prefit_dose_order_inversion.item() == flag
+    assert summary.prefit_kinetics.item() == eligibility
+    assert summary.overall_qc.item() == ("pass" if eligibility == "possible" else "fail")
+
+
 def test_prefit_only_votes_for_selected_family_and_model():
     analyzer, fit = series([.1, .3, 1])
     fit.is_single_cycle = True

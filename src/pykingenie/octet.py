@@ -208,6 +208,10 @@ class OctetExperiment(SurfaceBasedExperiment):
     def generate_ligand_conc_df(self):
         """
         Generate a DataFrame with the analyte concentrations based on step_info and exp_info.
+
+        A negative MolarConcentration falls back to the Concentration field.
+        When both fields contain the Octet unset value (-1), the table stores
+        NaN. An explicit zero remains a known zero dose.
         
         Parameters
         ----------
@@ -284,19 +288,10 @@ class OctetExperiment(SurfaceBasedExperiment):
         sensor_molar_conc_all = np.concatenate([self.step_info[i]['MolarConcentration']  for i in range(self.no_sensors)])
         sensor_mass_conc_all  = np.concatenate([self.step_info[i]['Concentration']       for i in range(self.no_sensors)])
 
-        sensor_conc_all = []
-
-        for i in range(len(sensor_molar_conc_all)):
-
-            if sensor_molar_conc_all[i] < 0:
-
-                sensor_conc_all.append(sensor_mass_conc_all[i])
-
-            else:
-
-                sensor_conc_all.append(sensor_molar_conc_all[i])
-
-        sensor_conc_all = np.array(sensor_conc_all)
+        # Resolve Octet's unset marker before unit conversion can turn -1 nM into -0.001 µM.
+        sensor_conc_all = np.where(sensor_molar_conc_all < 0, sensor_mass_conc_all, sensor_molar_conc_all)
+        missing = (sensor_molar_conc_all == -1) & (sensor_mass_conc_all == -1)
+        sensor_conc_all[missing] = np.nan
 
         sample_id_all   = np.concatenate([self.step_info[i]['SampleID']   for i in range(self.no_sensors)])
 

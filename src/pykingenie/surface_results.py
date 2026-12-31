@@ -136,7 +136,7 @@ class SurfaceResults:
                 "fit_key": key, "fit_status": status, "reasons": reasons + notes.get(name, []),
                 "warnings": list(notes.get(name, [])),
                 "prefit": {k: deepcopy(v) for k, v in eligibility.items() if k in
-                           ("flag", "flags", "reasons", "excluded_curves")},
+                           ("flag", "flags", "reasons", "excluded_curves", "dose_order_inversion")},
                 "selected_curves": selected, "fitted_curves": selected - len(excluded) if key else None,
                 "excluded_curves": [i for i, reason in excluded],
                 "exclusion_details": [{"trace": i, "reason": reason} for i, reason in excluded],

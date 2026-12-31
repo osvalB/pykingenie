@@ -90,6 +90,9 @@ new uncertainty estimates.
   setting, defaulting to a 1:1 model before fitting. Check columns include
   ``prefit_fast_decay`` and ``prefit_equilibrium``. A curve exclusion can
   warn on equilibrium while enough doses remain for steady-state fitting.
+  ``prefit_dose_order_inversion`` shows the worst evaluated Smax group.
+  A warning alone leaves kinetics eligible. The details table shows each
+  group's flag under ``dose_order_inversion``.
 * **Post-fit** adds ``postfit_qc`` and the checks for the requested fit,
   including ``postfit_bounds`` and ``postfit_nrmse``. Pass
   ``kind="steady_state"`` to inspect steady-state fits.
@@ -229,21 +232,33 @@ rising dissociation must end by the start of the late window.
        ``fast_dissociation_slow_phase_loss_fraction``
      - ``0.10``
      - 0 ≤ x ≤ 1
-   * - **Dose order (MCK only).** Minimum ratio of highest to comparison dose.
+   * - **Dose order (MCK only).** Minimum ratio of highest to comparison dose within each Smax group.
 
        ``dose_order_min_concentration_ratio``
      - ``2``
      - > 1
-   * - Fraction of the shortest wash to compare (MCK)
+   * - Stop before the highest dose first loses this fraction of its observed
+       dissociation drop (MCK)
+
+       ``dose_order_loss_fraction``
+     - ``0.70``
+     - 0 < x ≤ 1
+   * - Fallback fraction of the shortest wash when the highest dose has
+       no net drop (MCK)
 
        ``dose_order_window_fraction``
      - ``0.50``
      - 0 < x ≤ 1
-   * - Allowed deficit relative to the lower-dose signal (MCK)
+   * - Largest passing deficit relative to the absolute lower-dose signal (MCK)
 
        ``dose_order_response_tolerance``
      - ``0.12``
-     - 0 ≤ x ≤ 1
+     - 0 ≤ x < failure threshold
+   * - Minimum deficit that fails dose order and blocks kinetics (MCK)
+
+       ``dose_order_fail_threshold``
+     - ``0.30``
+     - Passing tolerance < x ≤ 1
    * - **Rising dissociation.** Early window for measuring the rise.
 
        ``rising_dissociation_early_window``
@@ -582,8 +597,8 @@ selection, and association start times.
        Otherwise MCK, including for one curve.
 
 The start times in this table are the times passed to the fitter after import.
-Grouping by ``Smax_ID`` affects the steady-state rules below. It does not change
-how post-fit QC counts curves.
+Grouping by ``Smax_ID`` affects the steady-state rules and the MCK dissociation
+dose-order check. It does not change how post-fit QC counts curves.
 
 Excluded injections and starting occupancy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -922,26 +937,90 @@ or are skipped, the result is ``kinetics_possible``.
    must hold on the **same curve**. A fast dissociation warning from rule 1
    takes precedence over this exception.
 
-3. **Inverted dissociation dose order (MCK only).** Compare the highest
-   finite positive concentration with the highest finite positive concentration
-   at or below half of it. For example, for ``40, 60, 100 nM``, compare 100
-   with 40 nM. If there is no qualifying pair of concentrations or either
-   selected dose has zero usable curves, the result is ``not_evaluated``.
-   The rule does not fall back to a different dose. A usable dissociation has
-   at least two finite time and response samples, matching array shapes,
-   and strictly increasing 1-D times.
+3. **Inverted dissociation dose order (MCK only).** Check each ``Smax_ID``
+   group independently. Keep the group's highest finite positive concentration
+   fixed. Divide that dose by ``dose_order_min_concentration_ratio``
+   (default 2) and consider finite positive doses at or below the result
+   in descending order. Select the first dose whose
+   association end is strictly lower than that of the highest dose. Take
+   the median of the last five association responses with finite times
+   and values per curve, then the median across replicates. Skip lower
+   doses without a measurable association end. For example, consider
+   ``5, 2.5, 2, 1 µM``. If 2.5 µM finishes at or above 5 µM and 2 µM
+   finishes below it, compare 5 with 2 µM.
 
-   Rebase every usable dissociation at each of the two doses to its first
-   sample. The window ends at half the shortest usable dissociation duration
-   across the two doses. Use a uniform grid including both ends with
-   ``max(2, smallest in-window sample count across the usable curves)``
-   points. Linearly interpolate each curve onto the grid and take the
-   median across replicates at each grid time for each dose. With those
-   two median responses ``high(t)`` and ``low(t)``, block if
-   ``median(high(t) - (low(t) - 0.12 * abs(low(t)))) < 0``.
-   Equality clears the rule. ``median_response_difference`` reports the
-   unadjusted ``median(high(t) - low(t))``. SCK always returns
-   ``not_evaluated`` for dose order.
+   A group is ``not_evaluated`` if its highest dose lacks an association
+   end, no lower dose qualifies, or either selected dose has no usable
+   dissociation. Once selected, the pair stays fixed. A usable dissociation
+   has at least two finite time and response samples, matching array
+   shapes, and strictly increasing 1-D times.
+
+   Rebase each usable dissociation to its first sample. Determine the
+   cutoff from the highest dose's full dissociation. For one trace, use
+   its observed times and responses. For replicates, linearly interpolate
+   onto a uniform grid spanning their common duration and take the median
+   response at each time. Use the smallest sample count in that duration
+   across replicates, with a minimum of two grid points.
+
+   Let ``start`` and ``end`` be the medians of the first and last five
+   high-dose dissociation points. With fewer than ten points, use
+   ``floor(n / 2)`` at each end to keep them separate. When ``start > end``,
+   stop **before** the first point at or below
+   ``start - 0.70 * (start - end)``. Exclude that point and all later
+   points, even if the signal rebounds. For example, a drop from 100 to
+   20 sets the cutoff at 44. Change the fraction with
+   ``analysis.set_prefit_qc(dose_order_loss_fraction=0.7)``.
+
+   If fewer than two points precede the cutoff, the group is
+   ``not_evaluated``. Otherwise, compare through the last point before
+   the cutoff, limited to the duration shared by both doses. If
+   ``start <= end``, use ``dose_order_window_fraction`` of the shared duration
+   instead (50% by default). ``window_end_seconds`` gives the last included
+   time. The cutoff affects this QC check only. Fitting uses the original
+   dissociation traces.
+
+   Linearly interpolate both doses onto a uniform grid including both ends
+   of the comparison window, using the smallest in-window sample count
+   across all usable curves with a minimum of two points. Take the median
+   across replicates at each grid time for each dose. For each threshold
+   ``r``, calculate the median adjusted difference over the same window,
+   ``M(r) = median(high(t) - (low(t) - r * abs(low(t))))``.
+   Apply the following rules in order.
+
+   * **Pass** if ``M(0.12) >= 0``. Exactly 12% below the lower dose passes.
+   * **Fail** if ``M(0.30) <= 0`` after the pass check. Exactly 30% below
+     the lower dose fails and blocks kinetics.
+   * **Warn** otherwise. The warning remains visible during classification
+     and allows kinetic fitting if the other checks clear.
+
+   For example, a constant lower-dose signal of 100 and a higher-dose signal
+   of 88, 80 or 70 give ``pass``, ``warn`` or ``fail``, respectively.
+   ``median_response_difference`` reports the unadjusted
+   ``median(high(t) - low(t))``. The following example sets all five
+   dose-order options to their defaults. Keep the failure threshold
+   strictly above the passing tolerance.
+
+   .. code-block:: python
+
+      analysis.set_prefit_qc(
+          dose_order_min_concentration_ratio=2.0,
+          dose_order_loss_fraction=0.70,
+          dose_order_window_fraction=0.50,  # Fallback for no net drop
+          dose_order_response_tolerance=0.12,
+          dose_order_fail_threshold=0.30,
+      )
+      prefit = analysis.surface_qc_config()["prefit"]
+      print(prefit["settings"], prefit["defaults"])
+
+   The overall flag is the worst evaluated group flag, with ``fail`` taking
+   precedence over ``warn`` and ``warn`` over ``pass``. Only a failure in
+   at least one group blocks kinetics under this rule. If no group can be
+   checked, the flag is ``not_evaluated``. SCK always returns ``not_evaluated``. Inspect
+   ``dose_order_inversion['groups']`` for every group's flag and comparison.
+   The summary gives the first group with the overall flag, including its
+   zero-based fitter ``smax_id``. For example, if one group contains 5 and
+   2 µM and a second contains only 2.5 µM, the first can compare 5 with
+   2 µM. The second has no pair and is skipped.
 
 4. **Rising dissociation.** In MCK, select all highest-dose curves. In SCK
    with cycle IDs, select the final injection of each cycle. Without cycle

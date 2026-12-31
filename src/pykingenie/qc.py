@@ -95,7 +95,8 @@ class PreFitQCConfig:
     """Thresholds and comparison windows for surface pre-fit QC.
 
     The defaults apply to both MCK and SCK, with dose order checked in MCK
-    only. Windows are inclusive fractions of the elapsed time in a phase.
+    only. Time window pairs are inclusive fractions of the elapsed phase
+    time. The dose-order loss fraction refers to the measured response drop.
 
     Parameters
     ----------
@@ -133,14 +134,15 @@ class PreFitQCConfig:
         Minimum late loss as a fraction of the association end that clears
         a fast decay because a slow phase remains. Default is ``0.1`` (10%).
     dose_order_min_concentration_ratio : float
-        Minimum ratio of highest to comparison dose. Must be greater than 1.
-        Default is ``2.0``.
+        Minimum ratio of highest to comparison dose within each Smax group.
+        Must be greater than 1. Default is ``2.0``.
     dose_order_window_fraction : float
-        Fraction of the shortest usable dissociation duration to compare.
-        Default is ``0.5`` (50%).
+        Fallback fraction of the shared dissociation time when the highest
+        dose has no net signal loss. Default is ``0.5`` (50%).
     dose_order_response_tolerance : float
-        Tolerated deficit as a fraction of the absolute lower-dose response.
-        Default is ``0.12`` (12%).
+        Largest passing deficit as a fraction of the absolute lower-dose
+        response. A larger deficit warns until it reaches the failure
+        threshold. Default is ``0.12`` (12%).
     rising_dissociation_early_window : tuple of float
         Time window for the early dissociation median used to measure a rise.
         Default is ``(0.05, 0.20)`` (5%–20% of the phase).
@@ -179,6 +181,15 @@ class PreFitQCConfig:
         Minimum distinct positive elapsed times with finite responses per curve.
         Count before trimming for steady state and after trimming for kinetics.
         Default is 10.
+    dose_order_loss_fraction : float
+        Compare only points before the highest dose first loses this fraction
+        of its observed dissociation drop. The endpoints are medians of the
+        first and last five dissociation points. Must be in (0, 1].
+        Default is ``0.7`` (70%).
+    dose_order_fail_threshold : float
+        Minimum deficit that fails dose order and blocks kinetic fitting.
+        Must be greater than ``dose_order_response_tolerance`` and at most
+        1. Default is ``0.30`` (30%).
     """
 
     association_min_signal_to_noise: float = 30.0
@@ -207,6 +218,8 @@ class PreFitQCConfig:
     weak_association_noise_lag_seconds: float = 1.0
     weak_association_noise_lag_tolerance_seconds: float = 0.25
     association_min_points: int = 10
+    dose_order_loss_fraction: float = 0.7
+    dose_order_fail_threshold: float = 0.30
 
     def __post_init__(self):
         """Validate thresholds and store each time window as a tuple.
@@ -231,7 +244,7 @@ class PreFitQCConfig:
                      'below_baseline_noise_multiplier', 'weak_association_noise_lag_tolerance_seconds'):
             _validate_number(name, getattr(self, name))
         for name in ('steady_state_saturation_ratio', 'dose_order_window_fraction',
-                     'rising_dissociation_response_fraction'):
+                     'dose_order_loss_fraction', 'rising_dissociation_response_fraction'):
             _validate_number(name, getattr(self, name), maximum=1, include_minimum=False)
         for name in ('fast_association_exception_loss_fraction', 'fast_dissociation_min_loss_fraction',
                      'fast_dissociation_slow_phase_loss_fraction', 'dose_order_response_tolerance',
@@ -239,6 +252,9 @@ class PreFitQCConfig:
             _validate_number(name, getattr(self, name), maximum=1)
         _validate_number('dose_order_min_concentration_ratio', self.dose_order_min_concentration_ratio,
                          minimum=1, include_minimum=False)
+        _validate_number('dose_order_fail_threshold', self.dose_order_fail_threshold, maximum=1)
+        if self.dose_order_fail_threshold <= self.dose_order_response_tolerance:
+            raise ValueError('dose_order_fail_threshold must be greater than dose_order_response_tolerance')
         for name in ('rising_dissociation_early_window', 'rising_dissociation_late_window',
                      'below_baseline_window', 'weak_association_rise_window',
                      'weak_association_noise_window'):
