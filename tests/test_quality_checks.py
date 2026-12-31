@@ -367,6 +367,7 @@ def test_fast_decay_thresholds():
     ([0.1, 0.5, 1.0], False, 1.76, 'pass'),  # Exactly 12% below 2.0
     ([0.1, 0.5, 1.0], False, 1.77, 'pass'),  # 11.5% below 2.0
     ([0.1, 0.5, 1.0], False, 2.0, 'pass'),
+    ([None, 0.5, 1.0], False, 1.0, 'fail'),  # A missing dose leaves the other pair usable
     ([0.6, 0.5, 1.0], False, 1.0, 'fail'),   # 0.6 is too close, so 0.5 is compared
     ([0.6, 0.7, 1.0], False, 1.0, 'not_evaluated'),
     ([0.1, 0.5, 1.0], True, 1.0, 'not_evaluated'),
@@ -579,6 +580,14 @@ def test_dissociation_dose_order_uses_two_remaining_finite_pairs():
     fit = fitter([np.ones(10), np.full(10, 2.0)], [np.full(3, 2.0), [1.0, np.nan, 1.0]])
     fit.lig_conc_lst = [0.5, 1.0]
     assert analyzer(x=fit).check_dose_order_inversion()['x']['flag'] == 'fail'
+
+
+def test_dose_order_without_traces_has_no_smax_group():
+    result = analyzer(x=fitter([], [])).check_dose_order_inversion()['x']
+
+    assert result['flag'] == 'not_evaluated'
+    assert result['smax_id'] is None
+    assert result['groups'] == []
 
 
 # One positive concentration, or a highest one whose dissociation has one point or only one finite value
