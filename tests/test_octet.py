@@ -50,6 +50,33 @@ def test_import_file_with_no_loading_data():
 
     assert len(bli.ligand_conc_df) > 0
 
+
+def test_octet_unset_doses_allow_buffer_averaging_and_subtraction():
+    bli = OctetExperiment()
+    bli.read_sensor_data(sorted(frd_files))
+    # Reproduce two buffer sensors whose Octet association records have
+    # neither concentration set. The other sensors use the fallback field.
+    for info in bli.step_info[5:7]:
+        info["MolarConcentration"][:] = -1
+        info["Concentration"][:] = -1
+    bli.generate_ligand_conc_df()
+    df = bli.ligand_conc_df
+    assert df.loc[df.Sensor.isin(["F1", "G1"]), "Concentration_micromolar"].isna().all()
+    assert (df.loc[df.Sensor == "H1", "Concentration_micromolar"] == 0).all()
+    np.testing.assert_allclose(df.loc[df.Sensor == "A1", "Concentration_micromolar"], 0.13)
+
+    sample = [y.copy() for y in bli.ys[0]]
+    bli.average(["F1", "G1"], "blank_avg")
+    blank = bli.ligand_conc_df.query("Sensor == 'blank_avg'")
+    assert len(blank) == (bli.df_steps.Type == "ASSOC").sum()
+    assert blank.Concentration_micromolar.isna().all()
+    bli.subtraction(["A1"], "blank_avg")
+    for i, y in enumerate(sample):
+        expected = (bli.ys[5][i].astype(float) + bli.ys[6][i]) / 2
+        np.testing.assert_allclose(bli.ys[-1][i], expected)
+        np.testing.assert_allclose(bli.ys[0][i], y - expected)
+
+
 def test_merge_consecutive_steps():
 
     # Create an instance of OctetExperiment

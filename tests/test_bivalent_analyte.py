@@ -496,6 +496,21 @@ def test_final_fit_failure_raises_and_loo_skips_failed_fits(monkeypatch):
         assert np.isnan(saved[f'{name}_loo_std'])
 
 
+def test_bivalent_crossover_only_exceeds_tolerance_after_the_loss_cutoff():
+    """A genuine crossover during dissociation need not block kinetic fitting."""
+    fit = _fitter(p=dict(Kd1=0.2, koff1=0.1, ka2=0.3, kd2=0.002, Rmax=0.15),
+                  concentrations=[5.0, 0.5556], time_assoc=np.linspace(0, 90, 451),
+                  time_disso=np.linspace(90, 270, 901), smax_id=[0, 0])
+    analyzer = KineticsAnalyzer()
+    analyzer.add_fitting(fit, 'bivalent')
+    high, low = fit.disso_lst
+    assert high[0] > low[0] and high[50] < low[50]
+    assert np.median(high[:451] - 0.88 * low[:451]) < 0  # Previous half-duration window.
+    result = analyzer.check_dose_order_inversion()['bivalent']
+    assert result['flag'] == 'pass'
+    assert result['window_end_seconds'] == pytest.approx(12.2)
+
+
 def test_bivalent_highest_dose_rise_can_be_missed_at_coarse_cadence():
     fitter = _fitter()
     ka = KineticsAnalyzer()

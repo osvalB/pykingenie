@@ -80,7 +80,17 @@ def test_analyzers_created_before_configs_use_defaults():
     (PreFitQCConfig, 'equilibrium_max_slope', True),
     (PreFitQCConfig, 'dose_order_min_concentration_ratio', 1),
     (PreFitQCConfig, 'dose_order_window_fraction', 0),
+    (PreFitQCConfig, 'dose_order_loss_fraction', 0),
+    (PreFitQCConfig, 'dose_order_loss_fraction', 1.01),
+    (PreFitQCConfig, 'dose_order_loss_fraction', np.nan),
+    (PreFitQCConfig, 'dose_order_loss_fraction', True),
     (PreFitQCConfig, 'dose_order_response_tolerance', 1.2),
+    (PreFitQCConfig, 'dose_order_response_tolerance', 0.30),
+    (PreFitQCConfig, 'dose_order_fail_threshold', 0.12),
+    (PreFitQCConfig, 'dose_order_fail_threshold', 0.1),
+    (PreFitQCConfig, 'dose_order_fail_threshold', 1.01),
+    (PreFitQCConfig, 'dose_order_fail_threshold', np.nan),
+    (PreFitQCConfig, 'dose_order_fail_threshold', True),
     (PreFitQCConfig, 'below_baseline_window', 0.9),
     (PreFitQCConfig, 'below_baseline_window', (0.9,)),
     (PreFitQCConfig, 'below_baseline_window', (-0.1, 0.4)),
@@ -151,7 +161,7 @@ def test_fast_decay_uses_configured_cutoffs_and_one_call_overrides():
 
 
 def test_configured_dose_order_uses_mck_comparison_window_and_tolerance():
-    fit = surface_fit([ASSOCIATION] * 2, [np.full_like(TIME, 100), np.full_like(TIME, 90)])
+    fit = surface_fit([ASSOCIATION, 1.1 * ASSOCIATION], [np.full_like(TIME, 100), np.full_like(TIME, 90)])
     analyzer = with_fit(fit)
     assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'pass'
     analyzer.set_prefit_qc(dose_order_response_tolerance=0.05, dose_order_window_fraction=0.25)
@@ -163,6 +173,56 @@ def test_configured_dose_order_uses_mck_comparison_window_and_tolerance():
     analyzer.set_prefit_qc(dose_order_min_concentration_ratio=2)
     fit.is_single_cycle = True
     assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'not_evaluated'
+
+
+def test_configured_dose_order_thresholds_control_kinetic_submission(monkeypatch):
+    """A 20% deficit can warn, fail or pass without changing the input curves."""
+    fit = surface_fit([ASSOCIATION, 1.1 * ASSOCIATION], [np.full_like(TIME, 100), np.full_like(TIME, 80)])
+    analyzer = with_fit(fit, postfit_qc=False)
+    model = Mock()
+    monkeypatch.setattr(fit, 'fit_one_site_assoc_and_disso', model)
+    monkeypatch.setattr(fit, 'create_fitting_bounds_table', Mock())
+    assert analyzer.prefit_qc.dose_order_response_tolerance == 0.12
+    assert analyzer.prefit_qc.dose_order_fail_threshold == 0.30
+    assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'warn'
+    assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([fit], [])
+    model.assert_called_once()
+
+    analyzer.set_prefit_qc(dose_order_fail_threshold=0.20)
+    row = analyzer.get_surface_qc(stage='prefit')['sample']
+    assert row['submission']['prefit']['dose_order_inversion']['flag'] == 'warn'
+    assert row['prefit']['dose_order_inversion']['flag'] == 'fail'
+    with pytest.warns(UserWarning, match='lower early dissociation response'):
+        assert analyzer.submit_kinetics_fitting(compute_k_obs=False) == ([], [fit])
+    model.assert_called_once()
+    assert analyzer.get_surface_submissions()['sample']['prefit']['dose_order_inversion']['flag'] == 'fail'
+
+    analyzer.set_prefit_qc(dose_order_response_tolerance=0.20, dose_order_fail_threshold=0.40)
+    assert analyzer.check_dose_order_inversion()['sample']['flag'] == 'pass'
+    assert analyzer.classify_fittings()['sample']['flags'][1] == 'kinetics_possible'
+
+
+def test_configured_dose_order_loss_controls_the_window_and_fitting_decision():
+    """The high dose falls from a median of 98 to 2, crossing 70% loss at sample 70."""
+    fit = surface_fit([ASSOCIATION, 1.1 * ASSOCIATION], [np.full_like(TIME, 85), 100 - TIME])
+    analyzer = with_fit(fit)
+    assert analyzer.prefit_qc.dose_order_loss_fraction == 0.7
+    check = analyzer.check_dose_order_inversion()['sample']
+    assert check['window_end_seconds'] == 69
+    assert check['flag'] == 'warn'
+    assert analyzer.classify_fittings()['sample']['flags'][1] == 'kinetics_possible'
+
+    analyzer.set_prefit_qc(dose_order_loss_fraction=0.4)
+    result = analyzer.classify_fittings()['sample']
+    assert result['dose_order_inversion']['window_end_seconds'] == 40
+    assert result['dose_order_inversion']['flag'] == 'pass'
+    assert result['flags'][1] == 'kinetics_possible'
+
+    analyzer.set_prefit_qc(dose_order_loss_fraction=1)
+    result = analyzer.classify_fittings()['sample']
+    assert result['dose_order_inversion']['window_end_seconds'] == 97
+    assert result['dose_order_inversion']['flag'] == 'fail'
+    assert result['flags'][1] == 'kinetics_blocked'
 
 
 def test_configured_rising_and_below_baseline_rules():
