@@ -338,9 +338,10 @@ types check parameter bounds and normalised root mean square error
 (nRMSE). The reference response depends on the fit.
 
 * **Steady state** uses the maximum observed response in each Smax group.
-* **Kinetics** uses each injection's association span, except during SCK
-  dissociation, when the wash starts with binding accumulated across injections.
-  The reference then measures the initial wash response above the cycle baseline.
+* **Independent injections** use each injection's association span for both phases.
+* **SCK** measures both phases relative to the original baseline of each cycle.
+  An additional incremental association score helps identify poorly fitted
+  injections when carryover accounts for most of the measured signal.
 
 By default, a phase or group **passes below 5%**, **warns from 5%
 through 10%** and **fails above 10%**. With three scored curves or groups,
@@ -1426,35 +1427,28 @@ Normalised RMSE per phase
 
 These rules use the :ref:`default post-fit thresholds <surface-postfit-config>`.
 
-1. **Association response span.** For an independent injection or the
-   first injection in a cycle, use the median of the first three finite
-   association observations before trimming as the starting level. For a
-   linked SCK injection, use the median of the last three finite observations
-   in the preceding wash after trimming. This captures a fast rise that
-   starts before the second association reading. If the wash has fewer than
-   three usable readings or an omitted injection breaks the link, use the
-   association's own starting level.
+1. **Independent injections.** Use the median of the first three finite
+   association observations before trimming as the starting level. The
+   association span is the 95th percentile of absolute distances from that
+   level over at least three retained association observations. Use that
+   span for both phases of each independent injection, including isolated curves.
+2. **SCK and multiple SCK series.** Each cycle has its own baseline even
+   when cycles share a SampleID or Smax. Without cycle IDs the fitter's
+   timing rules identify adjacent injections. Both phases include binding
+   carried over from earlier injections.
 
-   Take the 95th percentile of the absolute differences from the starting
-   level over at least three finite association observations with
-   ``t - t_first >= trim_time``. This span is the denominator for association
-   and for both phases of independent injections, including isolated curves.
-2. **SCK dissociation.** For every wash in a series, take the absolute
-   difference between the median of the first three finite observations in
-   the fitted wash window and the cycle baseline. This counts complexes
-   remaining from all preceding injections. It also applies to a
-   dissociation-only fit.
+   * **Association** uses the 95th percentile of the absolute distances from
+     the cycle baseline over at least three finite, fitted association readings.
+   * **Dissociation** uses the absolute difference between the median of the
+     first three finite readings in the fitted wash window and the cycle
+     baseline. This also applies to a dissociation-only fit.
 
-   Use the recorded pre-injection baseline, or the first association sample
-   as a provisional reference. The analyzer retains this reference when
-   injections are excluded. For older files or direct fitters, the reference
-   stored with the final wash can supply the same information.
-   If no reference is available, use the first sample of the cycle's first
-   association only when the cycle starts empty. A retained series starting
-   after an omitted injection needs a stored reference. Otherwise its wash
-   scores are ``not_evaluated``. Separate cycles use separate baselines even
-   if they share a SampleID or Smax. Without cycle IDs the fitter's timing
-   rules identify adjacent injections.
+   Use the recorded pre-injection baseline or, provisionally, the first
+   sample of the original cycle's first association. The analyzer retains
+   this reference when injections are excluded. For older files or direct
+   fitters, the final wash can supply the stored reference. If earlier
+   injections were omitted and no original reference is available, both
+   phase scores are ``not_evaluated``.
 3. **Residuals.** For each fitted phase, subtract the predicted response
    from the measured response. Restrict the observations to the length of
    the prediction and keep only samples with ``t - t_first >= trim_time``.
@@ -1472,14 +1466,27 @@ These rules use the :ref:`default post-fit thresholds <surface-postfit-config>`.
    The default flags are ``pass`` below 5%, ``warn`` from **5% through
    10% inclusive**, and ``fail`` strictly above 10%.
 
-For example, suppose the previous wash ends at 40 response units and the
-new injection adds 10. The next wash starts at 50 above the original
-baseline. An RMSE of 1 in both phases gives 10% for association and 2%
-for dissociation. The ``traces`` table reports the denominator in
-``Normalisation response`` and its origin in ``Normalisation source``.
-``Association response span`` always reports the injection's incremental span.
-These scales depend only on measurements. Changing the fitted Smax cannot
-change the denominator.
+The ``traces`` table reports the denominator in ``Normalisation response``
+and its origin in ``Normalisation source``. Changing the fitted Smax cannot
+change these observed scales.
+
+**Incremental SCK diagnostic.** On association rows, ``Incremental nRMSE (%)``
+divides the same RMSE by the injection's ``Association response span`` and
+multiplies by 100. This span uses the 95th percentile of absolute distances
+from the injection's starting level. For adjacent injections, use the median
+of the last three finite observations in the preceding wash after trimming.
+For the first injection, after a broken link or with fewer than three usable
+wash readings, use the median of the first three finite association readings
+before trimming. ``Incremental reference`` identifies the source.
+
+The incremental score uses the same signal cutoffs applied separately to
+the incremental span. It is missing for ineligible increments, washes and
+independent injections. It never contributes to phase, curve or dataset flags.
+
+For example, suppose a wash ends 40 response units above baseline. The
+next injection adds 10, bringing the association reference and wash start
+to 50. An RMSE of 1 gives 2% for each phase. The incremental association
+diagnostic is 10%, so the error accounts for a larger share of the new binding.
 
 The standalone ``check_kinetics_fit_rmse()`` result is ``fail`` if any phase
 fails and ``warn`` if any phase warns in the absence of a failure. It is

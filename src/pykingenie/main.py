@@ -2448,12 +2448,15 @@ class KineticsAnalyzer(SurfaceResults):
         """Check the residual error of the active kinetics fit, per trace and fitted step.
 
         Report RMSE as a percentage of the observed reference response for each phase.
-        Independent injections use the association span for both phases. The span is
-        the 95th percentile of absolute differences from the median of the first three
-        association readings. Linked SCK injections use the median of the last three
-        usable readings of the preceding wash as the association reference when available.
-        SCK washes use the absolute difference between the median of the first three
-        fitted wash readings and the cycle baseline, including carryover.
+        SCK uses the original cycle baseline for both phases. Association uses the
+        95th percentile of absolute differences from baseline. Dissociation uses the
+        absolute difference between the median of the first three fitted wash readings
+        and baseline. Each phase includes carryover.
+
+        The incremental association span uses the preceding wash tail for linked
+        injections when available, or the median of the first three association
+        readings. Independent injections use this span for both phases. In SCK
+        the incremental percentage is diagnostic only and never affects flags.
 
         Steps with a low signal are not scored. Their noise is the scaled median
         absolute deviation of successive residual differences, divided by sqrt(2).
@@ -2489,8 +2492,9 @@ class KineticsAnalyzer(SurfaceResults):
               Trace (from 1), Phase, Analyte_concentration_micromolar, Fitted points, RMSE,
               Association response span, Estimated noise, Signal / noise, Normalised RMSE (%),
               Flag, Reason (why a step was not scored), Normalisation response (denominator
-              for nRMSE and signal to noise) and Normalisation source. Steps flagged
-              'low_signal' or 'not_evaluated' are not scored.
+              for nRMSE and signal to noise), Normalisation source, Incremental nRMSE (%)
+              and Incremental reference. The last two columns apply only to SCK
+              associations. The incremental score uses its own signal eligibility check.
             - 'flagged_curves': list with one dict per curve that warns or fails, with its
               Trace, Analyte_concentration_micromolar, Flag and Phases (the Phase, Flag and
               Normalised RMSE (%) of each step that warns or fails).

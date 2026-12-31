@@ -282,14 +282,16 @@ class PostFitQCConfig:
         warnings only for this check. Default is ``10.0`` percent.
     rmse_min_response : float
         Skip a kinetic phase if its reference response is at or below this
-        value. Use the initial wash response relative to the cycle baseline
-        for SCK dissociations and the association span otherwise. For a
-        steady-state group the cutoff applies to its maximum observed
-        response. Default is ``0.0`` in response units.
+        value. SCK uses the total response above the cycle baseline in both
+        phases. Independent injections use the association span. For a
+        steady-state group the cutoff applies to its maximum observed response.
+        Default is ``0.0`` in response units.
     rmse_min_signal_to_noise : float
         A kinetic phase is unscored if the reference response divided by phase residual
         noise is below this cutoff. Set to 0 to skip the noise requirement.
-        Default is ``20.0``. Does not apply to steady-state fits.
+        The incremental SCK association diagnostic applies both signal
+        cutoffs separately to its own span. Default is ``20.0``. Does not
+        apply to steady-state fits.
     rmse_min_flagged_curve_fraction : float
         Minimum fraction of scored kinetic curves or steady-state Smax groups
         that must fail for the fit to fail on nRMSE, or warn or fail for it to

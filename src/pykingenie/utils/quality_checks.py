@@ -663,10 +663,9 @@ def _cycle_reference(fit, first, stop, starts_empty):
 
 
 def _sck_rmse_references(fit):
-    """Return previous wash tails for adjacent injections and cycle origins for washes."""
+    """Return wash tails for injection diagnostics and cycle origins for both phases."""
     tails, origins = {}, {}
-    if (not fit.is_single_cycle or fit.time_disso_lst is None
-            or (fit.signal_assoc_fit is None and fit.signal_disso_fit is None)):
+    if not fit.is_single_cycle or (fit.signal_assoc_fit is None and fit.signal_disso_fit is None):
         return tails, origins
 
     empty, chained = fit._kinetic_state_flags(association_only=False)
@@ -693,36 +692,54 @@ def _sck_rmse_references(fit):
     return tails, origins
 
 
-def _response_span(time, signal, trim_time, baseline=None):
-    """
-    Get the size of the association response of one trace.
-
-    It is the 95th percentile of the absolute differences between the fitted
-    association points and the baseline.
-
-    Parameters
-    ----------
-    time : numpy.ndarray
-        Time of the association points, in seconds.
-    signal : numpy.ndarray
-        Association signal, one value per time point.
-    trim_time : float
-        Seconds, from the first point, left out of the fit.
-    baseline : float, optional
-        Previous wash tail for a linked injection. Otherwise use the median of
-        the first three association observations before trimming.
-
-    Returns
-    -------
-    float
-        Response span, in signal units. NaN if fewer than 3 finite pairs were fitted.
-    """
-    response = signal[observed_mask(time, signal, trim_time)]
-    if len(response) < 3:
+def _association_magnitude(observed, baseline):
+    """Measure the association response relative to a cycle or injection baseline."""
+    if len(observed) < 3 or not np.isfinite(baseline):
         return np.nan
-    if baseline is None:
-        baseline = np.median(signal[observed_mask(time, signal)][:3])
-    return float(np.percentile(np.abs(response - baseline), 95))
+    return float(np.percentile(np.abs(observed - baseline), 95))
+
+
+def _association_spans(fit, tails, origins):
+    """Keep the incremental association span available even for wash-only fits."""
+    spans = []
+    for i, (time, signal) in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst)):
+        time, signal = np.asarray(time, dtype=float), np.asarray(signal, dtype=float)
+        # Compare both SCK scales on the same prediction window. Independent
+        # injections retain their original span for the paired wash.
+        if i in origins and fit.signal_assoc_fit is not None and i < len(fit.signal_assoc_fit):
+            limit = len(fit.signal_assoc_fit[i])
+            time, signal = time[:limit], signal[:limit]
+        observed = signal[observed_mask(time, signal, fit.trim_time)]
+        baseline = tails.get(i)
+        if baseline is None and len(observed) >= 3:
+            baseline = np.median(signal[observed_mask(time, signal)][:3])
+        spans.append(_association_magnitude(observed, baseline))
+    return spans
+
+
+def _phase_nrmse(rmse, scale, noise, min_response, min_signal_to_noise, *, sck_phase=None, missing_origin=False):
+    """Apply the same eligibility rules independently to each measured denominator."""
+    signal_to_noise = scale / noise if noise > 0 else np.nan
+    flag, reason = 'not_evaluated', None
+    if not np.isfinite(rmse):
+        reason = 'The fitted window is empty or contains non-finite values.'
+    elif missing_origin:
+        reason = 'The cycle baseline is unavailable.'
+    elif not np.isfinite(scale):
+        reason = (f'The fitted {sck_phase.lower()} needs at least three observations.'
+                  if sck_phase else 'The association response span is unavailable.')
+    elif scale <= min_response:
+        flag = 'low_signal'
+        response = {'Association': 'total association response',
+                    'Dissociation': 'dissociation start response'}.get(sck_phase, 'association response span')
+        reason = f'The {response} is at or below the minimum.'
+    elif min_signal_to_noise and np.isnan(noise):
+        reason = 'The fitted phase needs at least four points and a finite noise estimate.'
+    elif signal_to_noise < min_signal_to_noise:
+        flag, reason = 'low_signal', 'The signal-to-noise ratio is below the minimum.'
+    else:
+        return rmse / scale * 100, signal_to_noise, None, None
+    return np.nan, signal_to_noise, flag, reason
 
 
 def _rmse_flag(percent, warn, fail):
@@ -782,9 +799,9 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
     Measure and flag the residual error of each trace in each fitted step.
 
     Only the fitted points count: those left out by trim_time, or by the time limit
-    of a dissociation fit, are ignored in the residuals. Divide by the association
-    span except for SCK washes, which use the response above the cycle baseline
-    at the start of the fitted wash.
+    of a dissociation fit, are ignored in the residuals. SCK phases use the total
+    observed response relative to the original cycle baseline. Independent traces
+    use their association span for both phases.
 
     Parameters
     ----------
@@ -813,7 +830,7 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
         - Analyte_concentration_micromolar: analyte concentration of the trace.
         - Fitted points: number of points used by the fit.
         - RMSE: root mean square error of the fit, in signal units.
-        - Association response span: size of the association response.
+        - Association response span: incremental association response.
         - Estimated noise: median absolute deviation of the successive residual
           differences, scaled to a standard deviation and divided by sqrt(2). NaN
           with fewer than 4 fitted points.
@@ -827,14 +844,16 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
         - Reason: why the step was not scored, missing for the scored steps.
         - Normalisation response: denominator for nRMSE and signal to noise.
         - Normalisation source: how the reference response was measured.
+        - Incremental nRMSE (%): SCK association RMSE relative to the incremental
+          span, subject to its own signal checks. Diagnostic only.
+        - Incremental reference: starting level used for the SCK association span.
     """
     disso_times = getattr(fit, 'time_disso_lst_subset', fit.time_disso_lst)
     disso_signals = getattr(fit, 'disso_lst_subset', fit.disso_lst)
     steps = [('Association', fit.time_assoc_lst, fit.assoc_lst, fit.signal_assoc_fit),
              ('Dissociation', disso_times, disso_signals, fit.signal_disso_fit)]
     tails, origins = _sck_rmse_references(fit)
-    spans = [_response_span(np.asarray(t, dtype=float), np.asarray(y, dtype=float), fit.trim_time, tails.get(i))
-             for i, (t, y) in enumerate(zip(fit.time_assoc_lst, fit.assoc_lst))]
+    spans = _association_spans(fit, tails, origins)
 
     rows = []
     for phase, times, signals, fits in steps:
@@ -848,49 +867,41 @@ def kinetics_fit_errors(fit, threshold_percent, min_response, fail_threshold_per
             observed = observed[keep]
             residuals = observed - np.asarray(fitted)[keep]
 
-            scale = spans[i]
-            source = 'Association span from previous wash' if i in tails else 'Association span'
-            sck_wash = phase == 'Dissociation' and i in origins
-            if sck_wash:
-                baseline, recorded = origins[i]
-                source = ('Dissociation start from recorded baseline' if recorded
-                          else 'Dissociation start from first association sample')
-                scale = float(abs(np.median(observed[:3]) - baseline)) if len(observed) >= 3 else np.nan
-                if not np.isfinite(baseline):
-                    source = 'Unavailable cycle baseline'
-            rmse = percent = np.nan
-            if len(residuals):
-                rmse = float(np.sqrt(np.mean(residuals ** 2)))
+            rmse = float(np.sqrt(np.mean(residuals ** 2))) if len(residuals) else np.nan
             noise = successive_noise(residuals)
-            signal_to_noise = scale / noise if noise > 0 else np.nan
+            scale, source = spans[i], 'Association span'
+            incremental, reference = np.nan, None
+            missing_origin = False
+            sck_phase = phase if i in origins else None
+            if sck_phase:
+                baseline, recorded = origins[i]
+                missing_origin = not np.isfinite(baseline)
+                origin = 'recorded baseline' if recorded else 'first association sample'
+                if sck_phase == 'Dissociation':
+                    source = f'Dissociation start from {origin}'
+                    scale = float(abs(np.median(observed[:3]) - baseline)) if len(observed) >= 3 else np.nan
+                else:
+                    source = f'Total association response from {origin}'
+                    scale = _association_magnitude(observed, baseline)
+                    reference = 'Previous wash tail' if i in tails else 'First association readings'
+                    incremental, *_ = _phase_nrmse(rmse, spans[i], noise, min_response, min_signal_to_noise)
+                if missing_origin:
+                    source = 'Unavailable cycle baseline'
 
-            flag, reason = 'not_evaluated', None
-            if not np.isfinite(rmse):
-                reason = 'The fitted window is empty or contains non-finite values.'
-            elif sck_wash and not np.isfinite(baseline):
-                reason = 'The cycle baseline is unavailable.'
-            elif not np.isfinite(scale):
-                reason = ('The fitted wash needs at least three observations.'
-                          if sck_wash else 'The association response span is unavailable.')
-            elif scale <= min_response:
-                flag = 'low_signal'
-                reason = ('The dissociation start response is at or below the minimum.'
-                          if sck_wash else 'The association response span is at or below the minimum.')
-            elif min_signal_to_noise and np.isnan(noise):
-                reason = 'The fitted phase needs at least four points and a finite noise estimate.'
-            elif signal_to_noise < min_signal_to_noise:
-                flag, reason = 'low_signal', 'The signal-to-noise ratio is below the minimum.'
-            else:
-                percent = rmse / scale * 100
+            percent, signal_to_noise, flag, reason = _phase_nrmse(
+                rmse, scale, noise, min_response, min_signal_to_noise,
+                sck_phase=sck_phase, missing_origin=missing_origin)
+            if flag is None:
                 flag = _rmse_flag(percent, threshold_percent, fail_threshold_percent)
 
             rows.append((i + 1, phase, float(fit.lig_conc_lst[i]), len(residuals), rmse, spans[i], noise,
-                         signal_to_noise, percent, flag, reason, scale, source))
+                         signal_to_noise, percent, flag, reason, scale, source, incremental, reference))
 
     return pd.DataFrame(rows, columns=[
         'Trace', 'Phase', 'Analyte_concentration_micromolar', 'Fitted points', 'RMSE',
         'Association response span', 'Estimated noise', 'Signal / noise', 'Normalised RMSE (%)',
-        'Flag', 'Reason', 'Normalisation response', 'Normalisation source'])
+        'Flag', 'Reason', 'Normalisation response', 'Normalisation source',
+        'Incremental nRMSE (%)', 'Incremental reference'])
 
 
 def flagged_curves(errors):

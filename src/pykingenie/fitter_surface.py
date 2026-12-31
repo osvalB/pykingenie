@@ -747,7 +747,7 @@ class KineticsFitter(KineticsFitterGeneral):
             reading. Use zero for linked injections or fitted initial states.
         cycle_baselines : sequence, optional
             One (response, recorded) pair or None per injection. Stores the
-            original cycle baseline for SCK wash nRMSE even after selections.
+            original cycle baseline for SCK nRMSE in both phases after selections.
             Only dissociation_baselines controls the pre-fit below-baseline check.
         """
         # This function contains AI-generated changes (PR #15).

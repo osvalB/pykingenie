@@ -118,7 +118,9 @@ Both fit types check parameter bounds and normalised root mean square error (nRM
 
 For steady-state fits, `analysis.check_steady_state_fit_rmse()` reports each Smax group's RMSE as a percentage of its maximum observed response among fitted points. By default, a group warns from 5% through 10% and fails above 10%. The same thresholds apply to kinetic phases.
 
-For kinetic fits, `analysis.check_kinetics_fit_rmse()` reports the denominator and its source for each phase. Independent injections use the association response span for both phases. In a single cycle, a linked association measures the change from the preceding wash tail. Dissociation measures the total response at the start of the fitted wash relative to that cycle's baseline. Each cycle has its own reference even when several cycles share an Smax.
+For kinetic fits, `analysis.check_kinetics_fit_rmse()` reports the denominator and its source for each phase. Independent injections use the association response span for both phases. Single-cycle kinetics (SCK) uses the total observed response relative to each cycle's original baseline, even when cycles share an Smax. Association uses the 95th percentile of absolute distances from baseline. Dissociation uses the initial response in the fitted wash window.
+
+For SCK associations, compare `Normalised RMSE (%)` with `Incremental nRMSE (%)` in the `traces` table. The incremental value shows the error relative to the response added by that injection. Only the total-response score contributes to QC flags.
 
 Pass `prefit_qc=False` or `postfit_qc=False` to `KineticsAnalyzer()` to disable one stage, or pass both to disable both. The same values work with the setters. Pass `True` to enable a stage with its defaults. `force=True` on a fitting submission bypasses pre-fit QC for that call.
 
