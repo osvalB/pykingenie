@@ -32,25 +32,27 @@ KTR  = [1e-3, 1e-1, 1e1, 1e3, 1e6]        # signal/(µM s): from strongly transp
 CONC = [0.01, 1.0, 100.0]                 # µM
 
 
-def _reference_ode(t, s0, conc, Kd, koff, ktr, smax):
+def _reference_ode(t, s0, conc, Kd, koff, ktr, smax, *, method="Radau"):
     """The ODE integrated with tight tolerances, as reference."""
     out = solve_ivp(ode_one_site_mass_transport, [t[0], t[-1]], [s0], t_eval=t,
-                    args=([Kd, koff, ktr, smax], conc), method="Radau",
+                    args=([Kd, koff, ktr, smax], conc), method=method,
                     rtol=1e-12, atol=1e-14 * smax)
+    assert out.success, out.message
     return out.y[0]
 
 
 @pytest.mark.parametrize("kon,koff,ktr", list(itertools.product(KON, KOFF, KTR)))
 def test_matches_tight_ode(kon, koff, ktr):
     """Association from an empty surface, then dissociation, match the ODE to 1e-9 of Smax."""
+    # BDF speeds up the 270 integrations in this grid. Edge cases still use Radau.
     Kd = koff / kon
     for conc in CONC:
         assoc = one_site_mass_transport_association_analytical(T, 0.0, conc, Kd, koff, ktr, SMAX)
-        ref_a = _reference_ode(T, 0.0, conc, Kd, koff, ktr, SMAX)
+        ref_a = _reference_ode(T, 0.0, conc, Kd, koff, ktr, SMAX, method="BDF")
         np.testing.assert_allclose(assoc, ref_a, rtol=0, atol=1e-9 * SMAX)
 
         disso = one_site_mass_transport_dissociation_analytical(T, assoc[-1], Kd, koff, ktr, SMAX)
-        ref_d = _reference_ode(T, assoc[-1], 0.0, Kd, koff, ktr, SMAX)
+        ref_d = _reference_ode(T, assoc[-1], 0.0, Kd, koff, ktr, SMAX, method="BDF")
         np.testing.assert_allclose(disso, ref_d, rtol=0, atol=1e-9 * SMAX)
 
 

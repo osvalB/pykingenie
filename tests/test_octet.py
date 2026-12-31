@@ -11,15 +11,13 @@ frd_files = [os.path.join(folder, file) for file in frd_files if file.endswith('
 fmf_file  = os.path.join(folder, '230309_ExpMethod.fmf')
 
 
-def test_instance_creation():
+# Constructor and import checks consolidated with AI assistance.
+def test_import_str_file():
 
     bli = OctetExperiment('test_octet')
     assert isinstance(bli, OctetExperiment), "The instance should be of type OctetExperiment."
     assert bli.name == "test_octet"
 
-def test_import_str_file():
-
-    bli = OctetExperiment('test_octet')
     bli.read_sensor_data(frd_files[0])
 
     assert len(bli.xs) > 0, "The xs array should not be empty after reading a single file."

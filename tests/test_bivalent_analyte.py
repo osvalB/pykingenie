@@ -235,7 +235,7 @@ def test_small_local_rmax_recovers_bivalent_rates_and_profile_intervals():
     # The shared grid estimate is much larger than the capacity of the first trace.
     rmax_values = [1.0, 40.0, 40.0, 40.0]
     fitter = _fitter(concentrations=[0.5, 1.0, 2.0, 4.0], rmax_values=rmax_values, noise=0.01,
-                     time_assoc=np.arange(0.0, 181.0, 2.0), time_disso=np.arange(182.0, 501.0, 4.0))
+                     time_assoc=np.arange(0.0, 61.0, 2.0), time_disso=np.arange(62.0, 121.0, 4.0))
     fitter.fit_bivalent_analyte_assoc_and_disso(shared_smax=False, **COARSE_GRID)
 
     _assert_recovered(fitter)
@@ -312,7 +312,10 @@ def test_bivalent_ci_preserves_saved_timing_including_derived_kd2(monkeypatch):
     from pykingenie.utils import fitting_surface
     from .test_asymmetric_ci95 import capture_resolved_profiles
 
-    fit = _fitter(t0=0.06, noise=0.01, trim_time=1.)
+    # Keep enough association data for the steady-state search to expand its
+    # bounds, but shorten both phases to speed up the five profile refits.
+    fit = _fitter(t0=0.06, noise=0.01, trim_time=1.,
+                  time_assoc=np.arange(0., 61., 2.), time_disso=np.arange(62., 91., 2.))
     fit.fit_bivalent_analyte_assoc_and_disso(fixed_t0=False, **COARSE_GRID)
     fit.low_bounds[4], fit.high_bounds[4] = -0.01, 0.1
     monkeypatch.setattr(fitting_surface, "_KINETIC_BOUND_FACTORS", (5,))
@@ -322,6 +325,9 @@ def test_bivalent_ci_preserves_saved_timing_including_derived_kd2(monkeypatch):
     for (lower, upper), _, _ in resolved:
         assert (lower[4], upper[4]) == (-0.01, 0.1)
         assert upper[-1] == pytest.approx(5 * fit.high_bounds[-1])
+
+    kd2 = fit.fit_params_kinetics_ci95.set_index("Parameter").loc["(Derived) Kd2 [signal]"]
+    assert kd2["95% CI lower"] < fit.k_d2 / fit.k_a2 < kd2["95% CI upper"]
 
 
 def test_fit_shared_t0_without_steady_state():
@@ -541,8 +547,9 @@ def test_submit_kinetics_fitting_bivalent_analyte_routing():
 
 
 def test_bivalent_ci95_refits_each_parameter_and_the_second_arm_ratio():
+    # Short phases keep the ten independent endpoint refits affordable after trimming.
     fitter = _fitter(noise=0.05, trim_time=8,
-                     time_assoc=np.arange(0.0, 181.0, 4.0), time_disso=np.arange(184.0, 501.0, 6.0))
+                     time_assoc=np.arange(0.0, 81.0, 4.0), time_disso=np.arange(84.0, 141.0, 6.0))
     fitter.fit_bivalent_analyte_assoc_and_disso(**COARSE_GRID)
     analyzer = KineticsAnalyzer()
     analyzer.fittings['bivalent'] = fitter

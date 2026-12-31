@@ -12,14 +12,10 @@ test_file_3 = "./test_files/three_columns_solution.csv"
 
 test_file_error = "./test_files/one_column_solution.csv"
 
-def test_instance_creation():
-    """
-    Test the creation of a KinGenieCsv instance.
-    """
-    assert isinstance(kingenie, KinGenieCsvSolution), "The instance should be of type KinGenieCsv."
-    assert kingenie.name == "test_kingenie_csv"
-
+# Constructor and import checks consolidated with AI assistance.
 def test_read_csv():
+    assert isinstance(kingenie, KinGenieCsvSolution)
+    assert kingenie.name == "test_kingenie_csv"
 
     kingenie.read_csv(test_file)
 

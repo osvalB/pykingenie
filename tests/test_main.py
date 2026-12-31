@@ -26,10 +26,9 @@ frd_files.sort()
 bli = OctetExperiment('test')
 bli.read_sensor_data(frd_files)
 
-def test_instance_creation():
-    assert isinstance(pyKinetics, KineticsAnalyzer)
 
 def test_add_experiment():
+    assert isinstance(pyKinetics, KineticsAnalyzer)
 
     pyKinetics.add_experiment(bli, 'test_octet')
 

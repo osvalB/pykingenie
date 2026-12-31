@@ -22,6 +22,10 @@ koff = 1
 kc = 10
 krev = 100
 
+# The fixed-rate tests only need signal estimates. Try 10 and 100 for each
+# rate here and retain the wider grid in test_conformational_selection_insolution.
+FIXED_RATE_GRID = dict(np_linspace_low=1, np_linspace_high=2, np_linspace_num=2)
+
 noise = np.random.default_rng(42).normal(0, 0.0001, len(t))
 
 def generate_ys(E_tot,S_tot,kc,krev,kon,koff,signal_E1, signal_E2, signal_S, signal_E2S, t0=0):
@@ -199,9 +203,7 @@ def test_fit_conf_sel_solution_fixed_constants_different_E_signal():
         time_lst,
         ligand_conc_lst,
         protein_conc_lst,
-        np_linspace_low=0,
-        np_linspace_high=3,
-        np_linspace_num=4,
+        **FIXED_RATE_GRID,
         fit_signal_E=True,
         E1_equals_E2=False,
         fit_signal_S=False,
@@ -267,9 +269,7 @@ def test_fit_cs_solution_fixed_constants_different_signals():
         time_lst,
         ligand_conc_lst,
         protein_conc_lst,
-        np_linspace_low=0,
-        np_linspace_high=3,
-        np_linspace_num=4,
+        **FIXED_RATE_GRID,
         fit_signal_E=True,
         E1_equals_E2=True,
         fit_signal_S=True,
@@ -335,9 +335,7 @@ def test_fit_cs_solution_fixed_constants_different_signals_scale_factor():
         time_lst,
         ligand_conc_lst,
         protein_conc_lst,
-        np_linspace_low=0,
-        np_linspace_high=3,
-        np_linspace_num=4,
+        **FIXED_RATE_GRID,
         fit_signal_E=True,
         E1_equals_E2=True,
         fit_signal_S=True,
